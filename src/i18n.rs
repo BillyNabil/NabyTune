@@ -126,9 +126,9 @@ const TABLE: &[(&str, &str)] = &[
     ("Search songs, artists, albums", "Cari lagu, artis, album"),
     // Home and Search
     ("Listen again", "Putar lagi"),
-    ("Played lately", "Baru kamu putar"),
-    ("Recommended for you", "Rekomendasi untukmu"),
-    ("From what you've played lately", "Dari yang kamu putar belakangan ini"),
+    ("Refresh mixes", "Segarkan mix"),
+    ("Refreshing mixes…", "Menyegarkan mix…"),
+    ("Song mixes", "Mix lagu"),
     ("Loading Home from YouTube Music…", "Memuat Beranda dari YouTube Music…"),
     ("Couldn't load YouTube Music Home: {}", "Gagal memuat Beranda YouTube Music: {}"),
     ("Searching YouTube Music…", "Mencari di YouTube Music…"),

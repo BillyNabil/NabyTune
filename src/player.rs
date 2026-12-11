@@ -6,10 +6,8 @@ use super::*;
 impl NabyTune {
     pub(crate) fn tracks_of(&self, source: Source) -> Vec<Track> {
         match (source, &self.feed) {
-            (Source::Seeds, _) => self.home.tracks.clone(),
             (Source::Results, _) => self.results.tracks.clone(),
             (Source::Shelf(n), Feed::Ready(shelves)) => shelves.get(n).map(|s| s.songs.clone()).unwrap_or_default(),
-            (Source::Recommended, _) => self.recommended.clone(),
             (Source::Recent, _) => self.library.history.iter().map(Track::from).collect(),
             (Source::Playlist(n), _) => self.library.playlists.get(n).map(|p| p.tracks.iter().map(Track::from).collect()).unwrap_or_default(),
             (Source::Artist, _) => self.artist_view.as_ref().map(|v| v.songs.clone()).unwrap_or_default(),
@@ -54,40 +52,6 @@ impl NabyTune {
                 if let Some(big) = big {
                     app.keep_big_cover(next.video_id, big);
                 }
-            });
-        })
-        .detach();
-    }
-
-    /// "Recommended for you": songs like the two played last, none of them played lately.
-    pub(crate) fn recommend(&mut self, cx: &mut Context<Self>) {
-        let seeds: Vec<String> = self.library.history.iter().take(2).map(|s| s.video_id.clone()).collect();
-        if seeds.is_empty() {
-            return;
-        }
-        let youtube = self.youtube.clone();
-        cx.spawn(async move |this, cx| {
-            let lists = cx.background_executor().spawn(async move { seeds.iter().map(|id| youtube.radio(id).unwrap_or_default()).collect::<Vec<_>>() }).await;
-            let _ = this.update(cx, |app, cx| {
-                let played: HashSet<String> = app.library.history.iter().take(30).map(|s| s.video_id.clone()).collect();
-                // Taken in turns from each song's radio, so both have a say.
-                let mut picked: Vec<Track> = Vec::new();
-                let longest = lists.iter().map(Vec::len).max().unwrap_or(0);
-                for i in 0..longest {
-                    for list in &lists {
-                        if let Some(item) = list.get(i) {
-                            if !played.contains(&item.video_id) && !app.library.is_disliked(&item.video_id) && !picked.iter().any(|t| t.video_id == item.video_id) {
-                                picked.push(Track::from(item.clone()));
-                            }
-                        }
-                    }
-                }
-                picked.truncate(12);
-                for track in &picked {
-                    app.fetch_art(track, cx);
-                }
-                app.recommended = picked;
-                cx.notify();
             });
         })
         .detach();

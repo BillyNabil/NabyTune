@@ -1,5 +1,5 @@
-//! What the listener keeps: songs played lately (for Listen again and the recommendations
-//! built from them), and their own playlists. Kept in %APPDATA%\NabyTune\library.json.
+//! What the listener keeps: songs played lately, likes, and their own playlists. Kept in
+//! %APPDATA%\NabyTune\library.json.
 
 use std::path::PathBuf;
 
