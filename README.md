@@ -78,8 +78,8 @@ Five layouts, with lyrics that glide and come into focus line by line.
 
 ### Home, coloured by what's playing
 
-YouTube Music's own shelves (*Quick picks*, *Mixed for you*, your playlists and new releases), plus
-what you played lately and songs like it.
+YouTube Music's own shelves (*Quick picks*, *Mixed for you*, your playlists and new releases), with
+song mixes at the top.
 
 <img src="docs/screenshots/home.jpg" alt="Home">
 

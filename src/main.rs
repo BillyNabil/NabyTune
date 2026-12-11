@@ -619,11 +619,8 @@ impl LyricMotion {
 /// Which list a song row belongs to: what plays when it's clicked.
 #[derive(Clone, Copy, PartialEq)]
 enum Source {
-    Seeds,
     Results,
     Shelf(usize),
-    /// "Recommended for you" on Home.
-    Recommended,
     /// Library › Recently played.
     Recent,
     /// One of the listener's playlists.
@@ -639,10 +636,8 @@ enum Source {
 impl Source {
     fn key(self) -> String {
         match self {
-            Source::Seeds => "seeds".into(),
             Source::Results => "results".into(),
             Source::Shelf(n) => format!("shelf{n}"),
-            Source::Recommended => "recommended".into(),
             Source::Recent => "recent".into(),
             Source::Playlist(n) => format!("playlist{n}"),
             Source::Artist => "artist".into(),
@@ -733,6 +728,7 @@ struct NabyTune {
     tab: Tab,
     home: Listing,
     feed: Feed,
+    feed_revision: u64,
     feed_motion: Vec<MotionState>,
     /// A playlist or album being opened from a card, by title.
     opening: Option<SharedString>,
@@ -888,8 +884,6 @@ struct NabyTune {
 
     // ---- Library
     library: library::Library,
-    /// Songs like the ones played lately, for Home.
-    recommended: Vec<Track>,
     /// The playlist open in Library, if one is.
     open_playlist: Option<usize>,
     /// Renaming the open playlist: the name field.
@@ -1099,6 +1093,7 @@ impl NabyTune {
             tab: Tab::Home,
             home: Listing::new(seeds),
             feed: Feed::Loading,
+            feed_revision: 0,
             feed_motion: Vec::new(),
             opening: None,
             note: None,
@@ -1206,7 +1201,6 @@ impl NabyTune {
             eq_bars: Rc::new(RefCell::new(Vec::new())),
             lyric_offset: 0,
             library: library::Library::load(),
-            recommended: Vec::new(),
             open_playlist: None,
             name_field,
             renaming: false,
@@ -1267,7 +1261,7 @@ impl NabyTune {
         });
         app.material.apply(window);
         smooth_move::smooth_moves(window);
-        // Listen again: what was played lately, once there is some.
+        // Keep recent tracks as the default list for Play when nothing is queued.
         if !app.library.history.is_empty() {
             let recent: Vec<Track> = app.library.history.iter().take(8).map(Track::from).collect();
             for track in &recent {
@@ -1275,7 +1269,6 @@ impl NabyTune {
             }
             app.home = Listing::new(recent);
         }
-        app.recommend(cx);
         app.connect_addons(cx);
         // A session kept from last time: Home, library and requests as that account.
         if let Some(cookie) = account::load() {

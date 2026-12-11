@@ -3,6 +3,10 @@
 
 use super::*;
 
+fn prioritize_song_mixes(shelves: &mut [FeedShelf]) {
+    shelves.sort_by_key(|shelf| !shelf.title.to_lowercase().contains("mix"));
+}
+
 impl NabyTune {
     // ---- Search ---------------------------------------------------------------
 
@@ -125,17 +129,20 @@ impl NabyTune {
     /// YouTube Music's Home shelves, then their artwork in the background.
     pub(crate) fn load_feed(&mut self, cx: &mut Context<Self>) {
         self.feed = Feed::Loading;
+        self.feed_revision = self.feed_revision.wrapping_add(1);
+        let feed_revision = self.feed_revision;
+        cx.notify();
         let revision = self.account_revision;
         let youtube = self.youtube.clone();
         cx.spawn(async move |this, cx| {
             let result = cx.background_executor().spawn(async move { youtube.home() }).await;
             let _ = this.update(cx, |app, cx| {
-                if app.account_revision != revision {
+                if app.account_revision != revision || app.feed_revision != feed_revision {
                     return;
                 }
                 match result {
                     Ok(shelves) => {
-                        let shelves: Vec<FeedShelf> = shelves
+                        let mut shelves: Vec<FeedShelf> = shelves
                             .into_iter()
                             .map(|shelf| {
                                 let mut songs = Vec::new();
@@ -149,6 +156,7 @@ impl NabyTune {
                                 FeedShelf { title: shelf.title.into(), songs, cards }
                             })
                             .collect();
+                        prioritize_song_mixes(&mut shelves);
                         for shelf in &shelves {
                             for track in shelf.songs.iter().take(12) {
                                 app.fetch_art(&track.clone(), cx);
@@ -649,28 +657,7 @@ impl NabyTune {
     }
 
     pub(crate) fn home_page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let current = self.current().map(|c| c.video_id.clone());
         let art = |this: &Self, key: &str| this.art.get(key).map(|a| a.small.clone());
-
-        // "Played lately": what played last here, as big cards (YouTube Music's own Home has a
-        // "Listen again" of its own further down).
-        let seeds = self.home.tracks.clone();
-        // Sideways when it's wider than the page (up to 8 songs).
-        let mut again = Vec::new();
-        for (i, track) in seeds.iter().enumerate() {
-            let rise = self.rise(i);
-            let Some(frame) = self.home.motion.get_mut(i).map(|state| state.frame(rise, window, cx)) else { continue };
-            let card = Self::card(("seed", i).into(), art(self, &track.video_id), track.title.clone(), track.artist.clone(), current.as_deref() == Some(track.video_id.as_str()))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if this.shelf_dragged {
-                        return;
-                    }
-                    let list = this.tracks_of(Source::Seeds);
-                    this.play_from(list, i, cx);
-                }));
-            again.push(frame.apply(card).into_any_element());
-        }
-        let again = (!again.is_empty()).then(|| self.shelf("listen-again".into(), Self::heading(t("Played lately"), 20.0), again, window, cx));
 
         let mut page = div()
             .id("home")
@@ -682,31 +669,30 @@ impl NabyTune {
             .flex()
             .flex_col()
             .gap_6()
-            .child(Self::heading(t("Home"), 30.0))
-            // Nothing played yet (a fresh install): no empty shelf.
-            .children(again);
-
-        // Songs like the ones played lately.
-        if !self.recommended.is_empty() {
-            let mut grid = div().flex().flex_wrap();
-            for (i, track) in self.recommended.clone().iter().enumerate() {
-                grid = grid.child(div().w(relative(1.0 / 3.0)).pr_2().child(self.row(Source::Recommended, i, track, false, cx)));
-            }
-            page = page.child(
+            .child({
+                let refreshing = matches!(&self.feed, Feed::Loading);
+                let label = if refreshing { t("Refreshing mixes…") } else { t("Refresh mixes") };
+                let refresh = crate::library_page::button("refresh-mixes", "\u{E72C}", label, false)
+                    .on_click(cx.listener(|this, _, _, cx| this.load_feed(cx)));
                 div()
                     .flex()
-                    .flex_col()
+                    .items_center()
                     .gap_3()
-                    .child(Self::heading(t("Recommended for you"), 20.0))
-                    .child(div().text_size(px(12.0)).text_color(rgba(TERTIARY)).mt(px(-8.0)).child(t("From what you've played lately")))
-                    .child(div().mx(px(-12.0)).child(grid)),
-            );
-        }
+                    .child(Self::heading(t("Home"), 30.0))
+                    .child(div().flex_1())
+                    .child(refresh)
+            });
 
         // YouTube Music's own shelves: songs as a three-column grid, playlists and albums as a
         // row of cards that scrolls sideways.
         let shelves: Vec<(SharedString, Vec<Track>, Vec<youtube::Card>)> = match &self.feed {
-            Feed::Ready(shelves) => shelves.iter().map(|s| (s.title.clone(), s.songs.clone(), s.cards.clone())).collect(),
+            Feed::Ready(shelves) => shelves
+                .iter()
+                .map(|s| {
+                    let title = if s.title.to_lowercase().contains("mix") { t("Song mixes").into() } else { s.title.clone() };
+                    (title, s.songs.clone(), s.cards.clone())
+                })
+                .collect(),
             Feed::Loading => {
                 return page
                     .child(div().text_size(px(13.0)).text_color(rgba(TERTIARY)).child(t("Loading Home from YouTube Music…")))
@@ -719,7 +705,7 @@ impl NabyTune {
             }
         };
         for (n, (title, songs, cards)) in shelves.into_iter().enumerate() {
-            let rise = self.rise(n + 2);
+            let rise = self.rise(n);
             let Some(frame) = self.feed_motion.get_mut(n).map(|state| state.frame(rise, window, cx)) else { continue };
             let mut shelf = div().flex().flex_col().gap_3();
             // The title on top, unless the shelf is only cards: then it sits by their ‹ ›.
@@ -796,5 +782,25 @@ impl NabyTune {
             )
             .child(div().id("results").flex_1().min_h_0().overflow_y_scroll().px(px(20.0)).pb(px(40.0)).flex().flex_col().children(rows))
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn song_mix_shelf_is_first_and_other_shelves_keep_their_order() {
+        let mut shelves = vec![
+            FeedShelf { title: "Quick picks".into(), songs: Vec::new(), cards: Vec::new() },
+            FeedShelf { title: "Mixed for you".into(), songs: Vec::new(), cards: Vec::new() },
+            FeedShelf { title: "New releases".into(), songs: Vec::new(), cards: Vec::new() },
+        ];
+
+        prioritize_song_mixes(&mut shelves);
+
+        assert_eq!(shelves[0].title.as_ref(), "Mixed for you");
+        assert_eq!(shelves[1].title.as_ref(), "Quick picks");
+        assert_eq!(shelves[2].title.as_ref(), "New releases");
     }
 }

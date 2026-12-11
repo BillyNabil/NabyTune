@@ -114,13 +114,11 @@ impl NabyTune {
         }
     }
 
-    /// Turns `track` down: it's skipped if it plays, and kept out of autoplay and
-    /// recommendations from now on.
+    /// Turns `track` down: it's skipped if it plays, and kept out of autoplay from now on.
     pub(crate) fn dislike(&mut self, track: &Track, cx: &mut Context<Self>) {
         self.library.set_disliked(&track.video_id, true);
         self.rate_online(&track.video_id, Rating::Dislike, cx);
         self.library.save();
-        self.recommended.retain(|t| t.video_id != track.video_id);
         if self.current().is_some_and(|c| c.video_id == track.video_id) {
             self.skip(1, cx);
         } else if let Some(at) = self.queue.iter().position(|t| t.video_id == track.video_id) {
