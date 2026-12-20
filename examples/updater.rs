@@ -65,7 +65,7 @@ fn main() -> anyhow::Result<()> {
         println!("downloading {} ({} bytes, sha256 {:?})", release.url, release.size, release.sha256);
         let mut last = 0;
         let path = updater::download(&http, &release, |done, total| {
-            let pct = if total > 0 { done * 100 / total } else { 0 };
+            let pct = done.saturating_mul(100).checked_div(total).unwrap_or(0);
             if pct >= last + 25 || done == total {
                 println!("  {done} / {total} ({pct}%)");
                 last = pct;

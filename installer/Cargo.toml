@@ -6,7 +6,7 @@ license = "GPL-3.0-only"
 publish = false
 build = "build.rs"
 
-# Not part of gpui-proto's build: this crate has its own lock file and target dir.
+# The installer has its own lock file and target directory.
 [workspace]
 
 [[bin]]

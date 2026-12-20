@@ -135,6 +135,8 @@ struct State {
     work: Option<Work>,
     worker: Option<JoinHandle<Result<Page, String>>>,
     working: Option<Page>,
+    // TaskDialog caches raw pointers into each page across Vec reallocations.
+    #[allow(clippy::vec_box)]
     pages: Vec<Box<Built>>,
     done: bool,
 }
@@ -157,21 +159,20 @@ fn build(page: &Page, kind: Phase, state: *mut State) -> Box<Built> {
     }
 
     let mut flags = TDF_POSITION_RELATIVE_TO_WINDOW;
-    let common;
-    match kind {
+    let common = match kind {
         Phase::Confirm => {
             flags |= TDF_ALLOW_DIALOG_CANCELLATION;
-            common = TDCBF_CANCEL_BUTTON;
+            TDCBF_CANCEL_BUTTON
         }
         Phase::Working => {
             flags |= TDF_SHOW_MARQUEE_PROGRESS_BAR | TDF_CALLBACK_TIMER;
-            common = TDCBF_CANCEL_BUTTON; // disabled once shown
+            TDCBF_CANCEL_BUTTON // disabled once shown
         }
         Phase::Finished => {
             flags |= TDF_ALLOW_DIALOG_CANCELLATION;
-            common = TDCBF_CLOSE_BUTTON;
+            TDCBF_CLOSE_BUTTON
         }
-    }
+    };
     let checked = page.check.as_ref().is_some_and(|(_, c)| *c);
     if checked {
         flags |= TDF_VERIFICATION_FLAG_CHECKED;
@@ -246,14 +247,12 @@ unsafe extern "system" fn callback(hwnd: HWND, msg: TASKDIALOG_NOTIFICATIONS, wp
             Phase::Working => return S_FALSE, // nothing closes the dialog mid-install
             _ => {}
         },
-        TDN_TIMER => {
-            if st.phase == Phase::Working && st.worker.as_ref().is_some_and(|w| w.is_finished()) {
-                let result = st.worker.take().unwrap().join().unwrap_or_else(|_| Err("setup stopped unexpectedly".into()));
-                st.phase = Phase::Finished;
-                st.done = result.is_ok();
-                let page = result.unwrap_or_else(|e| error_page(&e));
-                navigate(hwnd, st, &page, Phase::Finished);
-            }
+        TDN_TIMER if st.phase == Phase::Working && st.worker.as_ref().is_some_and(|w| w.is_finished()) => {
+            let result = st.worker.take().unwrap().join().unwrap_or_else(|_| Err("setup stopped unexpectedly".into()));
+            st.phase = Phase::Finished;
+            st.done = result.is_ok();
+            let page = result.unwrap_or_else(|e| error_page(&e));
+            navigate(hwnd, st, &page, Phase::Finished);
         }
         _ => {}
     }

@@ -15,6 +15,7 @@ use gpui::{
 };
 
 use crate::appearance::accent;
+use crate::{artwork, card_key, i18n::t, youtube, NabyTune, Track};
 
 actions!(
     search_box,
@@ -87,9 +88,29 @@ pub struct Submitted(pub String);
 /// Escape on an empty box: the listener moves focus back to the app.
 pub struct Dismissed;
 
+#[derive(Clone)]
+pub(crate) enum Suggestion {
+    Song(Track),
+    Artist(youtube::Card),
+}
+impl Suggestion {
+    fn label(&self) -> &str {
+        match self {
+            Self::Song(track) => &track.title,
+            Self::Artist(card) => &card.title,
+        }
+    }
+}
+
+fn artist_query_key(text: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    text.nfkd().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+}
+
 struct Suggestions {
+    owner: gpui::WeakEntity<NabyTune>,
     youtube: Arc<crate::youtube::YouTube>,
-    items: Vec<String>,
+    items: Vec<Suggestion>,
     selected: Option<usize>,
     request: Option<Task<()>>,
 }
@@ -114,10 +135,12 @@ pub struct SearchBox {
     placeholder: &'static str,
     width: f32,
     shortcut: bool,
+    pub(crate) local_only: bool,
     suggestions: Option<Suggestions>,
 }
 
 impl EventEmitter<Submitted> for SearchBox {}
+impl EventEmitter<Suggestion> for SearchBox {}
 impl EventEmitter<Dismissed> for SearchBox {}
 
 impl Focusable for SearchBox {
@@ -153,10 +176,10 @@ fn word_end(text: &str, from: usize) -> usize {
 }
 
 impl SearchBox {
-    pub fn new(youtube: Arc<crate::youtube::YouTube>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(owner: gpui::WeakEntity<NabyTune>, youtube: Arc<crate::youtube::YouTube>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let field = Self {
             shortcut: true,
-            suggestions: Some(Suggestions { youtube, items: Vec::new(), selected: None, request: None }),
+            suggestions: Some(Suggestions { owner, youtube, items: Vec::new(), selected: None, request: None }),
             ..Self::field("Search songs, artists, albums", 420.0, cx)
         };
         cx.on_blur(&field.focus, window, |this, _, cx| {
@@ -183,6 +206,7 @@ impl SearchBox {
             placeholder,
             width,
             shortcut: false,
+            local_only: false,
             suggestions: None,
         }
     }
@@ -293,21 +317,106 @@ impl SearchBox {
         self.dismiss_suggestions();
         let Some(state) = &mut self.suggestions else { return };
         let query = self.text.trim().to_owned();
-        if self.marked.is_some() || query.chars().count() < 2 || query.contains("://") || query.contains("youtu.be/") || query.len() > 256 {
+        if self.marked.is_some() || query.chars().count() < 2 || query.len() > 256 || query.contains("://") || query.contains("youtu.be/") {
             return;
         }
+        let offline = self.local_only || crate::search::private_query(&query);
         let youtube = state.youtube.clone();
+        let owner = state.owner.clone();
         let language = crate::i18n::language();
         state.request = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(Duration::from_millis(230)).await;
-            let requested = query.clone();
-            let items = cx.background_executor().spawn(async move {
-                youtube.search_suggestions(&query, language).unwrap_or_default()
-            }).await;
+            cx.background_executor()
+                .timer(Duration::from_millis(if offline { 100 } else { 290 }))
+                .await;
+            let Ok(mut local) = owner.update(cx, |app, cx| {
+                let local = app.local_matches(&query, if offline { 6 } else { 2 });
+                for tr in &local {
+                    app.fetch_art(tr, cx);
+                }
+                local.into_iter().map(Suggestion::Song).collect::<Vec<_>>()
+            }) else {
+                return;
+            };
+            let matches = |field: &SearchBox| field.marked.is_none() && field.text.trim() == query;
+            if !local.is_empty() {
+                let _ = this.update(cx, |field, cx| {
+                    if matches(field) {
+                        if let Some(state) = &mut field.suggestions {
+                            state.items = local.clone();
+                            cx.notify();
+                        }
+                    }
+                });
+            }
+            if offline {
+                return;
+            }
+            let q = query.clone();
+            let (tracks, artists) = cx
+                .background_executor()
+                .spawn(async move {
+                    let Ok((tracks, artists)) = youtube.quick_search(&q) else {
+                        return (vec![], vec![]);
+                    };
+                    if tracks.is_empty() && artists.is_empty() {
+                        // Resolve a spelling correction to actual catalog entries.
+                        // Only a playable song or an artist page is selectable.
+                        if let Some(corrected) = youtube
+                            .search_suggestions(&q, language)
+                            .ok()
+                            .and_then(|rows| rows.into_iter().next())
+                            .filter(|title| title.len() <= 256 && !crate::search::private_query(title))
+                        {
+                            return youtube.quick_search(&corrected).unwrap_or_default();
+                        }
+                    }
+                    (tracks, artists)
+                })
+                .await;
+            let requested = artist_query_key(&query);
+            let only_artists = tracks.is_empty();
+            let mut artists = artists
+                .into_iter()
+                .filter(|card| {
+                    let name = artist_query_key(&card.title);
+                    !name.is_empty() && !requested.is_empty() && (requested.contains(&name) || name.contains(&requested) || only_artists)
+                })
+                .map(Suggestion::Artist);
+            let top = artists.next();
+            let artist_first = top.as_ref().is_some_and(|c| artist_query_key(c.label()) == requested);
+            let mut cloud = tracks
+                .into_iter()
+                .map(Track::from)
+                .map(Suggestion::Song)
+                .take(4)
+                .collect::<Vec<_>>();
+            if let Some(artist) = top {
+                let pos = if artist_first { 0 } else { cloud.len().min(2) };
+                cloud.insert(pos, artist);
+            }
+            cloud.extend(artists.take(1));
+            local.extend(cloud);
+            local.truncate(6);
+            if this.update(cx, |field, _| matches(field) && !field.local_only).ok() != Some(true) {
+                return;
+            }
+            let _ = owner.update(cx, |app, cx| {
+                for result in &local {
+                    match result {
+                        Suggestion::Song(track) => app.fetch_art(track, cx),
+                        Suggestion::Artist(card) => {
+                            if let Some(url) = &card.thumbnail {
+                                app.fetch_art_at(card_key(card), url.clone(), 120, 120, cx);
+                            }
+                        }
+                    }
+                }
+            });
             let _ = this.update(cx, |field, cx| {
-                if field.marked.is_none() && field.text.trim() == requested {
+                if matches(field) && !field.local_only {
                     if let Some(state) = &mut field.suggestions {
-                        state.items = items;
+                        state.items = local;
+                        state.selected = state.selected.filter(|idx| *idx < state.items.len());
                         cx.notify();
                     }
                 }
@@ -316,13 +425,15 @@ impl SearchBox {
     }
 
     fn move_suggestion(&mut self, down: bool, cx: &mut Context<Self>) {
-        let Some(state) = self.suggestions.as_mut().filter(|state| !state.items.is_empty()) else { return };
+        let Some(state) = self.suggestions.as_mut().filter(|state| !state.items.is_empty()) else {
+            return;
+        };
         let last = state.items.len() - 1;
         state.selected = match (state.selected, down) {
             (None, true) => Some(0),
             (None, false) => Some(last),
             (Some(i), true) if i == last => None,
-            (Some(i), false) if i == 0 => None,
+            (Some(0), false) => None,
             (Some(i), true) => Some(i + 1),
             (Some(i), false) => Some(i - 1),
         };
@@ -330,10 +441,12 @@ impl SearchBox {
     }
 
     fn choose_suggestion(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some(query) = self.suggestions.as_ref().and_then(|state| state.items.get(index).cloned()) else { return };
-        self.set_text(&query);
+        let Some(hit) = self.suggestions.as_ref().and_then(|state| state.items.get(index).cloned()) else {
+            return;
+        };
+        self.set_text(hit.label());
         self.blink(cx);
-        cx.emit(Submitted(query));
+        cx.emit(hit);
     }
 
     fn backspace(&mut self, _: &Backspace, _: &mut Window, cx: &mut Context<Self>) {
@@ -425,7 +538,7 @@ impl SearchBox {
             self.choose_suggestion(index, cx);
         } else {
             let query = self.text.trim().to_string();
-            if !query.is_empty() {
+            if !query.is_empty() || self.placeholder == "https://ntfy.sh" {
                 self.dismiss_suggestions();
                 cx.notify();
                 cx.emit(Submitted(query));
@@ -558,7 +671,7 @@ impl Render for SearchBox {
         let field = div()
             .id("search")
             .key_context(if suggestions.is_some() { "SearchBox SearchSuggestions" } else { CONTEXT })
-            .track_focus(&self.focus)
+            .track_focus(&self.focus).tab_index(0).role(gpui::Role::TextInput).aria_label(crate::i18n::t(self.placeholder))
             .cursor(CursorStyle::IBeam)
             .on_action(cx.listener(Self::backspace))
             .on_action(cx.listener(Self::delete))
@@ -587,7 +700,12 @@ impl Render for SearchBox {
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
             .on_mouse_move(cx.listener(Self::mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| this.dragging = false))
-            .w(px(self.width))
+            .w(px(if self.shortcut {
+                let available = f32::from(window.viewport_size().width) - 660.;
+                available.clamp(265., self.width)
+            } else {
+                self.width
+            }))
             .h(px(32.0))
             .pl_3()
             .pr(px(6.0))
@@ -655,23 +773,101 @@ impl Render for SearchBox {
                     this.dismiss_suggestions();
                     cx.notify();
                 }));
-            for (index, query) in state.items.iter().enumerate() {
-                panel = panel.child(div()
-                    .id(("search-suggestion", index))
-                    .h(px(32.0))
-                    .px(px(9.0))
+            let app = state.owner.upgrade();
+            let art = |key: &str| app.as_ref().and_then(|owner| owner.read(cx).art.get(key)).map(|a| a.small.clone());
+            for (index, hit) in state.items.iter().enumerate() {
+                let (image, detail, glyph, tail, round) = match hit {
+                    Suggestion::Song(tr) => (art(&tr.video_id), tr.artist.to_string(), "\u{E768}", tr.duration.to_string(), false),
+                    Suggestion::Artist(card) => (art(&card_key(card)), t("Artist").to_owned(), "\u{E76C}", String::new(), true),
+                };
+                let icon = |code: &'static str| div().font_family(crate::ICONS).text_size(px(13.)).child(code);
+                let placeholder = image.is_none();
+                let tile = artwork(image, 38., if round { 19. } else { 6. }).when(placeholder, |d| {
+                    d.flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icon(if round { "\u{E77B}" } else { "\u{E8D6}" }))
+                });
+                let title = hit.label().to_owned();
+                panel = panel.child(
+                    div()
+                        .id(("search-suggestion", index))
+                        .h(px(54.))
+                        .w_full()
+                        .px_2()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .text_size(px(13.))
+                        .role(gpui::Role::Button)
+                        .aria_label(format!("{title}  {detail}"))
+                        .when(state.selected == Some(index), |row| row.bg(rgba((accent() << 8) | 0x42)))
+                        .hover(|row| row.bg(rgba(crate::SUBTLE_STRONG)))
+                        .child(tile)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .child(div().w_full().truncate().font_weight(gpui::FontWeight::SEMIBOLD).child(title))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .truncate()
+                                        .text_size(px(12.))
+                                        .text_color(rgba(crate::SECONDARY))
+                                        .child(detail),
+                                ),
+                        )
+                        .child(div().flex_none().text_size(px(12.)).text_color(rgba(crate::SECONDARY)).child(tail))
+                        .child(
+                            div()
+                                .flex_none()
+                                .size(px(26.))
+                                .rounded_full()
+                                .bg(rgba(crate::SUBTLE))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(icon(glyph)),
+                        )
+                        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(move |field, _, _, cx| field.choose_suggestion(index, cx))),
+                );
+            }
+            panel = panel.child(
+                div()
+                    .id("search-everything")
+                    .border_t_1()
+                    .border_color(rgba(crate::STROKE))
+                    .px_3()
+                    .h(px(36.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgba(crate::SUBTLE)))
                     .flex()
                     .items_center()
-                    .gap_2()
-                    .rounded(px(5.0))
-                    .cursor_pointer()
-                    .text_size(px(13.0))
-                    .when(state.selected == Some(index), |row| row.bg(rgba((accent() << 8) | 0x42)))
-                    .hover(|row| row.bg(rgba(crate::SUBTLE_STRONG)))
-                    .child(div().flex_none().font_family(crate::ICONS).text_color(rgba(crate::SECONDARY)).child("\u{E721}"))
-                    .child(div().min_w_0().truncate().child(query.clone()))
-                    .on_click(cx.listener(move |this, _, _, cx| this.choose_suggestion(index, cx))));
-            }
+                    .justify_between()
+                    .text_color(rgba(crate::SECONDARY))
+                    .text_size(px(12.))
+                    .child(t("See all results"))
+                    .child("Enter")
+                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    })
+                    .on_click(cx.listener(|field, _, _, cx| {
+                        let q = field.text.trim().to_string();
+                        field.dismiss_suggestions();
+                        cx.emit(Submitted(q));
+                        cx.notify();
+                    })),
+            );
             d.child(deferred(div().absolute().top(px(37.0)).left_0().right_0().child(panel)).with_priority(1))
         })
     }
@@ -820,4 +1016,11 @@ mod tests {
         // Japanese counts as word characters too.
         assert_eq!(word_end("夢 ならば", 0), "夢".len());
     }
+}
+
+#[test]
+fn artist_queries_allow_accents_spacing_and_periods() {
+    assert_eq!(artist_query_key("Beyoncé"), artist_query_key("beyonce"));
+    assert_eq!(artist_query_key("A.R. Rahman"), artist_query_key("arrahman"));
+    assert_ne!(artist_query_key("ILLIT"), artist_query_key("ILL"));
 }

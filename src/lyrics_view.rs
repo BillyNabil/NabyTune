@@ -86,6 +86,25 @@ impl LyricLanguage {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Lookup {
+    Auto,
+    Retry,
+    Correct,
+}
+
+/// An explicit search may audition a different source. A saved spelling or an
+/// offline retry must never hide a local sidecar.
+fn sidecar(id: &str, mode: Lookup, online: bool) -> Option<lyrics::Found> {
+    if online && mode == Lookup::Correct {
+        return None;
+    }
+    let file = local_files::path_of(id)?;
+    ["lrc", "ttml"]
+        .into_iter()
+        .find_map(|ext| lyrics::from_lrc(&file.with_extension(ext)))
+}
+
 impl NabyTune {
     pub(crate) fn set_lyric_language(&mut self, language: LyricLanguage, cx: &mut Context<Self>) {
         self.lyric_language = language;
@@ -121,58 +140,260 @@ impl NabyTune {
 
     /// The lyrics, once the track's length is known (the exact matches need it): every source
     /// at once. The one picked for this song before is shown, else the best.
-    pub(crate) fn fetch_lyrics(&mut self, generation: u64, video_id: String, title: String, artist: String, length: Duration, cx: &mut Context<Self>) {
+    pub(crate) fn fetch_lyrics(
+        &mut self,
+        generation: u64,
+        video_id: String,
+        title: String,
+        artist: String,
+        length: Duration,
+        cx: &mut Context<Self>,
+    ) {
+        self.request_lyrics(generation, video_id, (title, artist), length, Lookup::Auto, cx);
+    }
+
+    pub(super) fn correct_lyrics(&mut self, track: Track, title: String, artist: String, cx: &mut Context<Self>) {
+        self.request_lyrics(self.generation, track.video_id, (title, artist), self.length, Lookup::Correct, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn retry_lyrics(&mut self, cx: &mut Context<Self>) {
+        let Some(track) = self.current().cloned() else { return };
+        if !matches!(self.lyrics, Lyrics::Ready(_)) {
+            self.lyrics = Lyrics::Loading;
+        }
+        self.request_lyrics(
+            self.generation,
+            track.video_id,
+            (track.title.to_string(), track.artist.to_string()),
+            self.length,
+            Lookup::Retry,
+            cx,
+        );
+        cx.notify();
+    }
+
+    fn request_lyrics(
+        &mut self,
+        generation: u64,
+        video_id: String,
+        (title, artist): (String, String),
+        length: Duration,
+        mode: Lookup,
+        cx: &mut Context<Self>,
+    ) {
+        let retry = mode != Lookup::Auto;
+        let corrected = if mode == Lookup::Correct {
+            Some((title.clone(), artist.clone()))
+        } else {
+            self.corrected_credit()
+        };
+        let lookup = corrected.clone();
+        self.lyric_tools.busy = true;
+        if retry {
+            self.note(t("Finding lyrics…"), cx);
+        }
         let youtube = self.youtube.clone();
+        self.lyric_revision = self.lyric_revision.wrapping_add(1);
+        let revision = self.lyric_revision;
+        let online = !local::is_local(&video_id) || self.local_lyrics;
         cx.spawn(async move |this, cx| {
-            let found = cx
+            // Let rapid skips settle before starting any provider requests.
+            if !retry {
+                cx.background_executor().timer(Duration::from_millis(260)).await;
+            }
+            if !this
+                .update(cx, |app, _| app.generation == generation && app.lyric_revision == revision)
+                .unwrap_or(false)
+            {
+                return;
+            }
+            let id = video_id.clone();
+            let (found, unavailable, save) = cx
                 .background_executor()
                 .spawn(async move {
-                    // Found before: from disk, at once. Otherwise asked for, and kept.
-                    if let Some(found) = lyrics::cached(&video_id) {
-                        return found;
+                    if let Some(own) = sidecar(&id, mode, online) {
+                        return (vec![own], false, false);
                     }
-                    let found = youtube.lyrics(&video_id, &title, &artist, length);
-                    lyrics::keep(&video_id, &found);
-                    found
+                    if !online {
+                        return (vec![], false, false);
+                    }
+                    if lookup.is_some() || local::is_local(&id) {
+                        // The path and local file identifier never go to a provider.
+                        let (title, artist) = lookup.unwrap_or((title, artist));
+                        let (list, down) = lyrics::fetch_status(&youtube.client(), &title, &artist, length);
+                        return (list, down, false);
+                    }
+                    if youtube::VideoId::parse(&id).is_none() {
+                        return (vec![], false, false);
+                    }
+                    if !retry {
+                        if let Some(list) = lyrics::cached(&id, length.as_secs()) {
+                            return (list, false, false);
+                        }
+                    }
+                    let (list, down) = youtube.lyrics_status(&id, &title, &artist, length);
+                    (list, down, true)
                 })
                 .await;
-            let _ = this.update(cx, |app, cx| {
-                if app.generation != generation {
+            // Only save the reply if a manual search or a track change has not superseded it.
+            let found = if save && !found.is_empty() {
+                if !this
+                    .read_with(cx, |app, _| app.generation == generation && app.lyric_revision == revision)
+                    .unwrap_or(false)
+                {
                     return;
                 }
+                cx.background_executor()
+                    .spawn(async move {
+                        lyrics::keep(&video_id, &found);
+                        found
+                    })
+                    .await
+            } else {
+                found
+            };
+            let _ = this.update(cx, |app, cx| {
+                if app.generation != generation || app.lyric_revision != revision {
+                    return;
+                }
+                app.lyric_tools.busy = false;
+                if mode == Lookup::Correct && !found.is_empty() {
+                    if let (Some(track), Some(credit)) = (app.current(), corrected) {
+                        if let Ok(value) = serde_json::to_string(&credit) {
+                            settings::set(&settings::song_key("lyrics_credit", &track.video_id), &value);
+                        }
+                        settings::remove(&settings::song_key("lyrics_source", &track.video_id));
+                    }
+                }
+                if retry && found.is_empty() && matches!(app.lyrics, Lyrics::Ready(_)) {
+                    app.note(t("No new lyrics found. Keeping your current lyrics."), cx);
+                    return;
+                }
+                app.lyric_style.unavailable = unavailable;
                 app.lyric_options = found.into_iter().filter(|f| !f.lines.is_empty()).collect();
-                // The source picked for this song, else the preferred one (Settings), else the best.
-                let key = app.current().map(|t| format!("lyrics_source.{}", t.video_id)).unwrap_or_default();
-                let position = |name: &str| app.lyric_options.iter().position(|f| f.source == name);
-                let chosen = settings::get(&key).and_then(|name| position(&name)).or_else(|| position(&app.preferred_source)).unwrap_or(0);
-                app.show_lyrics(chosen, cx);
+                app.show_lyrics(app.preferred_lyric_index(), cx);
+                if retry {
+                    if app.lyric_options.is_empty() {
+                        app.note(t("No matching lyrics found"), cx);
+                    } else {
+                        app.note(tf("Lyrics from {}", &[&app.lyrics_source]), cx);
+                    }
+                }
             });
         })
         .detach();
     }
 
+    fn import_lyrics(&mut self, cx: &mut Context<Self>) {
+        let generation = self.generation;
+        let dialog = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(t("Open LRC or TTML").into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = dialog.await else {
+                return;
+            };
+            let parsed = cx
+                .background_executor()
+                .spawn(async move { lyrics::from_lrc(paths.first()?) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.generation != generation {
+                    return;
+                }
+                let Some(found) = parsed else {
+                    app.note(t("Choose an LRC or TTML file up to 1 MB with line timestamps."), cx);
+                    return;
+                };
+                app.lyric_revision = app.lyric_revision.wrapping_add(1);
+                app.lyric_options.retain(|o| o.source != found.source);
+                app.lyric_options.insert(0, found);
+                app.extras_cache.retain(|k, _| !k.ends_with(":LRC") && !k.ends_with(":TTML"));
+                app.show_lyrics(0, cx);
+                app.note(t("Lyrics loaded for this playback"), cx);
+            });
+        })
+        .detach();
+    }
+
+    /// The explicit track choice wins over the global preference and the
+    /// automatic ranking. Local imports and drafts are never discarded by
+    /// changing a global preference.
+    fn preferred_lyric_index(&self) -> usize {
+        let selected = self
+            .current()
+            .and_then(|track| settings::get(&settings::song_key("lyrics_source", &track.video_id)));
+        let position = |name: &str| self.lyric_options.iter().position(|f| f.source == name);
+        selected
+            .and_then(|name| position(&name))
+            .or_else(|| position(&self.preferred_source))
+            .unwrap_or(0)
+    }
+
+    pub(super) fn apply_lyric_preference(&mut self, cx: &mut Context<Self>) {
+        if self.lyric_style.edit.is_some() || !lyrics::SOURCES.contains(&self.lyrics_source.as_ref()) {
+            return;
+        }
+        let chosen = self.preferred_lyric_index();
+        if self
+            .lyric_options
+            .get(chosen)
+            .is_some_and(|f| f.source != self.lyrics_source.as_ref())
+        {
+            self.show_lyrics(chosen, cx);
+        }
+    }
+
     /// Shows version `i` of the song's lyrics (from `lyric_options`), from where the song is.
     pub(crate) fn show_lyrics(&mut self, i: usize, cx: &mut Context<Self>) {
+        self.lyric_tools.busy = false;
+        self.lyric_style.edit = None;
         self.extras = LyricExtras::default();
         self.lyrics = match self.lyric_options.get(i) {
             Some(found) => {
                 self.lyric_motion = LyricMotion::new(found.lines.len());
                 self.lyrics_source = found.source.into();
                 self.lyrics_synced = found.synced;
-                let other = self.lyric_options.iter().filter(|alternative| alternative.synced && found.synced)
-                    .flat_map(|alternative| &alternative.lines).filter(|line| line.english.is_some())
+                let other = self
+                    .lyric_options
+                    .iter()
+                    .filter(|alternative| alternative.synced && found.synced)
+                    .flat_map(|alternative| &alternative.lines)
+                    .filter(|line| line.english.is_some())
                     .collect::<Vec<_>>();
-                let english: Vec<_> = found.lines.iter().map(|line| {
-                    line.english.clone().or_else(|| other.iter().filter(|candidate| {
-                        candidate.text == line.text && candidate.at.abs_diff(line.at) <= Duration::from_millis(750)
-                    }).min_by_key(|candidate| candidate.at.abs_diff(line.at)).and_then(|candidate| candidate.english.clone()))
-                        .filter(|text| text.trim() != line.text.trim())
-                }).collect();
+                let english: Vec<_> = found
+                    .lines
+                    .iter()
+                    .map(|line| {
+                        line.english
+                            .clone()
+                            .or_else(|| {
+                                other
+                                    .iter()
+                                    .filter(|candidate| {
+                                        candidate.text == line.text && candidate.at.abs_diff(line.at) <= Duration::from_millis(750)
+                                    })
+                                    .min_by_key(|candidate| candidate.at.abs_diff(line.at))
+                                    .and_then(|candidate| candidate.english.clone())
+                            })
+                            .filter(|text| text.trim() != line.text.trim())
+                    })
+                    .collect();
                 self.extras.english = english.iter().any(Option::is_some).then_some(english);
-                Lyrics::Ready(found.lines.clone())
+                Lyrics::Ready(Rc::from(found.lines.as_slice()))
             }
             None => Lyrics::Missing,
         };
+        if matches!(self.lyrics, Lyrics::Ready(_)) {
+            self.load_correction();
+        } else {
+            self.lyrics_synced = false;
+            self.lyrics_source = SharedString::default();
+        }
         self.fetch_extras(cx);
         cx.notify();
     }
@@ -181,8 +402,9 @@ impl NabyTune {
     /// next time the song plays.
     pub(crate) fn pick_lyrics(&mut self, i: usize, cx: &mut Context<Self>) {
         if let (Some(track), Some(found)) = (self.current(), self.lyric_options.get(i)) {
-            settings::set(&format!("lyrics_source.{}", track.video_id), found.source);
+            settings::set(&settings::song_key("lyrics_source", &track.video_id), found.source);
         }
+        self.lyric_revision = self.lyric_revision.wrapping_add(1);
         self.show_lyrics(i, cx);
     }
 
@@ -193,7 +415,14 @@ impl NabyTune {
         let texts: Vec<String> = lines.iter().map(|l| l.text.clone()).collect();
         let generation = self.generation;
         let source = self.lyrics_source.clone();
-        let key = self.current().map(|t| format!("{}:{}", t.video_id, source)).unwrap_or_default();
+        // LRC files and refreshed online sources can change under the same name.
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hash = DefaultHasher::new();
+        texts.hash(&mut hash);
+        let key = self
+            .current()
+            .map(|t| format!("{}:{}:{}", t.video_id, hash.finish(), source))
+            .unwrap_or_default();
         if self.extras.romaji.is_none() {
             self.extras.romaji = self.extras_cache.get(&key).cloned();
         }
@@ -203,18 +432,18 @@ impl NabyTune {
             self.extras.romaji_pending = true;
             self.extras.note = None;
             cx.spawn(async move |this, cx| {
-                let result = cx.background_executor().spawn(async move { romaji::romanize(&texts) }).await;
+                let (result, texts) = cx
+                    .background_executor()
+                    .spawn(async move { (romaji::romanize(&texts), texts) })
+                    .await;
                 let _ = this.update(cx, |app, cx| {
-                    // Another song, or another source's lines, by now: keep it for later only.
-                    if app.generation != generation || app.lyrics_source != source {
-                        if let Ok(romaji) = result {
-                            app.extras_cache.insert(key, romaji);
-                        }
-                        return;
-                    }
+                    if app.generation != generation || app.lyrics_source != source { return; }
+                    let Lyrics::Ready(lines) = &app.lyrics else { return; };
+                    if !lines.iter().map(|l| &l.text).eq(&texts) { return; }
                     app.extras.romaji_pending = false;
                     match result {
                         Ok(romaji) => {
+                            if app.extras_cache.len() >= 64 { app.extras_cache.clear(); }
                             app.extras_cache.insert(key, romaji.clone());
                             app.extras.romaji = Some(romaji);
                         }
@@ -227,15 +456,15 @@ impl NabyTune {
         }
     }
 
-    /// The lyric line being sung, a touch early as karaoke does: it lights as it begins.
+    /// A single timestamp convention for line and word highlighting.
     pub(crate) fn sung_line(&self) -> Option<usize> {
         let Lyrics::Ready(lines) = &self.lyrics else { return None };
         // Text without timings has no line being sung.
         if !self.lyrics_synced {
             return None;
         }
-        let now = self.lyric_now() + Duration::from_millis(150);
-        lines.iter().rposition(|l| l.at <= now)
+        let now = self.lyric_now()?;
+        lines.partition_point(|l| l.at <= now).checked_sub(1)
     }
 
     /// Lyrics show in the full-screen player, or in the side panel when that's open instead.
@@ -264,7 +493,44 @@ impl NabyTune {
         let lines = match &self.lyrics {
             Lyrics::Ready(lines) => lines.clone(),
             Lyrics::Loading => return message(t("Finding lyrics…").into()),
-            Lyrics::Missing => return message(t("No lyrics found for this song").into()),
+            Lyrics::Missing => {
+                return div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap_3()
+                    .child(t(
+                        if self.current().is_some_and(|tr| local::is_local(&tr.video_id)) && !self.local_lyrics {
+                            "Place a matching LRC or TTML beside the song, or open one here."
+                        } else if self.lyric_style.unavailable {
+                            "Lyric services are unavailable. Check your connection and retry."
+                        } else {
+                            "No lyrics found for this song"
+                        },
+                    ))
+                    .when(self.lyric_lookup_allowed(), |d| {
+                        d.child(
+                            library_page::button("find-lyrics", "\u{E721}", t("Find lyrics"), true)
+                                .on_click(cx.listener(|app, _, win, cx| app.open_lyric_search(win, cx))),
+                        )
+                    })
+                    .child(
+                        library_page::button(
+                            "retry-lyrics",
+                            "\u{E72C}",
+                            t(if self.lyric_tools.busy { "Finding lyrics…" } else { "Try again" }),
+                            false,
+                        )
+                        .on_click(cx.listener(|app, _, _, cx| app.retry_lyrics(cx))),
+                    )
+                    .child(
+                        library_page::button("open-lyrics", "\u{E8E5}", t("Open LRC or TTML"), false)
+                            .on_click(cx.listener(|app, _, _, cx| app.import_lyrics(cx))),
+                    )
+                    .into_any_element()
+            }
             Lyrics::Idle => return message(t("Play a song to see its lyrics").into()),
         };
         if !self.lyrics_synced {
@@ -275,10 +541,14 @@ impl NabyTune {
         }
 
         let mode = self.lyric_language;
-        let extras = self.lyric_extras(mode).map(<[_]>::to_vec);
+        let extras = match mode {
+            LyricLanguage::Original => None,
+            LyricLanguage::LatinBelow | LyricLanguage::LatinOnly => self.extras.romaji.as_deref(),
+            LyricLanguage::English => self.extras.english.as_deref(),
+        };
         let look = self.look;
-        let blur_on = self.blur_lyrics && look.blurs();
-        let now = self.lyric_now();
+        let blur_on = self.blur_lyrics && !self.high_contrast && look.blurs();
+        let now = self.lyric_now().unwrap_or_default();
         let active = self.sung_line();
         // Per look: how dim the other lines are, their weight, a size factor for all lines,
         // and how much bigger the sung one grows.
@@ -290,10 +560,28 @@ impl NabyTune {
             Look::Neon => (0.28, FontWeight::BOLD, 1.0, 1.06),
             Look::Single => unreachable!(),
         };
+        let size = size * self.lyric_style.scale();
+        let dim = if self.high_contrast { 0.75 } else { dim };
+        let grow = if self.reduced_motion { 1.0 } else { grow };
+        let centred = self.lyric_style.centered(look == Look::Center);
+        let metrics = lyric_layout::Metrics {
+            width: f32::from(window.viewport_size().width),
+            dpi: window.scale_factor(),
+            ui_scale: controls::scale(),
+            stage: self.full_screen.then_some(self.stage_layout),
+            style: *style,
+            font: self.lyric_style.family,
+            scale: size,
+            spacing: self.lyric_style.spacing(),
+            centered: centred,
+            look,
+            language: mode,
+            secondary: extras.is_some(),
+        };
         let motion = &mut self.lyric_motion;
         let viewport = motion.viewport.get();
         let target = {
-            let layout = motion.layout.borrow();
+            let layout = &motion.layout.borrow().rows;
             let offset = match active.and_then(|i| layout.get(i)) {
                 Some((top, height)) => viewport * style.anchor - (top + height / 2.0),
                 None => viewport * style.anchor - layout.first().map_or(0.0, |(_, h)| h / 2.0),
@@ -305,12 +593,21 @@ impl NabyTune {
         // outlive the gap between lines, and every frame of the glide redraws the blurred lines
         // at the display's rate (120 a second on many screens).
         let glide = Spring::visual(Duration::from_millis(480), 0.0).and_then(|s| s.rest(1.0, 8.0)).expect("valid spring");
-        let scroll = motion.scroll.frame(Motion::new(Target::default().y(target)).transition(Transition::Spring(glide)), window, cx);
+        let transition = if self.reduced_motion { Transition::Tween(Duration::from_millis(1), Easing::EaseOut) } else { Transition::Spring(glide) };
+        let scroll = motion.scroll.frame(Motion::new(Target::default().y(target)).transition(transition), window, cx);
 
         // Lines fade out towards the view's top and bottom edges rather than being cut there:
         // where each line sits now (the scroll as drawn this frame, plus its measured place).
         let scrolled = scroll.target().y_px();
-        let geometry: Vec<(f32, f32)> = motion.layout.borrow().clone();
+        let cached = motion.layout.borrow();
+        let geometry = &cached.rows;
+        let measure = cached.metrics != Some(metrics) || geometry.len() != lines.len();
+        let visible = if measure {
+            0..lines.len()
+        } else {
+            cached.visible(scrolled, viewport)
+        };
+        let origin = geometry.get(visible.start).map_or(0., |row| row.0);
         let fade_zone = (viewport * 0.16).clamp(48.0, 130.0);
         let edge_fade = |i: usize| -> f32 {
             if viewport <= 0.0 {
@@ -323,9 +620,10 @@ impl NabyTune {
         };
 
         let fade = Transition::Tween(Duration::from_millis(260), Easing::EaseOut);
-        let mut column = div().flex().flex_col().gap(px(style.gap * size)).px(px(style.pad));
+        let mut column = div().flex().flex_col().gap(px(style.gap * self.lyric_style.spacing() * size)).px(px(style.pad));
         let mut easing = false;
-        for (i, line) in lines.iter().enumerate() {
+        for i in visible.clone() {
+            let line = &lines[i];
             let lit = Some(i) == active;
             let opacity = motion.lines.get_mut(i).map(|state| {
                 state.frame(Motion::new(Target::default().opacity(if lit { 1.0 } else { dim })).transition(fade), window, cx)
@@ -346,7 +644,7 @@ impl NabyTune {
             });
             let text_size = style.text * size * scale;
             let at = line.at;
-            let (shown, secondary) = mode.display(&line.text, extra_at(extras.as_deref(), i));
+            let (shown, secondary) = mode.display(&line.text, extra_at(extras, i));
             let text = if shown.is_empty() { "♪" } else { shown };
             let row = div()
                 // The filter only where it shows: an unblurred line, or one far off screen,
@@ -355,17 +653,17 @@ impl NabyTune {
                 .id(("lyric", i))
                 .flex()
                 .flex_col()
-                .when(look == Look::Center, |d| d.items_center())
+                .when(centred, |d| d.items_center())
                 .cursor_pointer()
-                .font_family(DISPLAY)
+                .font_family(self.lyric_style.font())
                 .text_size(px(text_size))
                 .line_height(px(style.line_height * size * scale))
                 .font_weight(weight)
-                .when(look == Look::Center, |d| d.text_center())
+                .when(centred, |d| d.text_center())
                 .when(look == Look::Neon && lit, |d| d.text_color(rgb(accent())))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if this.length > Duration::ZERO {
-                        this.seek(at.as_secs_f32() / this.length.as_secs_f32());
+                        this.seek_to(this.lyric_position(at));
                     }
                     cx.notify();
                 }));
@@ -419,7 +717,7 @@ impl NabyTune {
             } else {
                 row.child(text.to_owned())
             };
-            let row = row.children(secondary.map(|text| extras_under(text, text_size, look == Look::Center)));
+            let row = row.children(secondary.map(|text| extras_under(text, text_size, centred)));
             let row = match opacity {
                 Some(f) => f.apply(row).into_any_element(),
                 None => row.into_any_element(),
@@ -431,9 +729,22 @@ impl NabyTune {
             window.request_animation_frame();
         }
         let layout = motion.layout.clone();
-        let column = column.on_children_prepainted(move |bounds, _, _| {
+        let column = column.on_children_prepainted(move |bounds, window, _| {
+            if bounds.len() != visible.len() {
+                return;
+            }
             let first = bounds.first().map_or(0.0, |b| f32::from(b.origin.y));
-            *layout.borrow_mut() = bounds.iter().map(|b| (f32::from(b.origin.y) - first, f32::from(b.size.height))).collect();
+            let mut layout = layout.borrow_mut();
+            layout.metrics = Some(metrics);
+            layout.update(
+                visible.clone(),
+                bounds
+                    .iter()
+                    .map(|b| (origin + (f32::from(b.origin.y) - first), f32::from(b.size.height))),
+            );
+            if measure {
+                window.request_animation_frame();
+            }
         });
         let viewport_cell = motion.viewport.clone();
         div()
@@ -444,7 +755,7 @@ impl NabyTune {
                     viewport_cell.set(f32::from(b.size.height));
                 }
             })
-            .child(div().size_full().overflow_hidden().child(scroll.apply(column)))
+            .child(div().size_full().overflow_hidden().child(scroll.apply(column).top(px(scrolled + origin))))
             .into_any_element()
     }
 
@@ -455,6 +766,7 @@ impl NabyTune {
         };
         match &self.lyrics {
             Lyrics::Ready(lines) => {
+                if !self.lyrics_synced { return self.plain_lyrics(style, lines); }
                 let lines = lines.clone();
                 self.single_line(style, &lines, window, cx)
             }
@@ -465,8 +777,8 @@ impl NabyTune {
 
     /// Lyrics without timings (YouTube Music's own text): every line plain, scrolled by hand.
     fn plain_lyrics(&self, style: &LyricStyle, lines: &[lyrics::Line]) -> AnyElement {
-        let text = style.text * 0.8;
-        let mut column = div().flex().flex_col().gap(px(style.gap * 0.7)).px(px(style.pad)).pb(px(40.0));
+        let text = style.text * self.lyric_style.scale() * 0.8;
+        let mut column = div().flex().flex_col().gap(px(style.gap * self.lyric_style.spacing() * 0.7)).px(px(style.pad)).pb(px(40.0));
         column = column.child(
             div()
                 .text_size(px(12.0))
@@ -479,9 +791,10 @@ impl NabyTune {
                 div()
                     .flex()
                     .flex_col()
-                    .font_family(DISPLAY)
+                    .font_family(self.lyric_style.font())
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_size(px(text))
+                    .when(self.lyric_style.centered(false), |d| d.text_center())
                     .line_height(px(text * 1.3))
                     .text_color(rgba(0xffffffd9))
                     .child(shown.to_owned())
@@ -511,12 +824,23 @@ impl NabyTune {
         }
         let frame = motion.single.frame(
             Motion::new(Target::default().y(0.0).opacity(1.0))
-                .initial(Target::default().y(30.0).opacity(0.0))
+                .initial(if self.reduced_motion {
+                    Target::default().y(0.).opacity(1.)
+                } else {
+                    Target::default().y(18.).opacity(0.)
+                })
                 .transition(Transition::Spring(spring)),
             window,
             cx,
         );
-        let big = style.text * 1.35;
+        let compact = style.gap == 0. && style.text <= 24.;
+        let mut big = style.text * self.lyric_style.scale() * 1.35;
+        if compact {
+            big = big.min(if style.text <= 16. { 19. } else { 27. });
+            if main.chars().count() > 40 {
+                big *= 0.85;
+            }
+        }
         let at = active.map(|i| lines[i].at);
         div()
             .size_full()
@@ -524,37 +848,42 @@ impl NabyTune {
             .flex_col()
             .items_center()
             .justify_center()
-            .gap(px(big * 0.7))
-            .px(px(32.0))
+            .gap(px(if compact { 4. } else { big * 0.44 }))
+            .px(px(if compact { 8. } else { 32.0 }))
             .text_center()
             .child(
                 frame.apply(
                     div()
                         .id("single-line")
                         .cursor_pointer()
-                        .font_family(DISPLAY)
+                        .font_family(self.lyric_style.font())
                         .font_weight(FontWeight::BOLD)
                         .flex()
                         .flex_col()
                         .items_center()
                         .text_size(px(big))
                         .line_height(px(big * 1.25))
-                        .child(main)
-                        .children(secondary.as_deref().map(|line| extras_under(line, big, true)))
+                        .child(div().when(compact, |d| d.line_clamp(2)).child(main))
+                        .children(
+                            secondary
+                                .as_deref()
+                                .map(|line| extras_under(line, big, true).when(compact, |d| d.line_clamp(2))),
+                        )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if let Some(at) = at.filter(|_| this.length > Duration::ZERO) {
-                                this.seek(at.as_secs_f32() / this.length.as_secs_f32());
+                                this.seek_to(this.lyric_position(at));
                             }
                             cx.notify();
                         })),
                 ),
             )
-            .when_some(upcoming, |d, next| {
+            .when_some(upcoming.filter(|_| !compact || secondary.is_none()), |d, next| {
                 d.child(
                     div()
-                        .font_family(DISPLAY)
+                        .font_family(self.lyric_style.font())
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_size(px(style.text * 0.62))
+                        .text_size(px((style.text * 0.62).max(11.)))
+                        .when(compact, |d| d.truncate().max_w_full())
                         .text_color(rgba(TERTIARY))
                         .child(next),
                 )
@@ -563,12 +892,9 @@ impl NabyTune {
     }
 
     /// "Aa" in the side panel's header: opens the look menu below it.
-    pub(crate) fn look_button(&self, anchor: LookAnchor, cx: &mut Context<Self>) -> AnyElement {
-        let open = self.look_menu == Some(anchor);
-        let id = match anchor {
-            LookAnchor::Stage => "look-stage",
-            LookAnchor::Panel => "look-panel",
-        };
+    pub(crate) fn look_button(&self, cx: &mut Context<Self>) -> AnyElement {
+        let open = self.player_menu == Some(PlayerMenu::Panel);
+        let id = "look-panel";
         div()
             .relative()
             .child(
@@ -580,7 +906,7 @@ impl NabyTune {
                     .justify_center()
                     .rounded(px(8.0))
                     .cursor_pointer()
-                    .font_family(DISPLAY)
+                    .font_family(self.lyric_style.font())
                     .text_size(px(14.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(if open { rgb(0xffffff) } else { rgba(SECONDARY) })
@@ -588,11 +914,7 @@ impl NabyTune {
                     .hover(|s| s.bg(rgba(SUBTLE_STRONG)).text_color(rgb(0xffffff)))
                     .child("Aa")
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        // The mouse-down that closed the menu is this click's own: leave it closed.
-                        if this.look_menu_closed.elapsed() > Duration::from_millis(300) {
-                            this.look_menu = if this.look_menu == Some(anchor) { None } else { Some(anchor) };
-                        }
-                        cx.notify();
+                        this.toggle_menu(PlayerMenu::Panel, cx);
                     })),
             )
             .when(open, |d| d.child(deferred(div().absolute().top(px(36.0)).right_0().child(self.look_menu_card(cx))).with_priority(1)))
@@ -600,26 +922,50 @@ impl NabyTune {
     }
 
     /// The look menu: six looks with a line each, then a small switch for blur.
+    fn lyric_lookup_allowed(&self) -> bool {
+        self.current().is_some_and(|tr| !local::is_local(&tr.video_id) || self.local_lyrics)
+    }
+
     pub(crate) fn look_menu_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut card = div()
+        let card = div()
             .id("look-menu")
-            .w(px(240.0))
+            .w(px(310.))
+            .max_h(px(if self.player_menu == Some(PlayerMenu::Lyrics) { 510. } else { 400. }))
+            .overflow_y_scroll()
             .p(px(6.0))
-            .flex()
-            .flex_col()
             .gap(px(2.0))
             .rounded(px(12.0))
-            .bg(rgba(GLASS))
-            .backdrop_blur(px(24.0))
+            .bg(rgb(0x222225))
             .border_1()
             .border_color(rgba(STROKE))
             .shadow_lg()
             .occlude()
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                this.look_menu = None;
-                this.look_menu_closed = Instant::now();
+                this.dismiss_player_menu();
                 cx.notify();
             }))
+            .when(self.current().is_some(), |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_wrap()
+                        .p_1()
+                        .gap_1()
+                        .when(self.lyric_lookup_allowed(), |d| {
+                            d.child(
+                                library_page::button("lyrics-find-song", "\u{E721}", t("Find lyrics"), false)
+                                    .on_click(cx.listener(|app, _, win, cx| app.open_lyric_search(win, cx))),
+                            )
+                        })
+                        .when(matches!(self.lyrics, Lyrics::Ready(_)), |d| {
+                            d.child(
+                                library_page::button("lyrics-sync-song", "\u{E823}", t("Sync lyrics"), false)
+                                    .on_click(cx.listener(|app, _, _, cx| app.open_timing(cx))),
+                            )
+                        }),
+                )
+            })
             .child(
                 div()
                     .px(px(10.0))
@@ -630,45 +976,53 @@ impl NabyTune {
                     .text_color(rgba(TERTIARY))
                     .child(t("LYRIC STYLE")),
             );
-        for (n, look) in Look::ALL.into_iter().enumerate() {
-            let selected = look == self.look;
-            card = card.child(
-                div()
-                    .id(("look", n))
-                    .h(px(42.0))
-                    .px(px(10.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(10.0))
-                    .rounded(px(8.0))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgba(SUBTLE)))
-                    .when(selected, |d| d.bg(rgba(SUBTLE)))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .text_size(px(13.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(if selected { rgb(0xffffff) } else { rgba(0xffffffcc) })
-                                    .child(look.name()),
-                            )
-                            .child(div().text_size(px(11.0)).text_color(rgba(TERTIARY)).truncate().child(look.hint())),
-                    )
-                    .child(div().size(px(6.0)).rounded_full().when(selected, |d| d.bg(rgb(accent()))))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.look = look;
-                        settings::set("lyric_look", look.key());
-                        this.look_menu = None;
-                        this.look_menu_closed = Instant::now();
-                        cx.notify();
-                    })),
-            );
-        }
+        let chip = |id: (&'static str, usize), width: f32, label: &'static str, selected: bool| {
+            crate::controls::control(div().id(id), label)
+                .aria_selected(selected)
+                .h(px(32.))
+                .w(px(width))
+                .rounded(px(7.))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(12.))
+                .bg(if selected { rgba(accent_wash(0x32)) } else { rgba(SUBTLE) })
+                .border_1()
+                .border_color(if selected { rgb(accent()) } else { rgba(0xffffff10) })
+                .hover(|s| s.bg(rgba(SUBTLE_STRONG)))
+                .child(label)
+        };
+        let looks = div()
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .gap(px(4.))
+            .children(Look::ALL.into_iter().enumerate().map(|(n, look)| {
+                chip(("look", n), 95., look.name(), self.look == look).on_click(cx.listener(move |app, _, _, cx| {
+                    app.look = look;
+                    settings::set("lyric_look", look.key());
+                    app.lyric_motion.scroll = MotionState::default();
+                    cx.notify();
+                }))
+            }));
+        let languages = div()
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .gap(px(4.))
+            .children(LyricLanguage::ALL.into_iter().enumerate().map(|(n, mode)| {
+                chip(("look-language", n), 145., mode.label(), self.lyric_language == mode)
+                    .on_click(cx.listener(move |app, _, _, cx| app.set_lyric_language(mode, cx)))
+            }));
+        let card = card.child(looks).child(
+            div()
+                .px_2()
+                .pt_1()
+                .text_size(px(11.))
+                .text_color(rgba(TERTIARY))
+                .child(self.look.hint()),
+        );
         // Small switches: the knob slides right and the track lights when on.
         let switch_row = |id: &'static str, label: &'static str, on: bool, dimmed: bool| {
             div()
@@ -695,9 +1049,7 @@ impl NabyTune {
                         .child(div().size(px(14.0)).rounded_full().bg(if on { rgb(on_accent()) } else { rgb(0xffffff) })),
                 )
         };
-        // Romaji has its own button on the full-screen player's rail (stage_rail); the side
-        // panel, too narrow for it, keeps it here.
-        let in_panel = self.look_menu == Some(LookAnchor::Panel);
+        // Full screen has its own language button.
         let footnote = self.lyric_language_note();
         // Every version of the lyrics found, to pick another when the shown one is off.
         let mut sources = div().flex().flex_col().gap(px(1.0));
@@ -732,19 +1084,58 @@ impl NabyTune {
         }
         let has_sources = !self.lyric_options.is_empty();
         card.child(div().my(px(4.0)).mx(px(6.0)).h(px(1.0)).bg(rgba(STROKE)))
-            .child(switch_row("look-blur", t("Blur other lines"), self.blur_lyrics, !self.look.blurs()).on_click(cx.listener(|this, _, _, cx| {
-                this.blur_lyrics = !this.blur_lyrics;
-                settings::set("blur_lyrics", if this.blur_lyrics { "1" } else { "0" });
-                cx.notify();
-            })))
-            .when(in_panel, |d| {
-                d.children(LyricLanguage::ALL.into_iter().filter(|mode| *mode != LyricLanguage::Original).map(|mode| {
-                    switch_row(mode.key(), mode.label(), self.lyric_language == mode, false)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let language = if this.lyric_language == mode { LyricLanguage::Original } else { mode };
-                            this.set_lyric_language(language, cx);
-                        }))
-                }))
+            .child(
+                switch_row("look-blur", t("Blur other lines"), self.blur_lyrics, !self.look.blurs()).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.blur_lyrics = !this.blur_lyrics;
+                        settings::set("blur_lyrics", if this.blur_lyrics { "1" } else { "0" });
+                        cx.notify();
+                    },
+                )),
+            )
+            .when(self.player_menu == Some(PlayerMenu::Panel), |d| {
+                d.child(div().px_2().py_1().font_weight(FontWeight::SEMIBOLD)
+                    .text_size(px(11.)).text_color(rgba(TERTIARY)).child(t("LANGUAGE")))
+                    .child(languages)
+                    .when_some(footnote, |d, note| {
+                        d.child(div().px_2().pt_1().text_size(px(11.)).text_color(rgba(TERTIARY)).child(note))
+                    })
+            })
+            .when(self.current().is_some(), |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_1()
+                        .mt_2()
+                        .child(
+                            library_page::button("look-import", "\u{E8E5}", t("Open file"), false)
+                                .on_click(cx.listener(|app, _, _, cx| app.import_lyrics(cx))),
+                        )
+                        .child(
+                            library_page::button(
+                                "look-retry",
+                                "\u{E72C}",
+                                t(if self.lyric_tools.busy { "Finding lyrics…" } else { "Try again" }),
+                                false,
+                            )
+                            .on_click(cx.listener(|app, _, _, cx| app.retry_lyrics(cx))),
+                        )
+                        .when(self.sung_line().is_some(), |d| {
+                            d.child(
+                                library_page::button("look-copy", "\u{E8C8}", t("Copy line"), false).on_click(cx.listener(
+                                    |app, _, _, cx| {
+                                        if let (Some(i), Lyrics::Ready(lines)) = (app.sung_line(), &app.lyrics) {
+                                            if let Some(line) = lines.get(i) {
+                                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(line.text.clone()));
+                                                app.note(t("Line copied"), cx);
+                                            }
+                                        }
+                                    },
+                                )),
+                            )
+                        }),
+                )
             })
             .when(has_sources, |d| {
                 d.child(div().my(px(4.0)).mx(px(6.0)).h(px(1.0)).bg(rgba(STROKE)))
@@ -789,29 +1180,18 @@ impl NabyTune {
                         .gap(px(4.0))
                         .text_size(px(13.0))
                         .child(div().flex_1().child(t("Timing")))
-                        .child(nudge("timing-minus", "\u{E738}", -250))
-                        .child(div().w(px(54.0)).text_center().text_size(px(12.0)).text_color(rgba(SECONDARY)).child(format!("{:+.2} s", self.lyric_offset as f32 / 1000.0)))
-                        .child(nudge("timing-plus", "\u{E710}", 250)),
+                        .child(nudge("timing-minus", "\u{E738}", -100))
+                        .child(
+                            div()
+                                .w(px(54.0))
+                                .text_center()
+                                .text_size(px(12.0))
+                                .text_color(rgba(SECONDARY))
+                                .child(format!("{:+.2} s", self.lyric_offset as f32 / 1000.0)),
+                        )
+                        .child(nudge("timing-plus", "\u{E710}", 100)),
                 )
             })
-            .when_some(footnote, |d, note| d.child(div().px(px(10.0)).pt(px(4.0)).pb(px(2.0)).text_size(px(11.0)).text_color(rgba(TERTIARY)).child(note)))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn displays_the_same_reading_across_lyric_views() {
-        let original = "같이 걸어요";
-        let reading = Some("Gachi georeoyo");
-        assert_eq!(LyricLanguage::LatinBelow.display(original, reading), (original, reading));
-        assert_eq!(LyricLanguage::LatinOnly.display(original, reading), ("Gachi georeoyo", None));
-        assert_eq!(LyricLanguage::LatinOnly.display("Hello", None), ("Hello", None));
-        assert_eq!(LyricLanguage::LatinBelow.display("Hello", Some("Hello")), ("Hello", None));
-        assert_eq!(LyricLanguage::English.display(original, Some("Let's walk together")), (original, Some("Let's walk together")));
-        assert!(LyricLanguage::ALL.into_iter().all(|mode| LyricLanguage::from_key(mode.key()) == mode));
     }
 }
 
@@ -827,4 +1207,48 @@ fn extras_under(text: &str, size: f32, centred: bool) -> gpui::Div {
         .text_color(rgba(0xffffffcc))
         .when(centred, |d| d.text_center())
         .child(text.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn offline_and_automatic_queries_prefer_a_local_lrc() {
+        let file = std::env::temp_dir().join(format!(
+            "naby-sidecar-{}-{}.lrc",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut bytes = vec![0xff, 0xfe];
+        bytes.extend(
+            "[00:01.25]First line\n[00:05.00]Second line"
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes),
+        );
+        std::fs::write(&file, bytes).unwrap();
+        let id = format!("file:{}", file.with_extension("flac").display());
+        let automatic = sidecar(&id, Lookup::Auto, true);
+        let offline = sidecar(&id, Lookup::Retry, false);
+        let manual = sidecar(&id, Lookup::Correct, true);
+        std::fs::remove_file(file).unwrap();
+        assert_eq!(automatic.unwrap().lines[0].at, Duration::from_millis(1250));
+        assert!(offline.unwrap().synced);
+        assert!(manual.is_none());
+    }
+
+    #[test]
+    fn displays_the_same_reading_across_lyric_views() {
+        let original = "같이 걸어요";
+        let reading = Some("Gachi georeoyo");
+        assert_eq!(LyricLanguage::LatinBelow.display(original, reading), (original, reading));
+        assert_eq!(LyricLanguage::LatinOnly.display(original, reading), ("Gachi georeoyo", None));
+        assert_eq!(LyricLanguage::LatinOnly.display("Hello", None), ("Hello", None));
+        assert_eq!(LyricLanguage::LatinBelow.display("Hello", Some("Hello")), ("Hello", None));
+        assert_eq!(LyricLanguage::English.display(original, Some("Let's walk together")), (original, Some("Let's walk together")));
+        assert!(LyricLanguage::ALL.into_iter().all(|mode| LyricLanguage::from_key(mode.key()) == mode));
+    }
 }

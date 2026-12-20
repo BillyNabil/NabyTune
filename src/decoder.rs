@@ -1,10 +1,5 @@
-//! A whole audio file in memory, decoded by symphonia into a rodio source: AAC in
-//! (fragmented) MP4 from YouTube, FLAC or ALAC from lossless addons, and the rest symphonia
-//! knows. The container is told by its first bytes.
-//!
-//! The bytes are handed over as a `Cursor`, which tells symphonia the stream's
-//! length; YouTube's DASH files are fragmented MP4, and reading them as an
-//! unbounded stream doesn't work.
+//! Symphonia decodes local files, buffered addons and progressive YouTube streams.
+//! The first packet describes the signal sent to the output device.
 
 use std::io::Cursor;
 use std::time::Duration;
@@ -14,7 +9,7 @@ use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::{DecoderOptions, CODEC_TYPE_NULL};
 use symphonia::core::errors::Error;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
-use symphonia::core::io::MediaSourceStream;
+use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 use symphonia::core::units::Time;
@@ -29,6 +24,9 @@ pub struct AudioSource {
     channels: u16,
     rate: u32,
     duration: Option<Duration>,
+    failure: Option<String>,
+    #[allow(dead_code)] // The standalone decoder examples only inspect samples.
+    pub quality: String,
 }
 
 /// A track's encoded bytes, shared: the playing decoder reads them, and the audio engine keeps
@@ -56,7 +54,11 @@ impl AsRef<[u8]> for Bytes {
 
 impl AudioSource {
     pub fn new(bytes: impl Into<Bytes>) -> Result<Self, String> {
-        let stream = MediaSourceStream::new(Box::new(Cursor::new(bytes.into())), Default::default());
+        Self::open(Box::new(Cursor::new(bytes.into())))
+    }
+
+    pub fn open(input: Box<dyn MediaSource>) -> Result<Self, String> {
+        let stream = MediaSourceStream::new(input, Default::default());
         // No hint: the bytes say what they are ("ftyp", "fLaC", "OggS", "ID3"…).
         let hint = Hint::new();
         let probed = symphonia::default::get_probe()
@@ -77,11 +79,26 @@ impl AudioSource {
         }
         // Fragmented MP4 (DASH, HLS) states no length up front: 0 there means "not said".
         .filter(|d| !d.is_zero());
+        use symphonia::core::codecs::{CODEC_TYPE_AAC, CODEC_TYPE_ALAC, CODEC_TYPE_FLAC, CODEC_TYPE_MP3, CODEC_TYPE_VORBIS};
+        let codec = match params.codec {
+            CODEC_TYPE_AAC => "AAC",
+            CODEC_TYPE_MP3 => "MP3",
+            CODEC_TYPE_VORBIS => "Vorbis",
+            CODEC_TYPE_FLAC => "FLAC",
+            CODEC_TYPE_ALAC => "ALAC",
+            _ => "PCM",
+        };
+        let quality = match (params.bits_per_sample, params.sample_rate) {
+            (Some(bits), Some(rate)) => format!("{codec} {bits}-bit/{} kHz", rate as f64 / 1000.0),
+            _ => codec.to_string(),
+        };
         let mut source = Self {
+            quality,
             track_id: track.id,
             channels: params.channels.map_or(2, |c| c.count() as u16),
             rate: params.sample_rate.unwrap_or(44_100),
             duration,
+            failure: None,
             format,
             decoder,
             buffer: Vec::new(),
@@ -89,17 +106,27 @@ impl AudioSource {
         };
         // The first packet tells the truth about the layout even when the container doesn't.
         if !source.refill() {
-            return Err("no audio in the stream".into());
+            return Err(source.failure.unwrap_or_else(|| "no audio in the stream".into()));
         }
         Ok(source)
     }
 
     /// Decodes the next packet of our track into `buffer`. False at the end of the stream.
     fn refill(&mut self) -> bool {
+        if self.failure.is_some() {
+            return false;
+        }
+        let mut damaged = 0;
         loop {
             let packet = match self.format.next_packet() {
                 Ok(packet) => packet,
-                Err(_) => return false,
+                // Symphonia signals the normal end with UnexpectedEof. A network
+                // short read is converted to InvalidData by the range reader.
+                Err(Error::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof && damaged == 0 => return false,
+                Err(e) => {
+                    self.failure = Some(format!("demux: {e}"));
+                    return false;
+                }
             };
             if packet.track_id() != self.track_id {
                 continue;
@@ -107,7 +134,14 @@ impl AudioSource {
             match self.decoder.decode(&packet) {
                 Ok(decoded) => {
                     let spec = *decoded.spec();
-                    self.channels = spec.channels.count() as u16;
+                    let channels = spec.channels.count() as u16;
+                    if channels == 0 || channels > 32 || spec.rate == 0 || spec.rate > 768_000
+                        || (!self.buffer.is_empty() && (channels != self.channels || spec.rate != self.rate))
+                    {
+                        self.failure = Some("invalid or changing output format".into());
+                        return false;
+                    }
+                    self.channels = channels;
                     self.rate = spec.rate;
                     let mut samples = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
                     samples.copy_interleaved_ref(decoded);
@@ -118,9 +152,13 @@ impl AudioSource {
                         return true;
                     }
                 }
-                // A damaged packet: skip it, as players do.
-                Err(Error::DecodeError(_)) => continue,
-                Err(_) => return false,
+                // Skip an isolated damaged packet. A broken stream must not
+                // masquerade as the end of the song, or loop forever.
+                Err(Error::DecodeError(_)) if damaged < 8 => damaged += 1,
+                Err(e) => {
+                    self.failure = Some(format!("decode: {e}"));
+                    return false;
+                }
             }
         }
     }
@@ -163,6 +201,10 @@ impl crate::prefetch::Decode for AudioSource {
         true
     }
 
+    fn failure(&self) -> Option<String> {
+        self.failure.clone()
+    }
+
     fn seek_to(&mut self, to: Duration) -> Result<(), String> {
         rodio::Source::try_seek(self, to).map_err(|e| e.to_string())
     }
@@ -189,6 +231,7 @@ impl rodio::Source for AudioSource {
             .seek(SeekMode::Accurate, SeekTo::Time { time: Time::from(pos.as_secs_f64()), track_id: Some(self.track_id) })
             .map_err(|e| SeekError::Other(Box::new(e)))?;
         self.decoder.reset();
+        self.failure = None;
         self.buffer.clear();
         self.pos = 0;
         Ok(())

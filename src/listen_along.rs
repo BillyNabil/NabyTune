@@ -62,6 +62,29 @@ fn format_code(plain: &str) -> String {
     plain.as_bytes().chunks(4).map(|c| String::from_utf8_lossy(c).into_owned()).collect::<Vec<_>>().join("-")
 }
 
+/// Normalize a relay once, before opening a reader or sending anything.
+pub fn relay_url(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.chars().any(char::is_whitespace) || raw.contains('\\') { return None; }
+    let input = if raw.contains("://") { raw.to_owned() } else { format!("https://{raw}") };
+    let url = reqwest::Url::parse(&input).ok()?;
+    let local = matches!(url.host_str()?, "localhost" | "127.0.0.1" | "[::1]");
+    if !(url.scheme() == "https" || local && url.scheme() == "http")
+        || !url.username().is_empty() || url.password().is_some() || url.fragment().is_some() || url.query().is_some() {
+        return None;
+    }
+    Some(url.as_str().trim_end_matches('/').to_owned())
+}
+
+#[test]
+fn validates_relays_before_contact() {
+    assert_eq!(relay_url("ntfy.sh/").as_deref(), Some(DEFAULT_RELAY));
+    assert!(relay_url("http://localhost:9001").is_some());
+    for invalid in ["https://", "http://public.test", "https://name@host.test", "ftp://example.org", "https://example.org?auth"] {
+        assert!(relay_url(invalid).is_none(), "{invalid}");
+    }
+}
+
 /// A code typed or pasted (dashes, spaces and case as they come, misread letters taken for
 /// what they look like), with the relay when the invite names one ("…@relay.example.com").
 /// The code may sit anywhere in the text pasted, such as a whole invite message.
@@ -85,9 +108,10 @@ pub fn parse_invite(text: &str) -> Option<(String, Option<String>)> {
         if plain.len() != CODE_LEN || !plain.bytes().all(|b| ALPHABET.contains(&b)) {
             return None;
         }
-        let relay = relay.map(|r| r.trim_end_matches('/')).filter(|r| !r.is_empty()).map(|r| {
-            if r.starts_with("http://") || r.starts_with("https://") { r.to_string() } else { format!("https://{r}") }
-        });
+        let relay = match relay {
+            Some(r) => Some(relay_url(r)?),
+            None => None,
+        };
         Some((format_code(&plain), relay))
     };
     text.split_whitespace().find_map(read).or_else(|| read(&text.replace(' ', "")))
@@ -132,8 +156,8 @@ impl Song {
     }
     fn from_json(v: &Value) -> Option<Self> {
         let text = |k: &str| v[k].as_str().unwrap_or("").to_string();
-        let id = v["id"].as_str().filter(|id| !id.is_empty() && !id.starts_with("file:"))?.to_string();
-        Some(Self { id, title: text("title"), artist: text("artist"), detail: text("detail"), duration: text("duration"), thumbnail: v["thumbnail"].as_str().map(str::to_string) })
+        let id = crate::youtube::VideoId::parse(v["id"].as_str()?)?.get().to_owned();
+        Some(Self { id, title: text("title"), artist: text("artist"), detail: text("detail"), duration: text("duration"), thumbnail: v["thumbnail"].as_str().filter(|s| crate::share::shared_cover(s)).map(str::to_string) })
     }
 }
 
@@ -143,7 +167,7 @@ impl Song {
 pub struct HostState {
     pub host: String,
     pub song: Option<Song>,
-    /// The host plays a file from their PC: its name only, nothing to play along to.
+    /// An empty marker when the host plays a file. Older clients may send a title.
     pub local: Option<String>,
     pub next: Option<Song>,
     pub playing: bool,
@@ -156,7 +180,7 @@ pub struct HostState {
 impl HostState {
     /// Where the host is at `now` (Unix ms), as far as can be told.
     pub fn position_at(&self, now: u64) -> Duration {
-        let ms = if self.playing { self.position_ms + now.saturating_sub(self.at) } else { self.position_ms };
+        let ms = if self.playing { self.position_ms.saturating_add(now.saturating_sub(self.at)) } else { self.position_ms };
         Duration::from_millis(ms)
     }
 }
@@ -408,7 +432,7 @@ mod tests {
 
     #[test]
     fn messages_round_trip() {
-        let song = Song { id: "dQw4w9WgXcQ".into(), title: "Song".into(), artist: "Artist".into(), detail: "Artist • Album".into(), duration: "3:33".into(), thumbnail: Some("https://x/y.jpg".into()) };
+        let song = Song { id: "dQw4w9WgXcQ".into(), title: "Song".into(), artist: "Artist".into(), detail: "Artist • Album".into(), duration: "3:33".into(), thumbnail: Some("https://i.ytimg.com/y.jpg".into()) };
         let state = HostState { host: "Billy".into(), song: Some(song.clone()), local: None, next: None, playing: true, position_ms: 61_000, at: 1_700_000_000_000, requests: true };
         for m in [
             Message::State(state.clone()),
@@ -420,6 +444,12 @@ mod tests {
             assert_eq!(Message::from_json(&m.to_json()), Some(m.clone()));
             assert!(m.to_json().len() < 4096, "fits one ntfy message");
         }
+        let unknown = json!({"kind":"add", "song":{"id":"invalid"}});
+        assert!(Message::from_json(&unknown.to_string()).is_none());
+        let invalid_art = json!({"id":song.id, "thumbnail":"https://unknown.test/img"});
+        assert!(Song::from_json(&invalid_art).unwrap().thumbnail.is_none());
+        let long = HostState { position_ms: u64::MAX, ..state.clone() };
+        assert_eq!(long.position_at(state.at + 1), Duration::from_millis(u64::MAX));
         // Where the host is, a moment later: on if it plays, still if it's paused.
         assert_eq!(state.position_at(state.at + 2_500), Duration::from_millis(63_500));
         let paused = HostState { playing: false, ..state.clone() };

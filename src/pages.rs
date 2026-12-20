@@ -25,31 +25,52 @@ pub(crate) struct CollectionView {
     pub error: Option<String>,
 }
 
+pub(crate) struct History {
+    tab: Tab,
+    artist: Option<ArtistView>,
+    collection: Option<CollectionView>,
+}
+
 impl NabyTune {
     /// Goes to page `tab`, remembering where from (for the way back).
     pub(crate) fn go_to(&mut self, tab: Tab) {
         if self.tab != tab || matches!(tab, Tab::Artist | Tab::Collection) {
-            self.back_stack.push(self.tab);
-            self.back_stack.truncate(20);
+            self.page_revision = self.page_revision.wrapping_add(1);
+            let entry = History { tab: self.tab, artist: self.artist_view.take(), collection: self.collection_view.take() };
+            // A pending request becomes obsolete when leaving. Avoid returning to a
+            // spinner that can no longer complete, including artist/album lookups.
+            let keep = match entry.tab {
+                Tab::Artist => entry.artist.as_ref().is_some_and(|a| a.page.is_some()),
+                Tab::Collection => entry.collection.as_ref().is_some_and(|c| c.header.is_some()),
+                _ => true,
+            };
+            if keep {
+                if self.back_stack.len() >= 20 { self.back_stack.remove(0); }
+                self.back_stack.push(entry);
+            }
         }
         self.tab = tab;
     }
 
-    /// Back to the page before (Home when there's none).
     pub(crate) fn go_back(&mut self) {
-        let previous = self.back_stack.pop().unwrap_or(Tab::Home);
-        self.tab = previous;
+        self.page_revision = self.page_revision.wrapping_add(1);
+        let previous = self.back_stack.pop().unwrap_or(History { tab: Tab::Home, artist: None, collection: None });
+        self.tab = previous.tab;
+        self.artist_view = previous.artist;
+        self.collection_view = previous.collection;
     }
 
     /// Opens the artist page `browse_id` ("UC…").
     pub(crate) fn open_artist(&mut self, browse_id: String, name: SharedString, cx: &mut Context<Self>) {
-        self.artist_view = Some(ArtistView { name, page: None, songs: Vec::new(), error: None });
         self.go_to(Tab::Artist);
+        self.artist_view = Some(ArtistView { name, page: None, songs: Vec::new(), error: None });
         cx.notify();
         let youtube = self.youtube.clone();
+        let request = self.page_revision;
         cx.spawn(async move |this, cx| {
             let result = cx.background_executor().spawn(async move { youtube.artist(&browse_id) }).await;
             let _ = this.update(cx, |app, cx| {
+                if app.page_revision != request { return; }
                 let Some(view) = app.artist_view.as_mut() else { return };
                 match result {
                     Ok(page) => {
@@ -60,7 +81,7 @@ impl NabyTune {
                         let songs = view.songs.clone();
                         view.page = Some(page);
                         if let Some(url) = photo {
-                            app.fetch_art_at("artist-photo".into(), youtube::sized(&url, 400), 400, 400, cx);
+                            app.fetch_art_at(format!("artist-photo:{url}"), youtube::sized(&url, 400), 400, 400, cx);
                         }
                         for track in &songs {
                             app.fetch_art(track, cx);
@@ -82,12 +103,17 @@ impl NabyTune {
     /// Opens the page of `track`'s artist: the one its row links, else the best match by name.
     pub(crate) fn open_artist_of(&mut self, track: &Track, cx: &mut Context<Self>) {
         let name = track.artist.clone();
+        if crate::local::is_local(&track.video_id) {
+            self.run_local_search(name.to_string(), cx);
+            return;
+        }
         // "A, B & C": the first named.
         let first: String = name.split([',', '&']).next().unwrap_or("").trim().to_string();
-        self.artist_view = Some(ArtistView { name: first.clone().into(), page: None, songs: Vec::new(), error: None });
         self.go_to(Tab::Artist);
+        self.artist_view = Some(ArtistView { name: first.clone().into(), page: None, songs: Vec::new(), error: None });
         cx.notify();
         let (youtube, video_id) = (self.youtube.clone(), track.video_id.clone());
+        let request = self.page_revision;
         cx.spawn(async move |this, cx| {
             let id = cx
                 .background_executor()
@@ -99,20 +125,22 @@ impl NabyTune {
                     }
                 })
                 .await;
-            let _ = this.update(cx, |app, cx| match id {
-                Ok(id) => {
-                    // Still wanted: the listener hasn't gone elsewhere meanwhile.
-                    if app.tab == Tab::Artist {
-                        app.back_stack.pop();
-                        let name = app.artist_view.as_ref().map(|v| v.name.clone()).unwrap_or_default();
-                        app.open_artist(id, name, cx);
+            let _ = this.update(cx, |app, cx| {
+                if app.page_revision != request { return; }
+                match id {
+                    Ok(id) => {
+                        // Still wanted: the listener hasn't gone elsewhere meanwhile.
+                        if app.tab == Tab::Artist {
+                            let name = app.artist_view.as_ref().map(|v| v.name.clone()).unwrap_or_default();
+                            app.open_artist(id, name, cx);
+                        }
                     }
-                }
-                Err(e) => {
-                    if let Some(view) = app.artist_view.as_mut() {
-                        view.error = Some(format!("{e:#}"));
+                    Err(e) => {
+                        if let Some(view) = app.artist_view.as_mut() {
+                            view.error = Some(format!("{e:#}"));
+                        }
+                        cx.notify();
                     }
-                    cx.notify();
                 }
             });
         })
@@ -123,11 +151,16 @@ impl NabyTune {
     pub(crate) fn open_album_of(&mut self, track: &Track, cx: &mut Context<Self>) {
         // "Artist • Album" (search rows): the album named, when there is one.
         let album = track.detail.split(" • ").nth(1).map(str::to_string);
+        if crate::local::is_local(&track.video_id) {
+            self.run_local_search(album.unwrap_or_else(|| track.artist.to_string()), cx);
+            return;
+        }
         let placeholder = Card { title: album.clone().unwrap_or_else(|| track.title.to_string()), subtitle: track.artist.to_string(), thumbnail: track.thumbnail.clone(), browse_id: None, video_id: None };
-        self.collection_view = Some(CollectionView { card: placeholder, header: None, tracks: Vec::new(), error: None });
         self.go_to(Tab::Collection);
+        self.collection_view = Some(CollectionView { card: placeholder, header: None, tracks: Vec::new(), error: None });
         cx.notify();
         let (youtube, video_id, artist) = (self.youtube.clone(), track.video_id.clone(), track.artist.to_string());
+        let request = self.page_revision;
         cx.spawn(async move |this, cx| {
             let id = cx
                 .background_executor()
@@ -139,20 +172,22 @@ impl NabyTune {
                     youtube.find_album(&name, &artist)?.ok_or_else(|| anyhow::anyhow!(tf("YouTube Music has no page for “{}”", &[&name])))
                 })
                 .await;
-            let _ = this.update(cx, |app, cx| match id {
-                Ok(id) => {
-                    if app.tab == Tab::Collection {
-                        app.back_stack.pop();
-                        let mut card = app.collection_view.as_ref().map(|v| v.card.clone()).unwrap_or_else(|| Card { title: String::new(), subtitle: String::new(), thumbnail: None, browse_id: None, video_id: None });
-                        card.browse_id = Some(id);
-                        app.open_collection(card, cx);
+            let _ = this.update(cx, |app, cx| {
+                if app.page_revision != request { return; }
+                match id {
+                    Ok(id) => {
+                        if app.tab == Tab::Collection {
+                            let mut card = app.collection_view.as_ref().map(|v| v.card.clone()).unwrap_or_else(|| Card { title: String::new(), subtitle: String::new(), thumbnail: None, browse_id: None, video_id: None });
+                            card.browse_id = Some(id);
+                            app.open_collection(card, cx);
+                        }
                     }
-                }
-                Err(e) => {
-                    if let Some(view) = app.collection_view.as_mut() {
-                        view.error = Some(format!("{e:#}"));
+                    Err(e) => {
+                        if let Some(view) = app.collection_view.as_mut() {
+                            view.error = Some(format!("{e:#}"));
+                        }
+                        cx.notify();
                     }
-                    cx.notify();
                 }
             });
         })
@@ -167,23 +202,25 @@ impl NabyTune {
         }
         let card = Card { title: "Liked songs".into(), subtitle: String::new(), thumbnail: None, browse_id: Some("local:liked".into()), video_id: None };
         let header = Header { title: "Liked songs".into(), subtitle: "PLAYLIST".into(), byline: "Your hearts, newest first".into(), thumbnail: None };
-        self.collection_view = Some(CollectionView { card, header: Some(header), tracks, error: None });
         self.go_to(Tab::Collection);
+        self.collection_view = Some(CollectionView { card, header: Some(header), tracks, error: None });
         cx.notify();
     }
 
     /// Opens an album's or playlist's page.
     pub(crate) fn open_collection(&mut self, card: Card, cx: &mut Context<Self>) {
         let Some(browse_id) = card.browse_id.clone() else { return };
-        self.collection_view = Some(CollectionView { card: card.clone(), header: None, tracks: Vec::new(), error: None });
         self.go_to(Tab::Collection);
+        self.collection_view = Some(CollectionView { card: card.clone(), header: None, tracks: Vec::new(), error: None });
         cx.notify();
         let youtube = self.youtube.clone();
         let revision = self.account_revision;
         let requested = browse_id.clone();
+        let request = self.page_revision;
         cx.spawn(async move |this, cx| {
             let result = cx.background_executor().spawn(async move { youtube.collection(&browse_id, &card) }).await;
             let _ = this.update(cx, |app, cx| {
+                if app.page_revision != request { return; }
                 if app.account_revision != revision {
                     return;
                 }
@@ -191,10 +228,16 @@ impl NabyTune {
                 match result {
                     Ok((header, items)) => {
                         view.tracks = items.into_iter().map(Track::from).collect();
-                        let cover = header.thumbnail.clone();
+                        let cover = header.thumbnail.clone().or_else(|| view.card.thumbnail.clone());
+                        view.card.thumbnail.clone_from(&cover);
                         let key = card_key(&view.card);
+                        let mut recent = view.card.clone();
+                        recent.title = header.title.clone();
+                        app.discovery.recent_pages.retain(|c| c.browse_id != recent.browse_id);
+                        app.discovery.recent_pages.insert(0, recent);
+                        app.discovery.recent_pages.truncate(6);
                         view.header = Some(header);
-                        let tracks = view.tracks.clone();
+                        let tracks: Vec<_> = view.tracks.iter().take(16).cloned().collect();
                         if let Some(url) = cover {
                             app.fetch_art_at(key, youtube::sized(&url, 400), 400, CARD_KEEP, cx);
                         }
@@ -221,7 +264,7 @@ impl NabyTune {
             .rounded_full()
             .cursor_pointer()
             .font_family(ICONS)
-            .text_size(px(12.0))
+            .text_size(crate::controls::text(12.0))
             .text_color(rgba(SECONDARY))
             .bg(rgba(SUBTLE_STRONG))
             .hover(|s| s.bg(rgba(0xffffff26)).text_color(rgb(0xffffff)))
@@ -244,7 +287,7 @@ impl NabyTune {
                 .gap_2()
                 .rounded_full()
                 .cursor_pointer()
-                .text_size(px(14.0))
+                .text_size(crate::controls::text(14.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .map(|d| {
                     if primary {
@@ -253,7 +296,7 @@ impl NabyTune {
                         d.bg(rgba(SUBTLE_STRONG)).border_1().border_color(rgba(STROKE)).hover(|s| s.bg(rgba(0xffffff26)))
                     }
                 })
-                .child(div().font_family(ICONS).text_size(px(12.0)).child(glyph))
+                .child(div().font_family(ICONS).text_size(crate::controls::text(12.0)).child(glyph))
                 .child(label)
         };
         div()
@@ -294,7 +337,7 @@ impl NabyTune {
     pub(crate) fn artist_page(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) -> AnyElement {
         let mut page = self.sub_page("artist-page", cx);
         let Some(view) = self.artist_view.as_ref() else { return page.into_any_element() };
-        let photo = self.art.get("artist-photo").map(|a| a.small.clone()).filter(|_| view.page.is_some());
+        let photo = view.page.as_ref().and_then(|p| p.thumbnail.as_deref()).and_then(|url| self.art.get(&format!("artist-photo:{url}"))).map(|a| a.small.clone());
         let subtitle: SharedString = match (&view.error, &view.page) {
             (Some(e), _) => e.clone().into(),
             (None, None) => t("Loading…").into(),
@@ -311,9 +354,9 @@ impl NabyTune {
                         .flex()
                         .flex_col()
                         .gap_2()
-                        .child(div().text_size(px(12.0)).font_weight(FontWeight::SEMIBOLD).text_color(rgba(TERTIARY)).child(t("ARTIST")))
+                        .child(div().text_size(crate::controls::text(12.0)).font_weight(FontWeight::SEMIBOLD).text_color(rgba(TERTIARY)).child(t("ARTIST")))
                         .child(div().font_family(DISPLAY).text_size(px(40.0)).font_weight(FontWeight::BOLD).child(view.name.clone()))
-                        .child(div().text_size(px(13.0)).text_color(rgba(SECONDARY)).child(subtitle))
+                        .child(div().text_size(crate::controls::text(13.0)).text_color(rgba(SECONDARY)).child(subtitle))
                         .when(!view.songs.is_empty(), |d| {
                             let radio = view.page.as_ref().and_then(|p| p.radio.clone());
                             let name = view.name.clone();
@@ -328,13 +371,13 @@ impl NabyTune {
                                         .gap_2()
                                         .rounded_full()
                                         .cursor_pointer()
-                                        .text_size(px(14.0))
+                                        .text_size(crate::controls::text(14.0))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .bg(rgba(SUBTLE_STRONG))
                                         .border_1()
                                         .border_color(rgba(STROKE))
                                         .hover(|s| s.bg(rgba(0xffffff26)))
-                                        .child(div().font_family(ICONS).text_size(px(12.0)).child("\u{EC05}"))
+                                        .child(div().font_family(ICONS).text_size(crate::controls::text(12.0)).child("\u{EC05}"))
                                         .child(t("Radio"))
                                         .on_click(cx.listener(move |this, _, _, cx| this.start_artist_radio(playlist.clone(), name.clone(), cx))),
                                 )
@@ -431,10 +474,10 @@ impl NabyTune {
                         .flex()
                         .flex_col()
                         .gap_2()
-                        .child(div().text_size(px(12.0)).font_weight(FontWeight::SEMIBOLD).text_color(rgba(TERTIARY)).child(kind))
+                        .child(div().text_size(crate::controls::text(12.0)).font_weight(FontWeight::SEMIBOLD).text_color(rgba(TERTIARY)).child(kind))
                         .child(div().font_family(DISPLAY).text_size(px(34.0)).line_height(px(40.0)).font_weight(FontWeight::BOLD).child(title))
-                        .when(!byline.is_empty(), |d| d.child(div().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).child(byline)))
-                        .child(div().text_size(px(13.0)).text_color(rgba(SECONDARY)).child(status.unwrap_or(summary)))
+                        .when(!byline.is_empty(), |d| d.child(div().text_size(crate::controls::text(14.0)).font_weight(FontWeight::SEMIBOLD).child(byline)))
+                        .child(div().text_size(crate::controls::text(13.0)).text_color(rgba(SECONDARY)).child(status.unwrap_or(summary)))
                         .when(count > 0, |d| d.child(
                             div().pt_2().flex().flex_wrap().gap_2()
                                 .child(self.play_buttons("collection-play", Source::Collection, cx))
@@ -466,13 +509,8 @@ impl NabyTune {
                         )),
                 ),
         );
-        let tracks = view.tracks.clone();
-        if !tracks.is_empty() {
-            let mut list = div().flex().flex_col().mx(px(-12.0));
-            for (i, track) in tracks.iter().enumerate() {
-                list = list.child(self.row(Source::Collection, i, track, true, cx));
-            }
-            page = page.child(list);
+        if count > 0 {
+            page = page.child(self.virtual_songs(Source::Collection, count, cx).min_h(px(112.0)));
         }
         page.into_any_element()
     }
@@ -496,7 +534,7 @@ fn person_card(id: gpui::ElementId, art: Option<std::sync::Arc<gpui::RenderImage
                 .flex()
                 .flex_col()
                 .items_center()
-                .child(div().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).truncate().child(title))
-                .child(div().text_size(px(12.0)).text_color(rgba(SECONDARY)).truncate().child(subtitle)),
+                .child(div().text_size(crate::controls::text(13.0)).font_weight(FontWeight::SEMIBOLD).truncate().child(title))
+                .child(div().text_size(crate::controls::text(12.0)).text_color(rgba(SECONDARY)).truncate().child(subtitle)),
         )
 }

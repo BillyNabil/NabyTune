@@ -35,19 +35,19 @@ of your own whenever you want it.
   Chinese, Korean, Russian, Greek, Hindi, Thai and Arabic can show in Latin letters below or in place of the original.
 - **Every song gets its own look.** The accent colour, the glow behind the app and the full-screen
   background all come from the cover that's playing.
-- **Your listening, kept on your PC.** Stats and ten Wrapped card designs work from your own
+- **Your listening, kept on your PC.** Stats and 18 Wrapped card designs work from your own
   listening history. You can hide what you'd rather not see, or clear it all.
 
 ## What it does
 
 | | |
 |---|---|
-| 🎤 **Synced lyrics** | Word-by-word karaoke, six lyric looks, blur-to-focus, a click on a line jumps to it, and `[` / `]` move the timing when a source is off. Lyrics come from lrc.red, BiniLyrics, BetterLyrics, LyricsPlus, Unison, KuGou, LRCLIB and YouTube Music, asked all at once with word-timed sources first, and you can switch between them. |
+| 🎤 **Synced lyrics** | Word-by-word karaoke, six lyric looks, blur-to-focus, a click on a line jumps to it, and `[` / `]` move the timing when a source is off. Lyrics come from lrc.red, BiniLyrics, BetterLyrics, LyricsPlus, Unison, KuGou, LRCLIB and YouTube Music, with a limited number of requests running at once. Retry a lookup, correct the title and artist, import LRC or TTML, copy a line, or tap along to set timings. |
 | 🔤 **Lyrics in Latin letters** | Choose Latin only or Original + Latin for Japanese, Korean, Chinese, Cyrillic, Greek, Devanagari, Thai, Arabic and more. Readings are generated offline. |
-| 🖥️ **Full-screen stage** | Five layouts (*Side by side*, *Center*, *Full cover*, *Lyrics only*, *Card*), five backgrounds, and visuals that move with the beat. |
-| 🪟 **Lyrics on the desktop** | The sung line floats over games, browsers and anything else. Lock it and clicks pass straight through. Pick Custom, Cinema, Neon, or Editorial in Settings or from the overlay. Each preset remembers its backdrop and border. |
-| 📻 **Mini player** | A small window that stays on top. Pick Classic, Vinyl, Cassette, or Spotlight in Settings or click the preset name in the player. Lyrics can show Latin letters or an English translation when available. |
-| 📊 **Stats and Wrapped** | Minutes, top songs and artists, when you listen, and new discoveries. Ten Wrapped card designs, each saved as a picture in one click. |
+| 🖥️ **Full-screen stage** | Use the right-hand icons for volume, eight layouts, five backgrounds, lyric language, appearance and timing. |
+| 🪟 **Lyrics on the desktop** | The overlay shows the current line with a translation, Latin reading or the next line. Hover to show the controls. Lock it to let clicks pass through. Choose Subtitle, Sleeve, Paper or Book. Each style takes its colours from the current cover. Each preset remembers its backdrop and border. |
+| 📻 **Mini player** | Drag the artwork, title, lyrics or background to move the window. Keep Classic or choose one of four cover-based styles in Settings or from the player. Lyrics can show Latin letters or an English translation when available. |
+| 📊 **Stats and Wrapped** | Minutes, top songs and artists, when you listen, and new discoveries. Choose from 18 designs and save the card as a picture. |
 | ♾️ **Endless radio** | Start a radio from any song or artist and steer it toward *Popular*, *Discover*, *Deep cuts* and more. |
 | 🎧 **Listen along** | Host a session and share its code: friends hear the same song at the same moment, each on their own PC, and can send songs to your queue. |
 | 🫶 **Blend** | Mix your taste with a friend's into one playlist (songs you both love first, then turns from each of you) and see how alike you are. |
@@ -58,23 +58,38 @@ of your own whenever you want it.
 | 🎨 **Make it yours** | Accent colour from the album cover (or any colour you like), Mica, Mica Alt, Acrylic or Solid, and the whole app in English or Bahasa Indonesia. |
 | 🧩 **Fits into Windows** | Media keys and the Windows media flyout, a tray icon, Discord "Listening to", a sleep timer, and keyboard shortcuts for everything. |
 
+### Home, search and listening
+
+- **Refresh mixes** updates one mix shelf. **Refresh Home** or `F5` refreshes the full feed while you listen. You can keep playing the old picks while the request runs. YouTube Music sometimes returns the same recommendations.
+- **More picks** uses your recent online plays. **Customize Home** controls the order and visibility of these picks, **Played lately**, album shortcuts and playlists.
+- Type a song or artist in search. Click a song to play it, or an artist to open their page. Use the arrow keys and Enter to choose a row. Press Enter without a selection for all results.
+- In **Library → On this PC**, choose **Search on this PC** before typing to skip online suggestions and search. Regular search also shows local matches when offline. Use the filters to find songs, artists, albums or playlists.
+- In **Up Next**, drag an upcoming song by the row or its grip, or choose **Move up** or **Move down** from its menu. The current song stays put. Undo a removal, clear upcoming songs or save the queue as a playlist.
+- A matching `.lrc` or `.ttml` beside a local track takes precedence. Choose **Settings → Privacy** to opt into online lyric lookup or showing local tracks in Discord. Both are off by default.
+- **Export library** writes a separate copy. If NabyTune cannot read your library it pauses writes and likes sync. Export temporary changes before restoring the last valid backup. The original file is preserved for recovery.
+- Wrapped saves a 960 × 1200 PNG from a separate card window. If Windows cannot capture that window, the export stops.
+
 ## A closer look
 
 ### The full-screen stage
 
-Five layouts, with lyrics that glide and come into focus line by line.
+Choose Side by side, Center, Full cover, Lyrics only, Card, Vinyl, Panorama or Cinema.
+The Card layout places the record sleeve next to the player and the current lyric.
 
-| Side by side | Lyrics only |
+| Right-side control | Action |
 |---|---|
-| <img src="docs/screenshots/fullscreen-side.jpg" alt="Side by side layout"> | <img src="docs/screenshots/fullscreen-lyrics.jpg" alt="Lyrics only layout"> |
-| **Card** | **Center** |
-| <img src="docs/screenshots/fullscreen-card.jpg" alt="Card layout"> | <img src="docs/screenshots/fullscreen-center.jpg" alt="Center layout"> |
+| Speaker | Scroll for volume or click to open the slider and mute button. |
+| View | Choose a layout and background, or open the mini player and desktop lyrics. |
+| Lyric language | Choose Original, Original + Latin, Latin only or English translation. Missing readings fall back to the original line. |
+| Aa | Set lyric style, blur, source and timing. |
 
-<details>
-<summary><b>Layouts, backgrounds and visuals, one menu away</b></summary>
-<br>
-<img src="docs/screenshots/layout-menu.jpg" alt="The layout menu: five layouts, five backgrounds, visuals that move with the music">
-</details>
+Ambient, Blurred cover, Cover, Dark and Fluid are the available backgrounds. Full cover
+always displays the cover. Fluid gently moves colours from a blurred thumbnail while music
+is playing. Pausing the song, minimising the window or enabling **Reduce motion** pauses it.
+
+| Card | Lyric language |
+|---|---|
+| <img src="docs/screenshots/player-card.png" alt="Album sleeve with playback controls and lyrics"> | <img src="docs/screenshots/player-language.png" alt="The four lyric language options"> |
 
 ### Home, coloured by what's playing
 
@@ -83,11 +98,19 @@ what you played lately and songs like it.
 
 <img src="docs/screenshots/home.jpg" alt="Home">
 
+### Fix a lyric match or timing
+
+- In **Aa → Find lyrics**, try the recording's title and artist. A successful correction is saved for this track and leaves its library tags intact. **Use original** restores the automatic search.
+- In **Aa → Sync lyrics**, choose a line and press T when it begins. To correct gradual drift, mark another line at least 15 seconds later. **Reset** removes the timing adjustment for this track and source.
+- Choose **Edit timing** to mark every line, including lyrics that only have text. Apply the marks, then export an LRC to keep your work. Sources may lack precise timing or lyrics for a particular release.
+
 ### Lyrics on your desktop, and a mini player
 
-<img src="docs/screenshots/desktop-lyrics.png" alt="Desktop lyrics floating over other windows">
+Hover over the words to reveal the controls. Lock lets clicks pass through to the
+window behind the lyrics. The mini player keeps Classic and offers Paper, Wide, Type
+and Frame. The four new layouts use the current cover for their text and controls.
 
-<p align="center"><img src="docs/screenshots/mini-player.png" width="436" alt="Mini player with lyrics and romaji"></p>
+<p align="center"><img src="docs/screenshots/player-wide.png" width="420" alt="Wide mini player"></p>
 
 ### Stats that read like a story
 
@@ -99,26 +122,13 @@ what you played lately and songs like it.
 <img src="docs/screenshots/stats-top.jpg" alt="Top songs and artists">
 </details>
 
-### Wrapped, ten ways
+### Wrapped, 18 ways
 
-Your stretch of listening on one card, in ten designs: **Signature**, **Poster**, **Minimal**,
-**Receipt**, **Neon**, **Aurora**, **Cassette**, **Polaroid**, **Big numbers** and **Magazine**.
-Pick one and save it as a picture to share.
+Choose an album print, a ticket, a track list or a chart of your favourite listening
+hours. The preview and PNG export use the selected period. Use the privacy controls
+on top songs and artists to leave specific items off a shared card.
 
-<img src="docs/screenshots/wrapped-styles.jpg" alt="All ten Wrapped card designs">
-
-<details>
-<summary><b>See each card full size</b></summary>
-<br>
-
-| | | |
-|---|---|---|
-| <img src="docs/screenshots/wrapped-signature.png" alt="Signature"> | <img src="docs/screenshots/wrapped-poster.png" alt="Poster"> | <img src="docs/screenshots/wrapped-minimal.png" alt="Minimal"> |
-| <img src="docs/screenshots/wrapped-receipt.png" alt="Receipt"> | <img src="docs/screenshots/wrapped-neon.png" alt="Neon"> | <img src="docs/screenshots/wrapped-aurora.png" alt="Aurora"> |
-| <img src="docs/screenshots/wrapped-cassette.png" alt="Cassette"> | <img src="docs/screenshots/wrapped-polaroid.png" alt="Polaroid"> | <img src="docs/screenshots/wrapped-numbers.png" alt="Big numbers"> |
-| <img src="docs/screenshots/wrapped-magazine.png" alt="Magazine"> | | |
-
-</details>
+<img src="docs/screenshots/print-picker.png" alt="Index print and all eighteen designs with sample listening data">
 
 ### Settings that stay simple
 
@@ -154,18 +164,19 @@ anywhere (keep the files together), and open `NabyTune.exe`.
 | `↑ / ↓` | Volume up or down | `Ctrl + → / ←` | Next or previous song |
 | `M` | Mute | `L` | Like the song |
 | `S` | Shuffle | `R` | Repeat |
-| `F` | Full screen | `Esc` | Leave full screen |
+| `F` | Full screen | `Esc` | Close a menu or leave full screen |
 | `[ / ]` | Lyrics earlier or later | `Ctrl + M` | Mini player |
 | `Ctrl + D` | Lyrics on the desktop | `Ctrl + F` | Search |
 | `Ctrl + ,` | Settings | `Alt + ←` / mouse back | Back |
+| `T` | Mark a line in Sync lyrics | `Enter` | Confirm a search result |
+| `F5` | Refresh Home | `Tab` / `Shift + Tab` | Move focus |
 
 ## Under the hood
 
 - **Rust**, with **[GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui)** for the
   interface (DirectX 11 and DirectWrite), so animations run on the GPU and the window stays light.
 - **Its own audio engine**: decoding with [symphonia](https://github.com/pdeljanov/Symphonia)
-  (AAC, FLAC, ALAC, MP3, Vorbis, WAV), output through WASAPI, with the equalizer, crossfade and
-  spectrum analysis written for NabyTune.
+  (AAC, FLAC, ALAC, MP3, Vorbis, WAV), output through WASAPI, with an equalizer and crossfade.
 - **Romaji worked out on your PC**: Japanese readings from a built-in dictionary
   ([lindera](https://github.com/lindera/lindera) with IPADIC), the other scripts by rule. No lyrics
   are sent anywhere to be romanised.
@@ -175,18 +186,24 @@ anywhere (keep the files together), and open `NabyTune.exe`.
 - **Your data stays on your PC**: settings, library, listening history and stats live in
   `%APPDATA%\NabyTune`. Your YouTube Music sign-in is encrypted for your Windows user (DPAPI).
 - **Listen along and Blend** go through a relay, [ntfy](https://ntfy.sh) (ntfy.sh unless you set
-  your own server in *Settings › Windows and Discord*): only what plays, a first name and a taste
-  of a few dozen songs, under a random code. Nothing is sent unless you start or join one. ntfy.sh
-  takes about 250 messages a day per internet address; a self-hosted ntfy server has no such limit.
+  your own server in Settings). Review the Blend preview before sharing. You can choose whether to
+  include likes or your first name in Privacy. Blend excludes hidden songs, hidden artists and local files.
 
 ### Build it yourself
 
+Use stable Rust with the MSVC toolchain and the Windows SDK. The Cargo package is named `nabytune`.
+The executable name is unchanged for compatibility with existing scripts.
+
 ```powershell
-# Rust (stable) on Windows; then, in this folder:
-cargo build --release --bins                   # build the app and sign-in helper
-cargo run --release --bin nabytune-gpui-proto  # run it
-.\package.ps1                    # build target\package\NabyTune-Setup.exe
+cargo build --locked --release --bins
+cargo run --locked --release --bin nabytune-gpui-proto
+.\package.ps1 -SkipAppBuild
+.\scripts\check-package.ps1
 ```
+
+Local release outputs go to `target\package`. Pass `-SigningThumbprint` to the packager to sign
+the staged applications and installer with a trusted code signing certificate in `CurrentUser\My`.
+The [Windows test guide](docs/windows-testing.md) covers debug builds and verification without installing.
 
 ## 💛 Support NabyTune
 

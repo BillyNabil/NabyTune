@@ -4,50 +4,14 @@
 use super::*;
 
 impl NabyTune {
-    // ---- Search ---------------------------------------------------------------
-
-    pub(crate) fn run_search(&mut self, query: String, cx: &mut Context<Self>) {
-        self.tab = Tab::Search;
-        self.searching = true;
-        self.search_error = None;
-        self.query = query.clone().into();
-        let requested = self.query.clone();
-        cx.notify();
-        let youtube = self.youtube.clone();
-        // A song's link pasted in (shared from NabyTune or YouTube Music): that song.
-        let linked = (query.contains("youtu") || query.trim().len() == 11).then(|| crate::share::video_id_in(&query)).flatten();
-        cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    match linked {
-                        Some(id) => youtube.song(&id).map(|song| vec![song]).or_else(|_| youtube.search(&query)),
-                        None => youtube.search(&query),
-                    }
-                })
-                .await;
-            let _ = this.update(cx, |app, cx| {
-                if app.query != requested {
-                    return;
-                }
-                app.searching = false;
-                match result {
-                    Ok(items) => {
-                        // Fresh motion: the new rows rise in, one after another. The
-                        // listener's own files that match come first.
-                        let mut found = app.local_matches(&app.query, 8);
-                        found.extend(items.into_iter().map(Track::from));
-                        app.results = Listing::new(found);
-                        for track in app.results.tracks.clone() {
-                            app.fetch_art(&track, cx);
-                        }
-                    }
-                    Err(e) => app.search_error = Some(format!("{e:#}")),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+    pub(crate) fn want_art(&mut self, key: &str) -> bool {
+        if self.art.contains_key(key) || self.art_pending.contains(key) ||
+            self.art_failed.get(key).is_some_and(|at| at.elapsed() < Duration::from_secs(90)) { return false; }
+        if self.art_failed.len() > 4096 {
+            self.art_failed.retain(|_, time| time.elapsed() < Duration::from_secs(90));
+        }
+        self.art_failed.remove(key);
+        self.art_pending.insert(key.to_string())
     }
 
     /// The row-sized artwork for `track`, fetched once in the background.
@@ -59,8 +23,7 @@ impl NabyTune {
         }
     }
 
-    /// Keeps artwork under `key`, letting the longest-kept go past `ART_BUDGET` (never Home's
-    /// or the playing song's).
+    /// Keep a bounded cache. Home cards can be fetched again when they come into view.
     pub(crate) fn keep_art(&mut self, key: String, art: Art) {
         self.art_bytes += ambient::bytes_of(&art.small);
         match self.art.insert(key.clone(), art) {
@@ -70,14 +33,9 @@ impl NabyTune {
         if self.art_bytes <= ART_BUDGET {
             return;
         }
-        // Never Home's (it's the page everything starts from, all its shelves drawn at once,
-        // and its covers aren't fetched again) or the playing song's.
         let mut keep: HashSet<String> = HashSet::new();
         if let Feed::Ready(shelves) = &self.feed {
-            for shelf in shelves {
-                keep.extend(shelf.cards.iter().map(card_key));
-                keep.extend(shelf.songs.iter().map(|t| t.video_id.clone()));
-            }
+            for shelf in shelves { keep.extend(shelf.songs.iter().take(12).map(|t| t.video_id.clone())); }
         }
         keep.extend(self.current().map(|t| t.video_id.clone()));
         let mut kept = 0;
@@ -96,7 +54,7 @@ impl NabyTune {
 
     /// Artwork under `key`: fetched at `fetch` px, kept at `keep` px for display.
     pub(crate) fn fetch_art_at(&mut self, key: String, url: String, fetch: u32, keep: u32, cx: &mut Context<Self>) {
-        if self.art.contains_key(&key) || !self.art_pending.insert(key.clone()) {
+        if !self.want_art(&key) {
             return;
         }
         let youtube = self.youtube.clone();
@@ -114,6 +72,8 @@ impl NabyTune {
                 if let Ok(art) = art {
                     app.keep_art(id, art);
                     cx.notify();
+                } else {
+                    app.art_failed.insert(id, Instant::now());
                 }
             });
         })
@@ -121,54 +81,6 @@ impl NabyTune {
     }
 
     // ---- Home ------------------------------------------------------------------
-
-    /// YouTube Music's Home shelves, then their artwork in the background.
-    pub(crate) fn load_feed(&mut self, cx: &mut Context<Self>) {
-        self.feed = Feed::Loading;
-        let revision = self.account_revision;
-        let youtube = self.youtube.clone();
-        cx.spawn(async move |this, cx| {
-            let result = cx.background_executor().spawn(async move { youtube.home() }).await;
-            let _ = this.update(cx, |app, cx| {
-                if app.account_revision != revision {
-                    return;
-                }
-                match result {
-                    Ok(shelves) => {
-                        let shelves: Vec<FeedShelf> = shelves
-                            .into_iter()
-                            .map(|shelf| {
-                                let mut songs = Vec::new();
-                                let mut cards = Vec::new();
-                                for item in shelf.items {
-                                    match item {
-                                        youtube::ShelfItem::Song(s) => songs.push(Track::from(s)),
-                                        youtube::ShelfItem::Card(c) => cards.push(c),
-                                    }
-                                }
-                                FeedShelf { title: shelf.title.into(), songs, cards }
-                            })
-                            .collect();
-                        for shelf in &shelves {
-                            for track in shelf.songs.iter().take(12) {
-                                app.fetch_art(&track.clone(), cx);
-                            }
-                            for card in &shelf.cards {
-                                if let Some(url) = card.thumbnail.clone() {
-                                    app.fetch_art_at(card_key(card), url, CARD_FETCH, CARD_KEEP, cx);
-                                }
-                            }
-                        }
-                        app.feed_motion = shelves.iter().map(|_| MotionState::default()).collect();
-                        app.feed = Feed::Ready(shelves);
-                    }
-                    Err(e) => app.feed = Feed::Failed(format!("{e:#}")),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
 
     /// A card plays: its one song, or its playlist or album from the top.
     pub(crate) fn open_card(&mut self, card: youtube::Card, cx: &mut Context<Self>) {
@@ -192,31 +104,7 @@ impl NabyTune {
         // Albums and playlists open as a page, to play from or look through.
         if card.browse_id.is_some() {
             self.open_collection(card, cx);
-            return;
         }
-        let Some(browse_id) = card.browse_id.clone() else { return };
-        self.opening = Some(card.title.clone().into());
-        self.error = None;
-        cx.notify();
-        let youtube = self.youtube.clone();
-        cx.spawn(async move |this, cx| {
-            let result = cx.background_executor().spawn(async move { youtube.tracks(&browse_id, &card) }).await;
-            let _ = this.update(cx, |app, cx| {
-                app.opening = None;
-                match result {
-                    Ok(items) => {
-                        let tracks: Vec<Track> = items.into_iter().map(Track::from).collect();
-                        for track in tracks.iter().take(30) {
-                            app.fetch_art(&track.clone(), cx);
-                        }
-                        app.play_from(tracks, 0, cx);
-                    }
-                    Err(e) => app.error = Some(format!("{e:#}")),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
     }
 
     /// Reads every added addon's manifest (in the background), in order.
@@ -230,6 +118,7 @@ impl NabyTune {
         cx.spawn(async move |this, cx| {
             let answers = cx.background_executor().spawn(async move { urls.iter().map(|u| (u.clone(), addon::connect(&http, u))).collect::<Vec<_>>() }).await;
             let _ = this.update(cx, |app, cx| {
+                if app.addon_urls != answers.iter().map(|(u, _)| u.clone()).collect::<Vec<_>>() { return; }
                 app.addons.clear();
                 app.addon_errors.clear();
                 for (url, answer) in answers {
@@ -240,6 +129,7 @@ impl NabyTune {
                         }
                     }
                 }
+                app.invalidate_prefetch(cx);
                 cx.notify();
             });
         })
@@ -264,6 +154,7 @@ impl NabyTune {
                     Ok(a) => {
                         app.addon_urls.push(a.base.clone());
                         app.addons.push(a);
+                        app.invalidate_prefetch(cx);
                         app.save_addons();
                         app.addon_field.update(cx, |f, cx| f.clear_text(cx));
                     }
@@ -295,7 +186,7 @@ impl NabyTune {
     /// Who is signed in, and their playlists.
     pub(crate) fn load_account(&mut self, cx: &mut Context<Self>) {
         let revision = self.account_revision;
-        let youtube = self.youtube.clone();
+        let youtube = self.youtube.account_snapshot();
         cx.spawn(async move |this, cx| {
             let found = cx.background_executor().spawn(async move { (youtube.account_info(), youtube.account_playlists()) }).await;
             let _ = this.update(cx, |app, cx| {
@@ -360,6 +251,7 @@ impl NabyTune {
                     Ok(Some(cookie)) => {
                         app.account_revision += 1;
                         app.youtube.set_account(Some(cookie));
+                        app.queue_edited();
                         app.load_account(cx);
                         app.load_feed(cx);
                     }
@@ -390,6 +282,10 @@ impl NabyTune {
         self.art.remove(&format!("account:{}", self.account_revision));
         self.account_revision += 1;
         self.youtube.set_account(None);
+        self.queue_edited();
+        self.back_stack.clear();
+        self.discard_blend_preview();
+        self.reset_search(cx);
         self.account = None;
         if self.collection_view.as_ref().is_some_and(|view| self.account_playlists.iter().any(|card| card.browse_id == view.card.browse_id)) {
             self.collection_view = None;
@@ -398,6 +294,7 @@ impl NabyTune {
             }
         }
         self.account_playlists.clear();
+        self.likes_error = false;
         // Another account signing in starts afresh: no hearts taken away for this one's.
         self.library.forget_account();
         self.library.save();
@@ -412,6 +309,7 @@ impl NabyTune {
     pub(crate) fn add_to_account_playlist(&mut self, card: youtube::Card, track: &Track, cx: &mut Context<Self>) {
         self.playlist_menu = None;
         self.playlist_menu_closed = Instant::now();
+        if youtube::VideoId::parse(&track.video_id).is_none() { return; }
         let Some(id) = card.browse_id.clone() else { return };
         let revision = self.account_revision;
         let (youtube, video_id) = (self.youtube.account_snapshot(), track.video_id.clone());
@@ -452,11 +350,11 @@ impl NabyTune {
                 .gap(px(10.0))
                 .rounded(px(8.0))
                 .cursor_pointer()
-                .text_size(px(13.0))
+                .text_size(crate::controls::text(13.0))
                 .hover(|s| s.bg(rgba(SUBTLE)))
-                .child(div().w(px(16.0)).font_family(ICONS).text_size(px(13.0)).text_color(rgba(SECONDARY)).child(glyph))
+                .child(div().w(px(16.0)).font_family(ICONS).text_size(crate::controls::text(13.0)).text_color(rgba(SECONDARY)).child(glyph))
                 .child(div().flex_1().truncate().child(label))
-                .child(div().text_size(px(11.0)).text_color(rgba(TERTIARY)).child(hint))
+                .child(div().text_size(crate::controls::text(11.0)).text_color(rgba(TERTIARY)).child(hint))
         };
         let mut card = div()
             .id("playlist-menu")
@@ -479,7 +377,7 @@ impl NabyTune {
                 this.playlist_menu_closed = Instant::now();
                 cx.notify();
             }))
-            .child(div().px(px(10.0)).pt(px(6.0)).pb(px(4.0)).text_size(px(11.0)).font_weight(FontWeight::SEMIBOLD).text_color(rgba(TERTIARY)).child(t("ADD TO PLAYLIST")));
+            .child(div().px(px(10.0)).pt(px(6.0)).pb(px(4.0)).text_size(crate::controls::text(11.0)).font_weight(FontWeight::SEMIBOLD).text_color(rgba(TERTIARY)).child(t("ADD TO PLAYLIST")));
         let track = menu.track.clone();
         for (n, playlist) in self.library.playlists.iter().enumerate() {
             let has = playlist.tracks.iter().any(|s| s.video_id == track.video_id);
@@ -500,11 +398,11 @@ impl NabyTune {
         })));
         // Signed in: the account's own playlists on YouTube Music ("Liked music" isn't one
         // to add to).
-        let online: Vec<(usize, youtube::Card)> = self.account_playlists.iter().cloned().enumerate().filter(|(_, c)| c.browse_id.as_deref() != Some("VLLM")).collect();
+        let online: Vec<(usize, youtube::Card)> = self.account_playlists.iter().filter(|_| youtube::VideoId::parse(&track.video_id).is_some()).cloned().enumerate().filter(|(_, c)| c.browse_id.as_deref() != Some("VLLM")).collect();
         if !online.is_empty() {
             card = card
                 .child(div().my(px(4.0)).mx(px(6.0)).h(px(1.0)).bg(rgba(STROKE)))
-                .child(div().px(px(10.0)).pt(px(4.0)).pb(px(4.0)).text_size(px(11.0)).font_weight(FontWeight::SEMIBOLD).text_color(rgba(TERTIARY)).child(i18n::t("ON YOUTUBE MUSIC")));
+                .child(div().px(px(10.0)).pt(px(4.0)).pb(px(4.0)).text_size(crate::controls::text(11.0)).font_weight(FontWeight::SEMIBOLD).text_color(rgba(TERTIARY)).child(i18n::t("ON YOUTUBE MUSIC")));
             for (n, playlist) in online {
                 let t = track.clone();
                 let title: SharedString = playlist.title.clone().into();
@@ -529,8 +427,7 @@ impl NabyTune {
     /// One track as a row: number (or the playing mark), artwork, title and detail, length.
     pub(crate) fn row(&self, source: Source, i: usize, track: &Track, numbered: bool, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let here = self.current().is_some_and(|c| c.video_id == track.video_id);
-        div()
-            .id(gpui::ElementId::NamedInteger(format!("row-{}", source.key()).into(), i as u64))
+        controls::control(div().id(gpui::ElementId::NamedInteger(format!("row-{}", source.key()).into(), i as u64)), format!("{} — {}", track.title, track.artist))
             .h(px(56.0))
             .flex_none()
             .px_3()
@@ -545,7 +442,7 @@ impl NabyTune {
                 d.child(if here {
                     icon(if self.playing { "\u{E767}" } else { "\u{E769}" }, 13.0).w(px(22.0)).text_color(rgb(accent()))
                 } else {
-                    div().w(px(22.0)).text_size(px(13.0)).text_color(rgba(TERTIARY)).child((i + 1).to_string())
+                    div().w(px(22.0)).text_size(crate::controls::text(13.0)).text_color(rgba(TERTIARY)).child((i + 1).to_string())
                 })
             })
             .child(artwork(self.art.get(&track.video_id).map(|a| a.small.clone()), 40.0, 6.0))
@@ -557,15 +454,15 @@ impl NabyTune {
                     .flex_col()
                     .child(
                         div()
-                            .text_size(px(13.0))
+                            .text_size(crate::controls::text(13.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .truncate()
                             .when(here, |d| d.text_color(rgb(accent())))
                             .child(track.title.clone()),
                     )
-                    .child(div().text_size(px(12.0)).text_color(rgba(SECONDARY)).truncate().child(track.detail.clone())),
+                    .child(div().text_size(crate::controls::text(12.0)).text_color(rgba(SECONDARY)).truncate().child(track.detail.clone())),
             )
-            .when(!track.duration.is_empty(), |d| d.child(div().text_size(px(12.0)).text_color(rgba(TERTIARY)).child(track.duration.clone())))
+            .when(!track.duration.is_empty(), |d| d.child(div().text_size(crate::controls::text(12.0)).text_color(rgba(TERTIARY)).child(track.duration.clone())))
             .child({
                 // On hover: + adds the song to a playlist; in a playlist, × takes it out.
                 let group: SharedString = format!("row-{}-{i}", source.key()).into();
@@ -582,7 +479,7 @@ impl NabyTune {
                     .justify_center()
                     .rounded(px(6.0))
                     .font_family(ICONS)
-                    .text_size(px(12.0))
+                    .text_size(crate::controls::text(12.0))
                     .text_color(rgba(SECONDARY))
                     .opacity(0.0)
                     .group_hover(group, |s| s.opacity(1.0))
@@ -619,8 +516,7 @@ impl NabyTune {
 
     /// A 168 px card: square artwork with a title and a line under it.
     pub(crate) fn card(id: gpui::ElementId, art: Option<Arc<RenderImage>>, title: SharedString, subtitle: SharedString, here: bool) -> gpui::Stateful<gpui::Div> {
-        div()
-            .id(id)
+        controls::control(div().id(id), title.clone())
             .w(px(168.0))
             .flex_none()
             .flex()
@@ -632,12 +528,13 @@ impl NabyTune {
                 div()
                     .flex()
                     .flex_col()
-                    .child(div().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).truncate().child(title))
-                    .child(div().text_size(px(12.0)).text_color(rgba(SECONDARY)).truncate().child(subtitle)),
+                    .child(div().text_size(crate::controls::text(13.0)).font_weight(FontWeight::SEMIBOLD).truncate().child(title))
+                    .child(div().text_size(crate::controls::text(12.0)).text_color(rgba(SECONDARY)).truncate().child(subtitle)),
             )
     }
 
     pub(crate) fn rise(&self, i: usize) -> Motion {
+        if self.reduced_motion { return Motion::new(Target::default().y(0.0).opacity(1.0)); }
         Motion::new(Target::default().y(0.0).opacity(1.0))
             .initial(Target::default().y(12.0).opacity(0.0))
             .delay(Duration::from_millis((i as u64 * 24).min(480)))
@@ -648,153 +545,138 @@ impl NabyTune {
         div().font_family(DISPLAY).text_size(px(size_px)).font_weight(FontWeight::SEMIBOLD).child(text.into())
     }
 
-    pub(crate) fn home_page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let current = self.current().map(|c| c.video_id.clone());
-        let art = |this: &Self, key: &str| this.art.get(key).map(|a| a.small.clone());
-
-        // "Played lately": what played last here, as big cards (YouTube Music's own Home has a
-        // "Listen again" of its own further down).
-        let seeds = self.home.tracks.clone();
-        // Sideways when it's wider than the page (up to 8 songs).
-        let mut again = Vec::new();
-        for (i, track) in seeds.iter().enumerate() {
-            let rise = self.rise(i);
-            let Some(frame) = self.home.motion.get_mut(i).map(|state| state.frame(rise, window, cx)) else { continue };
-            let card = Self::card(("seed", i).into(), art(self, &track.video_id), track.title.clone(), track.artist.clone(), current.as_deref() == Some(track.video_id.as_str()))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if this.shelf_dragged {
-                        return;
-                    }
-                    let list = this.tracks_of(Source::Seeds);
-                    this.play_from(list, i, cx);
-                }));
-            again.push(frame.apply(card).into_any_element());
-        }
-        let again = (!again.is_empty()).then(|| self.shelf("listen-again".into(), Self::heading(t("Played lately"), 20.0), again, window, cx));
-
-        let mut page = div()
-            .id("home")
-            .size_full()
-            .overflow_y_scroll()
-            .px(px(32.0))
-            .pt(px(28.0))
-            .pb(px(40.0))
-            .flex()
-            .flex_col()
-            .gap_6()
-            .child(Self::heading(t("Home"), 30.0))
-            // Nothing played yet (a fresh install): no empty shelf.
-            .children(again);
-
-        // Songs like the ones played lately.
-        if !self.recommended.is_empty() {
-            let mut grid = div().flex().flex_wrap();
-            for (i, track) in self.recommended.clone().iter().enumerate() {
-                grid = grid.child(div().w(relative(1.0 / 3.0)).pr_2().child(self.row(Source::Recommended, i, track, false, cx)));
+    pub(super) fn home_row(&mut self, row: discovery::HomeRow, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        use discovery::HomeRow;
+        match row {
+            HomeRow::Header => {
+                div().flex().items_center().gap_3().child(Self::heading(t("Home"), 30.0))
+                    .child(div().flex_1())
+                    .when_some(self.discovery.feedback.filter(|_| self.discovery.target.is_none()), |d, msg| d.child(div().text_size(crate::controls::text(12.0)).text_color(rgba(SECONDARY)).child(t(msg))))
+                    .child(library_page::button("home-customize", "\u{E713}", t("Customize Home"), false)
+                        .on_click(cx.listener(|app, _, _, cx| { app.show_settings_group(1, cx); app.go_to(Tab::Settings); cx.notify(); })))
+                    .child(self.refresh_button(None, false, cx)).into_any_element()
             }
-            page = page.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .child(Self::heading(t("Recommended for you"), 20.0))
-                    .child(div().text_size(px(12.0)).text_color(rgba(TERTIARY)).mt(px(-8.0)).child(t("From what you've played lately")))
-                    .child(div().mx(px(-12.0)).child(grid)),
-            );
-        }
-
-        // YouTube Music's own shelves: songs as a three-column grid, playlists and albums as a
-        // row of cards that scrolls sideways.
-        let shelves: Vec<(SharedString, Vec<Track>, Vec<youtube::Card>)> = match &self.feed {
-            Feed::Ready(shelves) => shelves.iter().map(|s| (s.title.clone(), s.songs.clone(), s.cards.clone())).collect(),
-            Feed::Loading => {
-                return page
-                    .child(div().text_size(px(13.0)).text_color(rgba(TERTIARY)).child(t("Loading Home from YouTube Music…")))
-                    .into_any_element()
+            HomeRow::History => {
+                let current = self.current().map(|c| c.video_id.clone());
+                let art = |this: &Self, key: &str| this.art.get(key).map(|a| a.small.clone());
+                let seeds = self.home.tracks.clone();
+                // Sideways when it's wider than the page (up to 8 songs).
+                let mut again = Vec::new();
+                for (i, track) in seeds.iter().enumerate() {
+                    self.fetch_art(track, cx);
+                    let rise = self.rise(i);
+                    let Some(frame) = self.home.motion.get_mut(i).map(|state| state.frame(rise, window, cx)) else { continue };
+                    let card = Self::card(("seed", i).into(), art(self, &track.video_id), track.title.clone(), track.artist.clone(), current.as_deref() == Some(track.video_id.as_str()))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.shelf_dragged {
+                                return;
+                            }
+                            let list = this.tracks_of(Source::Seeds);
+                            this.play_from(list, i, cx);
+                        }));
+                    again.push(frame.apply(card).into_any_element());
+                }
+                self.shelf("listen-again".into(), Self::heading(t("Played lately"), 20.0), again, window, cx).into_any_element()
             }
-            Feed::Failed(e) => {
-                return page
-                    .child(div().text_size(px(13.0)).text_color(rgba(TERTIARY)).child(tf("Couldn't load YouTube Music Home: {}", &[e])))
-                    .into_any_element()
-            }
-        };
-        for (n, (title, songs, cards)) in shelves.into_iter().enumerate() {
-            let rise = self.rise(n + 2);
-            let Some(frame) = self.feed_motion.get_mut(n).map(|state| state.frame(rise, window, cx)) else { continue };
-            let mut shelf = div().flex().flex_col().gap_3();
-            // The title on top, unless the shelf is only cards: then it sits by their ‹ ›.
-            if cards.is_empty() || !songs.is_empty() {
-                shelf = shelf.child(Self::heading(title.clone(), 20.0));
-            }
-            if !songs.is_empty() {
+            HomeRow::Picks => {
                 let mut grid = div().flex().flex_wrap();
-                for (i, track) in songs.iter().take(12).enumerate() {
-                    grid = grid.child(div().w(relative(1.0 / 3.0)).pr_2().child(self.row(Source::Shelf(n), i, track, false, cx)));
+                for (i, track) in self.recommended.clone().iter().enumerate() {
+                    self.fetch_art(track, cx);
+                    grid = grid.child(div().w(relative(1.0 / 3.0)).pr_2().child(self.row(Source::Recommended, i, track, false, cx)));
                 }
-                shelf = shelf.child(div().mx(px(-12.0)).child(grid));
-            }
-            if !cards.is_empty() {
-                // Named by its first card too, so a new Home starts each row at its start.
-                let key: SharedString = format!("home-{n}-{}", card_key(&cards[0])).into();
-                let mut row = Vec::new();
-                for (i, card) in cards.into_iter().enumerate() {
-                    let opening = self.opening.as_ref().is_some_and(|t| t.as_ref() == card.title);
-                    let element = Self::card(
-                        gpui::ElementId::NamedInteger(format!("card-{n}").into(), i as u64),
-                        art(self, &card_key(&card)),
-                        card.title.clone().into(),
-                        card.subtitle.clone().into(),
-                        false,
-                    )
-                    .when(opening, |d| d.opacity(0.6))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if !this.shelf_dragged {
-                            this.open_card(card.clone(), cx);
-                        }
-                    }));
-                    row.push(element.into_any_element());
-                }
-                // Songs and cards both: the title is over the songs, the cards under them.
-                let heading = if songs.is_empty() { Some(Self::heading(title.clone(), 20.0)) } else { None };
-                shelf = shelf.child(self.shelf(key, div().children(heading), row, window, cx));
-            }
-            page = page.child(frame.apply(shelf));
-        }
-        page.into_any_element()
-    }
-
-    pub(crate) fn search_page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let subtitle: SharedString = match (&self.search_error, self.searching) {
-            (Some(e), _) => e.clone().into(),
-            (None, true) => t("Searching YouTube Music…").into(),
-            (None, false) => songs(self.results.tracks.len()).into(),
-        };
-        let tracks = self.results.tracks.clone();
-        let mut rows = Vec::new();
-        for (i, track) in tracks.iter().enumerate() {
-            let rise = self.rise(i);
-            let frame = match self.results.motion.get_mut(i) {
-                Some(state) => state.frame(rise, window, cx),
-                None => continue,
-            };
-            rows.push(frame.apply(self.row(Source::Results, i, track, true, cx)).into_any_element());
-        }
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .child(
                 div()
-                    .px(px(32.0))
-                    .pt(px(28.0))
-                    .pb_3()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(Self::heading(tf("Results for “{}”", &[&self.query]), 30.0))
-                    .child(div().text_size(px(13.0)).text_color(rgba(SECONDARY)).child(subtitle)),
-            )
-            .child(div().id("results").flex_1().min_h_0().overflow_y_scroll().px(px(20.0)).pb(px(40.0)).flex().flex_col().children(rows))
-            .into_any_element()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .child(div().flex().gap_3().items_center()
+                            .child(Self::heading(t("Recommended for you"), 20.0))
+                            .child(div().flex_1())
+                            .when_some(self.discovery.recommendation_feedback, |d, msg| d.child(div().text_size(crate::controls::text(12.0)).child(t(msg))))
+                            .child(self.refresh_button(None, true, cx)))
+                        .child(div().text_size(crate::controls::text(12.0)).text_color(rgba(TERTIARY)).mt(px(-8.0)).child(t("From what you've played lately")))
+                        .child(div().mx(px(-12.0)).child(grid)).into_any_element()
+            }
+            HomeRow::Resume => self.home_resume(window, cx).into_any_element(),
+            HomeRow::Playlists => self.home_playlists(window, cx).into_any_element(),
+            HomeRow::Status => {
+                let status = match &self.feed {
+                    Feed::Loading => t("Loading Home from YouTube Music…").to_owned(),
+                    Feed::Failed(e) => e.clone(),
+                    Feed::Ready(_) => return div().into_any_element(),
+                };
+                div().text_size(controls::text(13.0)).text_color(rgba(SECONDARY)).child(status).into_any_element()
+            }
+            HomeRow::Shelf { index: n, mix: is_mix, title } => {
+                let Feed::Ready(shelves) = &self.feed else { return div().into_any_element() };
+                let Some(data) = shelves.get(n) else { return div().into_any_element() };
+                let cards = data.cards.clone();
+                let songs: Vec<_> = data.songs.iter().take(12).cloned().collect();
+                for track in &songs { self.fetch_art(track, cx); }
+                let display = if title.as_ref() == "New releases" { t("New releases").into() } else { title.clone() };
+                let mut heading = Some(div().flex().items_center().gap_3().child(Self::heading(display, 20.0))
+                    .when(is_mix, |d| d.child(self.refresh_button(Some(n), false, cx)))
+                    .when_some(self.discovery.feedback.filter(|_| self.discovery.target == Some(n)), |d, msg|
+                        d.child(div().text_size(crate::controls::text(12.0)).text_color(rgba(SECONDARY)).child(t(msg)))));
+                let mut shelf = div().flex().flex_col().gap_3();
+                // The title on top, unless the shelf is only cards: then it sits by their ‹ ›.
+                if cards.is_empty() || !songs.is_empty() {
+                    shelf = shelf.children(heading.take());
+                }
+                if !songs.is_empty() {
+                    let mut grid = div().flex().flex_wrap();
+                    for (i, track) in songs.iter().take(12).enumerate() {
+                        grid = grid.child(div().w(relative(1.0 / 3.0)).pr_2().child(self.row(Source::Shelf(n), i, track, false, cx)));
+                    }
+                    shelf = shelf.child(div().mx(px(-12.0)).child(grid));
+                }
+                if !cards.is_empty() {
+                    let key: SharedString = format!("home-{title}").into();
+                    let mut row = Vec::new();
+                    for (i, card) in cards.into_iter().enumerate() {
+                        let key = card_key(&card);
+                        let art = self.art.get(&key).map(|a| a.small.clone());
+                        let needs_art = art.is_none() && !self.art_pending.contains(&key);
+                        let element = Self::card(
+                            gpui::ElementId::NamedInteger(format!("card-{n}").into(), i as u64),
+                            art,
+                            card.title.clone().into(),
+                            card.subtitle.clone().into(),
+                            false,
+                        )
+                        .relative()
+                        .when_some(card.thumbnail.clone().filter(|_| needs_art), |d, url| {
+                            let app = cx.weak_entity();
+                            d.child(gpui::canvas(move |bounds, window, cx| {
+                                let viewport = window.viewport_size();
+                                let visible = bounds.origin.x < viewport.width + px(180.0) && bounds.origin.y < viewport.height + px(200.0)
+                                    && bounds.origin.x + bounds.size.width > px(-180.0) && bounds.origin.y + bounds.size.height > px(-200.0);
+                                if visible {
+                                    cx.defer(move |cx| {
+                                        let _ = app.update(cx, |app, cx| app.fetch_art_at(key, url, CARD_FETCH, CARD_KEEP, cx));
+                                    });
+                                }
+                            }, |_, _, _, _| {}).absolute().inset_0())
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if !this.shelf_dragged {
+                                this.open_card(card.clone(), cx);
+                            }
+                        }));
+                        row.push(element.into_any_element());
+                    }
+                    // Songs and cards both: the title is over the songs, the cards under them.
+                    shelf = shelf.child(self.shelf(key, div().children(heading), row, window, cx));
+                }
+                // Keep the short entrance on the first shelves. Scrolling to a
+                // later one should show it immediately, without a stagger delay.
+                if n < 3 && !self.reduced_motion {
+                    let rise = self.rise(n);
+                    if let Some(state) = self.feed_motion.get_mut(n) {
+                        return state.frame(rise, window, cx).apply(shelf).into_any_element();
+                    }
+                }
+                shelf.into_any_element()
+            }
+        }
     }
 }

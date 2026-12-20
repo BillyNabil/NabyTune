@@ -8,26 +8,34 @@
 //! from where it was.
 
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rodio::cpal::traits::HostTrait;
 use rodio::{Device, DeviceTrait, OutputStream, OutputStreamHandle, Sink, Source};
 
-use crate::decoder::{AudioSource, Bytes};
-use crate::prefetch::Prefetched;
-use crate::{dsp, eq};
+use crate::decoder::AudioSource;
+use crate::prefetch::{Failure, Playhead, Prefetched};
+use crate::eq;
 
 enum Command {
-    /// Replace whatever plays with these encoded bytes, at this volume.
-    /// With `fade`, what played fades out over it while this fades in (crossfade).
-    Load { generation: u64, bytes: Vec<u8>, volume: f32, play: bool, fade: Duration },
+    // Stop the old track as soon as another load begins, including failed loads.
+    Reset(u64),
+    Load { generation: u64, input: Input, volume: f32, play: bool, fade: Duration, at: Duration },
     Play,
     Pause,
     Seek(Duration),
     Mute(bool),
     /// The playing track's volume, as normalisation is switched on or off.
     Volume(f32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fault {
+    Output,
+    Decode,
+    Seek,
 }
 
 #[derive(Clone, Default)]
@@ -38,7 +46,11 @@ pub struct Status {
     pub duration: Option<Duration>,
     /// The loaded track played to its end.
     pub ended: bool,
-    pub error: Option<String>,
+    pub error: Option<Fault>,
+    pub ready: bool,
+    pub buffering: bool,
+    /// Music actually consumed, monotonically increasing across seeks and device changes.
+    pub progress: Duration,
 }
 
 /// Diagnostics to %TEMP%\nabytune-proto.log.
@@ -53,14 +65,13 @@ pub struct Audio {
     commands: Sender<Command>,
     status: Arc<Mutex<Status>>,
     eq: Arc<eq::Params>,
-    /// What plays, as the visualizer reads it.
-    scope: Arc<dsp::Scope>,
 }
 
 /// A song fading out under the next: its sink, when the fade began, how long it takes, and
 /// the volume it began at.
 struct Fading {
     sink: Sink,
+    _input: Option<Input>,
     from: Instant,
     length: Duration,
     start: f32,
@@ -101,49 +112,95 @@ fn same_device(a: &Device, b: &Device) -> bool {
     #[cfg(windows)]
     {
         use rodio::cpal::platform::DeviceInner;
-        #[allow(unreachable_patterns)]
-        match (a.as_inner(), b.as_inner()) {
-            (DeviceInner::Wasapi(a), DeviceInner::Wasapi(b)) => return a == b,
-            _ => {}
+        #[allow(irrefutable_let_patterns)]
+        if let (DeviceInner::Wasapi(a), DeviceInner::Wasapi(b)) = (a.as_inner(), b.as_inner()) {
+            return a == b;
         }
     }
     a.name().ok() == b.name().ok()
 }
 
-/// A sink on `output` playing `bytes` from `at`, through the equalizer and the visualizer's
-/// tap, at `volume`, paused or not. Also the track's length, when it states one.
-///
-/// The decoder is taken to `at` before it's handed over: a seek through the sink waits for
-/// the device to ask for sound, and a device that doesn't would hang this thread. The sink
-/// then counts from 0, so the track's position is `at` plus what the sink says.
+/// Probe and prime on a background worker before sending the source to the
+/// engine. Only a device handover needs to re-open it. Dropping the last playing
+/// input (including a fade-out) also cancels any remaining range reads.
+pub struct Input {
+    primed: Option<Prefetched>,
+    reopen: Arc<dyn Fn() -> Result<AudioSource, String> + Send + Sync>,
+    cancel: Arc<AtomicBool>,
+    pub duration: Option<Duration>,
+    pub quality: String,
+}
+
+impl Input {
+    pub fn prepare(cancel: Arc<AtomicBool>, reopen: impl Fn() -> Result<AudioSource, String> + Send + Sync + 'static) -> Result<Self, String> {
+        let (primed, quality) = Self::prime(&reopen)?;
+        let duration = primed.total_duration();
+        Ok(Self { primed: Some(primed), reopen: Arc::new(reopen), cancel, duration, quality })
+    }
+
+    // The receiver belongs only to this load. Reset or Load drops it and
+    // cancels reads via Input::drop, even if the device changes again.
+    fn reprime(&self) -> std::sync::mpsc::Receiver<Result<Prefetched, Fault>> {
+        let (tx, rx) = channel();
+        let open = self.reopen.clone();
+        let _ = std::thread::Builder::new().name("nabytune-reopen".into()).spawn(move || {
+            let result = Input::prime(open.as_ref()).map(|(source, _)| source).map_err(|_| Fault::Decode);
+            let _ = tx.send(result);
+        });
+        rx
+    }
+
+    fn prime(open: &dyn Fn() -> Result<AudioSource, String>) -> Result<(Prefetched, String), String> {
+        // A malformed container must not take down a worker or the output engine.
+        let decoder = std::panic::catch_unwind(std::panic::AssertUnwindSafe(open)).map_err(|_| "decoder probe failed")??;
+        let (channels, rate, duration) = (decoder.channels(), decoder.sample_rate(), decoder.total_duration());
+        let quality = decoder.quality.clone();
+        Ok((Prefetched::try_new(decoder, channels, rate, duration)?, quality))
+    }
+}
+
+impl Drop for Input {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+    }
+}
+
 fn start(
     output: &Output,
-    bytes: &Bytes,
+    input: &mut Input,
     eq_params: &Arc<eq::Params>,
-    scope: &Arc<dsp::Scope>,
     volume: f32,
     paused: bool,
     at: Duration,
-) -> Result<(Sink, Option<Duration>), String> {
-    let mut decoder = AudioSource::new(bytes.clone())?;
-    let duration = decoder.total_duration();
-    log(format!("decoder: {} Hz, {} ch, duration {duration:?}", decoder.sample_rate(), decoder.channels()));
-    if at > Duration::ZERO {
-        if let Err(e) = decoder.try_seek(at) {
-            log(format!("seek on start failed: {e}"));
-        }
+) -> Result<(Sink, Playhead), Fault> {
+    let s = Sink::try_new(&output.handle).map_err(|_| Fault::Output)?;
+    let source = input.primed.take().ok_or(Fault::Decode)?;
+    let head = source.playhead();
+    if !at.is_zero() {
+        head.seek(at);
     }
-    // Decoded on a thread of its own, seconds ahead: the device's callback only copies.
-    let (channels, rate) = (decoder.channels(), decoder.sample_rate());
-    let source = Prefetched::new(decoder, channels, rate, duration);
-    let s = Sink::try_new(&output.handle).map_err(|e| e.to_string())?;
     s.set_volume(volume);
     if paused {
         s.pause();
     }
-    // The equalizer, then the visualizer hears what's heard.
-    s.append(dsp::Tap::new(eq::Equalized::new(source, eq_params.clone()), scope.clone()));
-    Ok((s, duration))
+    s.append(eq::Equalized::new(source, eq_params.clone()));
+    Ok((s, head))
+}
+
+/// Distinguish a failed stream from a clean end. Rodio counts silence as
+/// playback time, so use the playhead's delivered samples for the music clocks.
+fn update_status(status: &mut Status, head: &Playhead, position: Duration, baseline: Duration, previous: Duration, empty: bool) {
+    let heard = head.progress();
+    status.progress = previous.saturating_add(heard);
+    status.position = position.saturating_add(heard.saturating_sub(baseline));
+    status.buffering = head.buffering() && !empty;
+    status.error = match head.failure() {
+        Some(Failure::Seek) => Some(Fault::Seek),
+        Some(Failure::Decode) if empty => Some(Fault::Decode),
+        _ => None,
+    };
+    status.ended = empty && status.error.is_none();
+    status.ready = !empty && status.error.is_none();
 }
 
 impl Audio {
@@ -153,20 +210,20 @@ impl Audio {
         let shared = status.clone();
         let eq = eq::Params::new();
         let eq_params = eq.clone();
-        let scope = dsp::Scope::new();
-        let scope_feed = scope.clone();
         std::thread::Builder::new()
             .name("nabytune-audio".into())
             .spawn(move || {
                 // The device lives and dies on this thread (rodio's stream isn't Send).
                 let mut output = open_output();
                 if output.is_none() {
-                    shared.lock().unwrap().error = Some("No audio output".into());
+                    shared.lock().unwrap().error = Some(Fault::Output);
                 }
                 let mut sink: Option<Sink> = None;
-                let mut loaded = false;
-                // The loaded track's bytes, to start it again on another device.
-                let mut current: Option<Bytes> = None;
+                let mut head: Option<Playhead> = None;
+                let mut current: Option<Input> = None;
+                let mut reopening = None;
+                let mut previous = Duration::ZERO;
+                let mut baseline = Duration::ZERO;
                 // With no device to play on: where the track was, and whether it was paused,
                 // to go on from there once one is back.
                 let mut held: Option<(Duration, bool)> = None;
@@ -192,9 +249,20 @@ impl Audio {
                 loop {
                     let wait = if fading.is_some() { 20 } else { 50 };
                     match inbox.recv_timeout(Duration::from_millis(wait)) {
-                        Ok(Command::Load { generation, bytes, volume: track_volume, play, fade }) => {
+                        Ok(Command::Reset(generation)) => {
+                            if let Some(s) = sink.take() { s.stop(); }
+                            if let Some(f) = fading.take() { f.sink.stop(); }
+                            current = None;
+                            head = None;
+                            held = None;
+                            reopening = None;
+                            still = None;
+                            fade_in = None;
+                            *shared.lock().unwrap() = Status { generation, ..Status::default() };
+                        }
+                        Ok(Command::Load { generation, mut input, volume: track_volume, play, fade, at }) => {
                             volume = track_volume;
-                            log(format!("load #{generation}: {} bytes, volume {volume:.2}, play {play}, fade {fade:?}", bytes.len()));
+                            log(format!("load #{generation}: volume {volume:.2}, play {play}, fade {fade:?}"));
                             if let Some(f) = fading.take() {
                                 f.sink.stop();
                             }
@@ -203,45 +271,39 @@ impl Audio {
                                 // Crossfade: the old song goes on, quieter and quieter, under the new.
                                 if fade > Duration::ZERO && play && !old.is_paused() && !old.empty() {
                                     let start = old.volume();
-                                    fading = Some(Fading { sink: old, from: Instant::now(), length: fade, start });
+                                    fading = Some(Fading { sink: old, _input: current.take(), from: Instant::now(), length: fade, start });
                                     fade_in = Some((Instant::now(), fade));
                                 } else {
                                     old.stop();
-                                    scope_feed.clear();
                                 }
                             }
-                            let bytes = Bytes::new(bytes);
-                            current = Some(bytes.clone());
+                            head = None;
                             held = None;
+                            reopening = None;
                             still = None;
-                            offset = Duration::ZERO;
+                            previous = Duration::ZERO;
+                            baseline = Duration::ZERO;
+                            offset = at;
                             if output.is_none() {
                                 output = open_output();
                             }
-                            let mut status = Status { generation, ..Status::default() };
-                            match &output {
-                                Some(out) => {
-                                    // NABYTUNE_PROTO_MUTE=1 starts muted, for testing beside a session that's playing.
-                                    let level = if muted || fade_in.is_some() { 0.0 } else { volume };
-                                    match start(out, &bytes, &eq_params, &scope_feed, level, !play, Duration::ZERO) {
-                                        Ok((s, duration)) => {
-                                            status.duration = duration;
-                                            sink = Some(s);
-                                            loaded = true;
-                                        }
-                                        Err(e) => {
-                                            log(format!("decode failed: {e}"));
-                                            status.error = Some(format!("Couldn't decode the stream: {e}"))
-                                        }
-                                    }
+                            let mut status = Status { generation, duration: input.duration, position: at, ..Status::default() };
+                            let level = if muted || fade_in.is_some() { 0.0 } else { volume };
+                            match output.as_ref().ok_or(Fault::Output).and_then(|out| start(out, &mut input, &eq_params, level, !play, at)) {
+                                Ok((s, playback)) => {
+                                    sink = Some(s);
+                                    head = Some(playback);
+                                    status.ready = true;
                                 }
-                                None => {
-                                    // Nothing to play on yet: it starts when a device turns up.
-                                    held = Some((Duration::ZERO, !play));
-                                    status.duration = AudioSource::new(bytes).ok().and_then(|d| d.total_duration());
-                                    status.error = Some("No audio output".into());
+                                Err(error) => {
+                                    if error == Fault::Output {
+                                        held = Some((at, !play));
+                                        output = None;
+                                    }
+                                    status.error = Some(error);
                                 }
                             }
+                            current = Some(input);
                             *shared.lock().unwrap() = status;
                         }
                         Ok(Command::Play) => {
@@ -264,11 +326,11 @@ impl Audio {
                             }
                         }
                         Ok(Command::Seek(to)) => {
-                            if let Some(s) = &sink {
-                                match s.try_seek(to) {
-                                    // The sink counts from the track's start again.
-                                    Ok(()) => offset = Duration::ZERO,
-                                    Err(e) => shared.lock().unwrap().error = Some(format!("Seek failed: {e}")),
+                            if let Some(h) = &head {
+                                if sink.as_ref().is_some_and(|s| !s.empty()) {
+                                    h.seek(to);
+                                    offset = to;
+                                    baseline = h.progress();
                                 }
                             }
                             if let Some((at, _)) = &mut held {
@@ -310,9 +372,12 @@ impl Audio {
                             }
                         }
                     }
-                    if let Some(s) = &sink {
+                    if let (Some(s), Some(h)) = (&sink, &head) {
                         let mut status = shared.lock().unwrap();
-                        status.position = offset + s.get_pos();
+                        update_status(&mut status, h, offset, baseline, previous, s.empty());
+                        if s.is_paused() {
+                            status.buffering = false;
+                        }
                         // With NABYTUNE_PROTO_FPS set: every 5 s of unbroken playback, the reported
                         // position against the wall clock, to catch a clock that drifts.
                         if probe {
@@ -334,14 +399,19 @@ impl Audio {
                                 None => {}
                             }
                         }
-                        if loaded && s.empty() {
-                            status.ended = true;
-                            loaded = false;
-                        }
-                        // Whether the track is moving, as it should when it plays.
+                        // A dry ring produces silence. The output device itself
+                        // is stalled only if it stopped requesting samples.
+                        let device_position = s.get_pos();
                         match still {
-                            Some((at, _)) if at == status.position && !s.is_paused() && !s.empty() => {}
-                            _ => still = Some((status.position, Instant::now())),
+                            Some((at, _)) if at == device_position && !s.is_paused() && !s.empty() => {}
+                            _ => still = Some((device_position, Instant::now())),
+                        }
+                        if status.ended || status.error.is_some() {
+                            s.stop();
+                            head = None;
+                            sink = None;
+                            current = None;
+                            still = None;
                         }
                     }
                     // Windows' default playback device changed (or the one in use went away, or
@@ -355,16 +425,20 @@ impl Audio {
                             (None, None) => false,
                         };
                         watches += 1;
-                        let moved = moved || (reopen_test && watches % 5 == 0);
+                        let moved = moved || (reopen_test && watches.is_multiple_of(5));
                         let stalled = still.is_some_and(|(_, since)| since.elapsed() >= STALL);
                         if moved || stalled {
                             log(if moved { "default output device changed" } else { "output stalled" });
                             // Where the track was, unless it had played to its end.
                             let resume = match sink.take() {
                                 Some(s) => {
-                                    let resume = (!s.empty()).then(|| (offset + s.get_pos(), s.is_paused()));
+                                    let mut status = shared.lock().unwrap();
+                                    previous = status.progress;
+                                    status.ready = false;
+                                    status.buffering = true;
+                                    head = None;
                                     s.stop();
-                                    resume
+                                    Some((status.position, s.is_paused()))
                                 }
                                 None => held.take(),
                             };
@@ -372,44 +446,73 @@ impl Audio {
                                 f.sink.stop();
                             }
                             fade_in = None;
-                            scope_feed.clear();
                             still = None;
                             // The old stream closes before the new one opens.
                             drop(output.take());
                             output = open_output();
-                            match (&output, &current, resume) {
-                                (Some(out), Some(bytes), Some((at, paused))) => {
-                                    let level = if muted { 0.0 } else { volume };
-                                    match start(out, bytes, &eq_params, &scope_feed, level, paused, at) {
-                                        Ok((s, _)) => {
-                                            sink = Some(s);
-                                            loaded = true;
-                                            offset = at;
-                                            shared.lock().unwrap().error = None;
-                                        }
-                                        Err(e) => log(format!("restart on the new device failed: {e}")),
-                                    }
+                            held = resume;
+                            if held.is_some() && output.is_none() {
+                                let mut status = shared.lock().unwrap();
+                                status.error = Some(Fault::Output);
+                                status.buffering = false;
+                            }
+                        }
+                    }
+                    // Continue processing pause, seek, mute and skip while a decoder
+                    // is priming. Bind the result only to the latest output device.
+                    if let (Some(input), Some((at, paused)), Some(out)) = (&mut current, held, &output) {
+                        if input.primed.is_none() {
+                            let rx = reopening.get_or_insert_with(|| input.reprime());
+                            match rx.try_recv() {
+                                Err(std::sync::mpsc::TryRecvError::Empty) => continue,
+                                Ok(Ok(source)) => input.primed = Some(source),
+                                _ => {
+                                    held = None;
+                                    reopening = None;
+                                    let mut status = shared.lock().unwrap();
+                                    status.error = Some(Fault::Decode);
+                                    status.ready = false;
+                                    status.buffering = false;
+                                    continue;
                                 }
-                                (None, _, Some(resume)) => {
-                                    held = Some(resume);
-                                    shared.lock().unwrap().error = Some("No audio output".into());
-                                }
-                                _ => {}
+                            }
+                            reopening = None;
+                        }
+                        let level = if muted { 0.0 } else { volume };
+                        let result = start(out, input, &eq_params, level, paused, at);
+                        let mut status = shared.lock().unwrap();
+                        match result {
+                            Ok((s, playback)) => {
+                                sink = Some(s);
+                                head = Some(playback);
+                                offset = at;
+                                baseline = Duration::ZERO;
+                                held = None;
+                                status.error = None;
+                                status.ready = true;
+                            }
+                            Err(error) => {
+                                if error == Fault::Output { output = None; } else { held = None; }
+                                status.ready = false;
+                                status.buffering = false;
+                                status.error = Some(error);
                             }
                         }
                     }
                 }
             })
             .expect("audio thread");
-        Self { commands, status, eq, scope }
+        Self { commands, status, eq }
     }
 
-    pub fn scope(&self) -> &Arc<dsp::Scope> {
-        &self.scope
+    pub fn reset(&self, generation: u64) {
+        let _ = self.commands.send(Command::Reset(generation));
     }
 
-    pub fn load(&self, generation: u64, bytes: Vec<u8>, volume: f32, play: bool, fade: Duration) {
-        let _ = self.commands.send(Command::Load { generation, bytes, volume, play, fade });
+    pub fn load(&self, generation: u64, input: Input, volume: f32, play: bool, fade: Duration, at: Duration) {
+        if self.commands.send(Command::Load { generation, input, volume, play, fade, at }).is_err() {
+            *self.status.lock().unwrap() = Status { generation, error: Some(Fault::Decode), ..Status::default() };
+        }
     }
 
     /// The equalizer's settings, shared with the audio thread.
@@ -433,5 +536,64 @@ impl Audio {
     }
     pub fn status(&self) -> Status {
         self.status.lock().unwrap().clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::prefetch::Decode;
+
+    struct Fails(bool);
+
+    impl Decode for Fails {
+        fn read_into(&mut self, _: &mut Vec<f32>) -> bool { false }
+        fn failure(&self) -> Option<String> { self.0.then(|| "invalid packet".into()) }
+        fn seek_to(&mut self, _: Duration) -> Result<(), String> { Err("invalid seek".into()) }
+    }
+
+    #[test]
+    fn replacing_a_track_cancels_pending_device_reopen() {
+        let (started, ready) = channel();
+        let (done, finished) = channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
+        let input = Input {
+            primed: None,
+            cancel,
+            duration: None,
+            quality: String::new(),
+            reopen: Arc::new(move || {
+                started.send(()).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while !worker_cancel.load(Ordering::Acquire) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                done.send(worker_cancel.load(Ordering::Acquire)).unwrap();
+                Err("replaced".into())
+            }),
+        };
+        let pending = input.reprime();
+        ready.recv_timeout(Duration::from_secs(2)).unwrap();
+        drop(pending);
+        drop(input);
+        assert!(finished.recv_timeout(Duration::from_secs(2)).unwrap());
+    }
+
+    #[test]
+    fn decode_and_seek_failure_are_not_end_events() {
+        let mut status = Status::default();
+        let zero = Duration::ZERO;
+        let broken = Prefetched::new(Fails(true), 1, 1000, None);
+        update_status(&mut status, &broken.playhead(), zero, zero, zero, true);
+        assert_eq!(status.error, Some(Fault::Decode));
+        assert!(!status.ready && !status.ended);
+        let mut clean = Prefetched::new(Fails(false), 1, 1000, None);
+        update_status(&mut status, &clean.playhead(), zero, zero, zero, true);
+        assert!(status.error.is_none() && status.ended);
+        assert!(clean.try_seek(Duration::from_secs(2)).is_err());
+        update_status(&mut status, &clean.playhead(), zero, zero, zero, true);
+        assert_eq!(status.error, Some(Fault::Seek));
+        assert!(!status.ended);
     }
 }

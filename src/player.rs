@@ -2,12 +2,63 @@
 //! volume and seeking, media keys, crossfades and what comes next.
 
 use super::*;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+#[derive(Default)]
+pub(crate) struct Playback {
+    load: Option<Arc<AtomicBool>>,
+    ahead: Option<Arc<AtomicBool>>,
+    started: bool,
+    terminal: bool,
+    media_playing: bool,
+    restoring: bool,
+    autoplay_revision: u64,
+    covers: HashSet<String>,
+}
+
+fn cancel(request: &mut Option<Arc<AtomicBool>>) {
+    if let Some(token) = request.take() {
+        token.store(true, Ordering::Release);
+    }
+}
+
+fn current_request(active: &Option<Arc<AtomicBool>>, request: &Arc<AtomicBool>) -> bool {
+    active.as_ref().is_some_and(|active| Arc::ptr_eq(active, request) && !request.load(Ordering::Acquire))
+}
+
+impl Playback {
+    fn begin(&mut self, resume_at: &mut Option<Duration>) {
+        // A restored offset belongs only to its first load. Keep it visible
+        // to session saving while that load is outstanding.
+        if self.restoring {
+            *resume_at = None;
+        }
+        self.restoring = resume_at.is_some();
+        self.started = false;
+        self.terminal = false;
+        cancel(&mut self.load);
+        cancel(&mut self.ahead);
+    }
+
+    pub(crate) fn invalidate_autoplay(&mut self) {
+        self.autoplay_revision = self.autoplay_revision.wrapping_add(1);
+    }
+
+    fn may_advance(&self, revision: u64, sleep: Sleep, deadline: Option<Instant>) -> bool {
+        self.autoplay_revision == revision && self.terminal && sleep != Sleep::EndOfSong
+            && deadline.is_none_or(|at| at > Instant::now())
+    }
+
+    fn finish_once(&mut self) -> bool {
+        !std::mem::replace(&mut self.terminal, true)
+    }
+}
 
 impl NabyTune {
     pub(crate) fn tracks_of(&self, source: Source) -> Vec<Track> {
         match (source, &self.feed) {
             (Source::Seeds, _) => self.home.tracks.clone(),
-            (Source::Results, _) => self.results.tracks.clone(),
+            (Source::Results, _) => self.results.clone(),
             (Source::Shelf(n), Feed::Ready(shelves)) => shelves.get(n).map(|s| s.songs.clone()).unwrap_or_default(),
             (Source::Recommended, _) => self.recommended.clone(),
             (Source::Recent, _) => self.library.history.iter().map(Track::from).collect(),
@@ -22,6 +73,10 @@ impl NabyTune {
     // ---- Playback -------------------------------------------------------------
 
     pub(crate) fn play_from(&mut self, list: Vec<Track>, index: usize, cx: &mut Context<Self>) {
+        if index >= list.len() {
+            return;
+        }
+        self.failed_in_row = 0;
         // Music of one's own, listening along: the session goes on without following it.
         self.stop_following(cx);
         // Another list of songs: whatever radio ran is over.
@@ -40,79 +95,96 @@ impl NabyTune {
         self.big_covers.drain(..excess);
     }
 
-    /// Fetches the next song's big cover while this one plays, so skipping shows it sharp.
     pub(crate) fn prefetch_next_cover(&mut self, cx: &mut Context<Self>) {
-        let Some(next) = self.index.and_then(|i| self.queue.get(i + 1)).cloned() else { return };
-        if next.local.is_some() || self.big_covers.iter().any(|(id, _)| *id == next.video_id) {
+        if let Some(next) = self.next_index().and_then(|i| self.queue.get(i)).cloned() {
+            self.fetch_big_cover(&next, cx);
+        }
+    }
+
+    /// Do not wait for remote artwork or local tag parsing before starting audio.
+    fn fetch_big_cover(&mut self, track: &Track, cx: &mut Context<Self>) {
+        let id = track.video_id.clone();
+        if track.local.is_some() || self.big_covers.iter().any(|(key, _)| *key == id) || !self.playback.covers.insert(id.clone()) {
             return;
         }
-        let Some(url) = next.thumbnail.clone() else { return };
+        let (url, path) = (track.thumbnail.clone(), local_files::path_of(&id));
         let youtube = self.youtube.clone();
         cx.spawn(async move |this, cx| {
-            let big = cx.background_executor().spawn(async move { youtube.cover_image(&url).ok().map(|img| BigCover::from(&img)) }).await;
-            let _ = this.update(cx, |app, _| {
-                if let Some(big) = big {
-                    app.keep_big_cover(next.video_id, big);
+            let big = cx.background_executor().spawn(async move {
+                let image = match path {
+                    Some(path) => local_files::cover(&path),
+                    None => url.and_then(|url| youtube.cover_image(&url).ok()),
+                };
+                image.map(|img| BigCover::from(&img))
+            }).await;
+            let _ = this.update(cx, |app, cx| {
+                app.playback.covers.remove(&id);
+                let Some(big) = big else { return };
+                if app.current().is_some_and(|t| t.video_id == id) {
+                    app.cover = Some(big.cover.clone());
+                    app.cover_large = Some(big.cover_large.clone());
+                    app.stage_art = Some(big.art.clone());
+                    app.ambient = Some(big.glow.clone());
+                    app.cover_sharp = true;
+                    appearance::set_cover_colour(big.colour);
+                    cx.notify();
                 }
+                app.keep_big_cover(id, big);
             });
         })
         .detach();
     }
 
-    /// "Recommended for you": songs like the two played last, none of them played lately.
-    pub(crate) fn recommend(&mut self, cx: &mut Context<Self>) {
-        let seeds: Vec<String> = self.library.history.iter().take(2).map(|s| s.video_id.clone()).collect();
-        if seeds.is_empty() {
-            return;
+    fn wants_autoplay(&self) -> bool {
+        self.autoplay && self.playing && self.playback.started && !self.playback.terminal
+            && self.radio.is_none() && !self.following() && !self.shuffle && self.repeat == Repeat::Off
+            && self.index.is_some_and(|i| i + 1 == self.queue.len())
+            && self.current().is_some_and(|t| youtube::VideoId::parse(&t.video_id).is_some() && !self.library.is_disliked(&t.video_id))
+    }
+
+    pub(crate) fn autoplay_changed(&mut self, cx: &mut Context<Self>) {
+        self.playback.invalidate_autoplay();
+        if self.wants_autoplay() {
+            if let Some(track) = self.current() {
+                self.extend_with_radio(track.video_id.clone(), cx);
+            }
         }
-        let youtube = self.youtube.clone();
-        cx.spawn(async move |this, cx| {
-            let lists = cx.background_executor().spawn(async move { seeds.iter().map(|id| youtube.radio(id).unwrap_or_default()).collect::<Vec<_>>() }).await;
-            let _ = this.update(cx, |app, cx| {
-                let played: HashSet<String> = app.library.history.iter().take(30).map(|s| s.video_id.clone()).collect();
-                // Taken in turns from each song's radio, so both have a say.
-                let mut picked: Vec<Track> = Vec::new();
-                let longest = lists.iter().map(Vec::len).max().unwrap_or(0);
-                for i in 0..longest {
-                    for list in &lists {
-                        if let Some(item) = list.get(i) {
-                            if !played.contains(&item.video_id) && !app.library.is_disliked(&item.video_id) && !picked.iter().any(|t| t.video_id == item.video_id) {
-                                picked.push(Track::from(item.clone()));
-                            }
-                        }
-                    }
-                }
-                picked.truncate(12);
-                for track in &picked {
-                    app.fetch_art(track, cx);
-                }
-                app.recommended = picked;
-                cx.notify();
-            });
-        })
-        .detach();
+    }
+
+    pub(crate) fn queue_edited(&mut self) {
+        self.playback.invalidate_autoplay();
+        self.invalidate_radio_request();
     }
 
     /// Queues songs like `video_id` after the last one (autoplay), none twice.
     pub(crate) fn extend_with_radio(&mut self, video_id: String, cx: &mut Context<Self>) {
+        if !self.wants_autoplay() || self.current().is_none_or(|t| t.video_id != video_id) {
+            return;
+        }
+        let revision = self.playback.autoplay_revision;
         let youtube = self.youtube.clone();
         cx.spawn(async move |this, cx| {
             let found = cx.background_executor().spawn(async move { youtube.radio(&video_id) }).await;
             let _ = this.update(cx, |app, cx| {
+                if app.playback.autoplay_revision != revision || !app.wants_autoplay() {
+                    return;
+                }
                 let Ok(found) = found else { return };
                 let mut added = 0;
                 for item in found {
                     if added == 20 {
                         break;
                     }
-                    if !app.queue.iter().any(|t| t.video_id == item.video_id) && !app.library.is_disliked(&item.video_id) {
+                    if youtube::VideoId::parse(&item.video_id).is_some() && !app.queue.iter().any(|t| t.video_id == item.video_id) && !app.library.is_disliked(&item.video_id) {
                         let track = Track::from(item);
                         app.fetch_art(&track, cx);
                         app.queue.push(track);
                         added += 1;
                     }
                 }
-                cx.notify();
+                if added > 0 {
+                    app.queue_changed(cx);
+                }
             });
         })
         .detach();
@@ -151,27 +223,43 @@ impl NabyTune {
             appearance::set_cover_colour(big.colour);
         }
 
+        self.listen_flush();
+        self.queue_edited();
+        self.playback.begin(&mut self.resume_at);
+        self.prefetching = None;
         self.generation += 1;
         let generation = self.generation;
         self.loading = true;
         self.error = None;
+        self.playback_error = None;
+        self.quality = SharedString::default();
+        self.lossless_from = None;
         self.length = Duration::ZERO;
+        self.lyric_tools.reset();
+        self.lyric_offset = 0;
+        self.lyrics_source = SharedString::default();
+        self.lyrics_synced = false;
         self.lyrics = Lyrics::Loading;
         self.lyric_options.clear();
+        self.lyric_style.edit = None;
+        self.queue_undo = None;
         self.lyric_motion = LyricMotion::new(0);
         self.extras = LyricExtras::default();
         let fade = std::mem::take(&mut self.fade_next);
         // A crossfade keeps the last song going under this one; otherwise it stops now.
         if !fade {
-            self.audio.pause();
+            self.audio.reset(generation);
         }
-        let request = self.load_request(&track, cached.is_none());
+        self.report_media(Duration::ZERO);
+        self.fetch_big_cover(&track, cx);
         // Fetched ahead while the last song played: it starts at once.
         if let Some((_, loaded)) = self.prefetched.take().filter(|(id, _)| *id == track.video_id) {
             self.loaded(generation, &track, Ok(loaded), fade, cx);
             cx.notify();
             return;
         }
+        let request = self.load_request(&track);
+        self.playback.load = Some(request.cancel.clone());
         let youtube = self.youtube.clone();
         cx.spawn(async move |this, cx| {
             let result = cx.background_executor().spawn(async move { fetch_loaded(&youtube, &request) }).await;
@@ -187,13 +275,13 @@ impl NabyTune {
     }
 
     /// What fetching `track` takes, with the settings as they are.
-    pub(crate) fn load_request(&self, track: &Track, big_wanted: bool) -> LoadRequest {
+    fn load_request(&self, track: &Track) -> LoadRequest {
         LoadRequest {
             video_id: track.video_id.clone(),
             title: track.title.to_string(),
             artist: track.artist.to_string(),
             seconds: clock_seconds(&track.duration),
-            big: (track.local.is_none() && big_wanted).then(|| track.thumbnail.clone()).flatten(),
+            cancel: Arc::default(),
             // Lossless first, from the addons in order, when they're on.
             addons: if self.lossless { self.addons.clone() } else { Vec::new() },
             tier: self.tier,
@@ -213,107 +301,152 @@ impl NabyTune {
         }
     }
 
-    /// Fetches the next song's stream (and cover) while this one plays: skipping to it, or
-    /// crossfading into it, starts at once.
+    pub(crate) fn invalidate_prefetch(&mut self, cx: &mut Context<Self>) {
+        cancel(&mut self.playback.ahead);
+        self.prefetching = None;
+        self.prefetched = None;
+        self.prefetch_next(cx);
+    }
+
+    /// Match both the intended next track and the unique request. A → B → A,
+    /// changed quality and disabled addons can otherwise revive stale audio.
     pub(crate) fn prefetch_next(&mut self, cx: &mut Context<Self>) {
-        let Some(next) = self.next_index().filter(|n| Some(*n) != self.index).and_then(|n| self.queue.get(n)).cloned() else { return };
-        if self.prefetched.as_ref().is_some_and(|(id, _)| *id == next.video_id) || self.prefetching.as_deref() == Some(next.video_id.as_str()) {
+        let next = self.next_index().filter(|n| Some(*n) != self.index).and_then(|n| self.queue.get(n)).cloned();
+        let id = next.as_ref().map(|t| t.video_id.as_str());
+        if id.is_some() && (self.prefetched.as_ref().is_some_and(|(key, _)| Some(key.as_str()) == id) || self.prefetching.as_deref() == id) {
             return;
         }
-        let cached = self.big_covers.iter().any(|(id, _)| *id == next.video_id);
-        let request = self.load_request(&next, !cached);
+        cancel(&mut self.playback.ahead);
+        self.prefetching = None;
+        self.prefetched = None;
+        let Some(next) = next else { return };
+        let request = self.load_request(&next);
+        let ticket = request.cancel.clone();
+        self.playback.ahead = Some(ticket.clone());
         self.prefetching = Some(next.video_id.clone());
         let youtube = self.youtube.clone();
         cx.spawn(async move |this, cx| {
             let result = cx.background_executor().spawn(async move { fetch_loaded(&youtube, &request) }).await;
             let _ = this.update(cx, |app, _| {
-                if app.prefetching.as_deref() == Some(next.video_id.as_str()) {
-                    app.prefetching = None;
+                if !current_request(&app.playback.ahead, &ticket) {
+                    return;
                 }
-                if let Ok(mut loaded) = result {
-                    if let Some(big) = loaded.big.take() {
-                        app.keep_big_cover(next.video_id.clone(), big);
+                app.playback.ahead = None;
+                app.prefetching = None;
+                if app.next_index().and_then(|i| app.queue.get(i)).is_some_and(|t| t.video_id == next.video_id) {
+                    if let Ok(loaded) = result {
+                        app.prefetched = Some((next.video_id, loaded));
                     }
-                    app.prefetched = Some((next.video_id, loaded));
                 }
             });
         })
         .detach();
     }
 
-    /// A track's stream (or why there's none) is here: play it.
-    pub(crate) fn loaded(&mut self, generation: u64, track: &Track, result: anyhow::Result<Loaded>, fade: bool, cx: &mut Context<Self>) {
-        let lyric_id = track.video_id.clone();
-        let saved = library::Saved::from(track);
-        let (title, artist) = (track.title.to_string(), track.artist.to_string());
-        let cover_url = track.thumbnail.as_ref().map(|url| youtube::sized(url, 544));
+    fn loaded(&mut self, generation: u64, track: &Track, result: anyhow::Result<Loaded>, fade: bool, cx: &mut Context<Self>) {
+        self.playback.load = None;
         self.loading = false;
-        match result {
-            Ok(loaded) => {
-                self.failed_in_row = 0;
-                if loaded.cover.is_some() {
-                    self.cover = loaded.cover;
-                    self.cover_large = loaded.cover_large;
-                }
-                if let Some(big) = loaded.big {
-                    appearance::set_cover_colour(big.colour);
-                    if self.ambient.is_none() {
-                        self.ambient = Some(big.glow.clone());
-                        self.ambient_motion = MotionState::default();
+        let resume_at = self.resume_at.take().unwrap_or_default();
+        let Ok(loaded) = result else {
+            self.lyrics = Lyrics::Idle;
+            self.playback_failed(t("Couldn’t load this song. Press Play to retry."), true, cx);
+            return;
+        };
+        self.shuffle_next = self.pick_shuffle();
+        self.length = loaded.length;
+        self.track_gain = loaded.volume;
+        self.quality = loaded.quality;
+        self.lossless_from = loaded.lossless_from;
+        let fade = if fade { Duration::from_secs(self.crossfade as u64) } else { Duration::ZERO };
+        // A session saved at the very end starts at the beginning on replay.
+        let at = if !self.length.is_zero() && resume_at >= self.length { Duration::ZERO } else { resume_at };
+        self.audio.load(generation, loaded.input, self.output_volume(), self.playing, fade, at);
+        let (title, artist) = (track.title.to_string(), track.artist.to_string());
+        if let Some(media) = &mut self.media {
+            let cover_url = track.thumbnail.as_ref().map(|url| youtube::sized(url, 544));
+            media.track(&title, &artist, cover_url.as_deref(), (!self.length.is_zero()).then_some(self.length));
+            media.state(false, at);
+        }
+        self.update_tray();
+        self.fetch_lyrics(generation, track.video_id.clone(), title, artist, self.length, cx);
+        cx.notify();
+    }
+
+    fn playback_failed(&mut self, message: &str, skip: bool, cx: &mut Context<Self>) {
+        if !self.playback.finish_once() {
+            return;
+        }
+        let generation = self.generation;
+        self.playback_error = Some(message.to_owned());
+        self.failed_in_row = self.failed_in_row.saturating_add(1);
+        let advance = skip && self.playing && !self.following() && self.failed_in_row <= 5 && self.sleep != Sleep::EndOfSong;
+        self.playing = false;
+        self.report_media(self.now());
+        if advance && self.next_index().is_some_and(|n| Some(n) != self.index) {
+            let revision = self.playback.autoplay_revision;
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_millis(2500)).await;
+                let _ = this.update(cx, |app, cx| {
+                    if app.generation == generation && app.playback.may_advance(revision, app.sleep, app.sleep_at) && !app.following() {
+                        app.playing = true;
+                        app.skip(1, cx);
                     }
-                    // The sharper backgrounds, now they're here.
-                    self.stage_art = Some(big.art.clone());
-                    self.cover_sharp = true;
-                    self.keep_big_cover(lyric_id.clone(), big);
-                }
-                // The next song's pick under shuffle, made now so it can be fetched ahead.
-                self.shuffle_next = self.pick_shuffle();
-                self.prefetch_next_cover(cx);
-                self.length = loaded.length;
-                self.track_gain = loaded.volume;
-                self.quality = loaded.quality.clone();
-                self.lossless_from = loaded.lossless_from.clone();
-                self.library.played(saved);
-                self.library.save();
-                // The queue's last song: line up songs like it, as autoplay does.
-                // (Not while listening along: what comes next is the host's.)
-                if self.radio.is_none() && self.autoplay && !self.following() && self.index.is_some_and(|i| i + 1 >= self.queue.len()) && !self.shuffle && self.repeat == Repeat::Off {
-                    self.extend_with_radio(lyric_id.clone(), cx);
-                }
-                let fade = if fade { Duration::from_secs(self.crossfade as u64) } else { Duration::ZERO };
-                self.audio.load(generation, loaded.bytes, self.output_volume(), self.playing, fade);
-                // Coming back to where the last session left off.
-                if let Some(at) = self.resume_at.take() {
-                    self.audio.seek(at.min(loaded.length));
-                }
-                if let Some(media) = &mut self.media {
-                    media.track(&title, &artist, cover_url.as_deref(), Some(loaded.length));
-                    media.state(self.playing, Duration::ZERO);
-                }
-                self.on_track_changed(cx);
-                self.fetch_lyrics(generation, lyric_id, title, artist, loaded.length, cx);
-            }
-            Err(e) => {
-                self.error = Some(format!("{e:#}"));
-                self.lyrics = Lyrics::Idle;
-                // A song that won't play doesn't stop the music: the next one starts after a
-                // moment (time enough to read why). A run of them stops it, as it would loop.
-                self.failed_in_row += 1;
-                let has_next = self.next_index().is_some();
-                if self.playing && has_next && self.failed_in_row <= 5 {
-                    cx.spawn(async move |this, cx| {
-                        cx.background_executor().timer(Duration::from_millis(2500)).await;
-                        let _ = this.update(cx, |app, cx| {
-                            if app.generation == generation && app.error.is_some() {
-                                app.skip(1, cx);
-                            }
-                        });
-                    })
-                    .detach();
-                }
-            }
+                });
+            })
+            .detach();
         }
         cx.notify();
+    }
+
+    pub(crate) fn playback_active(&self) -> bool {
+        let status = self.audio.status();
+        self.playing && !self.loading && status.generation == self.generation && status.ready
+            && !status.buffering && !status.ended && status.error.is_none() && !status.progress.is_zero()
+    }
+
+    pub(crate) fn engine_tick(&mut self, cx: &mut Context<Self>) {
+        let status = self.audio.status();
+        if status.generation != self.generation || self.loading || self.playback.terminal || self.index.is_none() {
+            return;
+        }
+        if let Some(length) = status.duration {
+            self.length = length;
+        }
+        if status.ended || status.progress >= Duration::from_secs(2) {
+            self.failed_in_row = 0;
+        }
+        if self.playing && !self.playback.started && !status.progress.is_zero() {
+            self.playback.started = true;
+            if let Some(saved) = self.current().filter(|_| settings::get("keep_history").as_deref() != Some("0")).map(library::Saved::from) {
+                self.library.played(saved);
+                self.library.save();
+            }
+            self.on_track_changed(cx);
+            self.prefetch_next_cover(cx);
+            self.autoplay_changed(cx);
+        }
+        match status.error {
+            Some(audio::Fault::Decode) => return self.playback_failed(t("Couldn’t play this song. Press Play to retry."), true, cx),
+            Some(audio::Fault::Seek) => return self.playback_failed(t("Couldn’t seek. Press Play to restart."), false, cx),
+            Some(audio::Fault::Output) if self.playback_error.is_none() => {
+                self.playback_error = Some(t("No audio output. Waiting for a device…").into());
+                cx.notify();
+            }
+            None if status.ready && self.playback_error.take().is_some() => cx.notify(),
+            _ => {}
+        }
+        if self.playback.media_playing != self.playback_active() {
+            self.report_media(status.position);
+            cx.notify();
+        }
+        if status.ended && self.playback.finish_once() {
+            if self.playing {
+                self.track_ended(cx);
+            }
+            cx.notify();
+        } else if self.playback_active() {
+            self.maybe_crossfade(cx);
+        }
     }
 
     pub(crate) fn now(&self) -> Duration {
@@ -321,16 +454,31 @@ impl NabyTune {
         if status.generation == self.generation && !self.loading { status.position } else { Duration::ZERO }
     }
 
+    pub(crate) fn retryable_error(&self) -> bool {
+        self.index.is_some() && self.playback.terminal && self.playback_error.is_some()
+    }
+
     pub(crate) fn toggle(&mut self, cx: &mut Context<Self>) {
         if self.index.is_none() {
-            let list = if self.tab == Tab::Search && !self.results.tracks.is_empty() { &self.results } else { &self.home };
-            if !list.tracks.is_empty() {
-                self.play_from(list.tracks.clone(), 0, cx);
+            let list = if self.tab == Tab::Search && !self.results.is_empty() { &self.results } else { &self.home.tracks };
+            if !list.is_empty() {
+                self.play_from(list.clone(), 0, cx);
             }
             return;
         }
+        if self.playback.terminal {
+            self.playing = true;
+            self.failed_in_row = 0;
+            self.start(cx);
+            return;
+        }
         self.playing = !self.playing;
-        if self.playing { self.audio.play() } else { self.audio.pause() }
+        if self.playing {
+            self.audio.play();
+        } else {
+            self.audio.pause();
+        }
+        self.autoplay_changed(cx);
         self.report_media(self.now());
         cx.notify();
     }
@@ -366,7 +514,8 @@ impl NabyTune {
 
     /// Tells Windows' media controls where playback stands.
     pub(crate) fn report_media(&mut self, position: Duration) {
-        let playing = self.playing;
+        let playing = self.playback_active();
+        self.playback.media_playing = playing;
         if let Some(media) = &mut self.media {
             media.state(playing, position);
         }
@@ -382,7 +531,13 @@ impl NabyTune {
         match event {
             Event::Toggle => self.toggle(cx),
             Event::Play if !self.playing => self.toggle(cx),
-            Event::Pause | Event::Stop if self.playing => self.toggle(cx),
+            Event::Pause if self.playing => self.toggle(cx),
+            Event::Stop => {
+                self.queue_edited();
+                if self.playing {
+                    self.toggle(cx);
+                }
+            }
             Event::Next => self.skip(1, cx),
             Event::Previous => self.skip(-1, cx),
             Event::Seek(direction) => self.seek_to(step(self, direction, Duration::from_secs(10))),
@@ -399,6 +554,9 @@ impl NabyTune {
         if n == 0 {
             return;
         }
+        if self.playback.terminal && self.playback_error.is_some() {
+            self.playing = true;
+        }
         let next = if self.shuffle && by > 0 && n > 1 {
             self.shuffle_next.filter(|p| *p < n && *p != i).or_else(|| self.pick_shuffle()).unwrap_or((i + 1) % n)
         } else {
@@ -406,6 +564,30 @@ impl NabyTune {
         };
         self.index = Some(next);
         self.start(cx);
+    }
+
+    pub(crate) fn skip_disliked(&mut self, cx: &mut Context<Self>) {
+        let Some(i) = self.index else { return };
+        let next = (i + 1..self.queue.len()).find(|&n| !self.library.is_disliked(&self.queue[n].video_id));
+        if let Some(next) = next {
+            self.index = Some(next);
+            self.start(cx);
+            return;
+        }
+        // Do not wrap to the rejected track when it was the last one.
+        self.listen_flush();
+        self.queue_edited();
+        self.playback.begin(&mut self.resume_at);
+        self.playback.terminal = true;
+        self.generation += 1;
+        self.loading = false;
+        self.playing = false;
+        self.playback_error = None;
+        self.prefetched = None;
+        self.prefetching = None;
+        self.audio.reset(self.generation);
+        self.report_media(Duration::ZERO);
+        cx.notify();
     }
 
     /// A random other song of the queue, for shuffle.
@@ -462,7 +644,7 @@ impl NabyTune {
         match (self.repeat, self.index) {
             (Repeat::One, Some(_)) => self.start(cx),
             (Repeat::All, Some(_)) => self.skip(1, cx),
-            (Repeat::Off, Some(i)) if self.shuffle || i + 1 < self.queue.len() => self.skip(1, cx),
+            (Repeat::Off, Some(i)) if (self.shuffle && self.queue.len() > 1) || i + 1 < self.queue.len() => self.skip(1, cx),
             _ => self.playing = false,
         }
     }
@@ -487,4 +669,61 @@ impl NabyTune {
         self.panel = if self.panel == panel { Panel::None } else { panel };
         self.panel_motion = MotionState::default();
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restore_is_bound_to_one_generation_and_end_is_consumed_once() {
+        let mut playback = Playback::default();
+        let mut resume = Some(Duration::from_secs(75));
+        playback.begin(&mut resume);
+        assert_eq!(resume, Some(Duration::from_secs(75)));
+        let first = Arc::new(AtomicBool::new(false));
+        playback.load = Some(first.clone());
+        playback.begin(&mut resume);
+        assert_eq!(resume, None);
+        assert!(first.load(Ordering::Acquire));
+        assert!(playback.finish_once());
+        assert!(!playback.finish_once());
+        playback.begin(&mut resume);
+        assert!(playback.finish_once());
+    }
+
+    #[test]
+    fn off_then_on_cannot_revive_an_earlier_autoplay_request() {
+        let mut playback = Playback::default();
+        let ticket = playback.autoplay_revision;
+        playback.invalidate_autoplay();
+        playback.invalidate_autoplay();
+        assert_ne!(ticket, playback.autoplay_revision);
+    }
+
+    #[test]
+    fn cancelled_prefetch_cannot_replace_a_newer_request_for_the_same_track() {
+        let first = Arc::new(AtomicBool::new(false));
+        let mut active = Some(first.clone());
+        assert!(current_request(&active, &first));
+        cancel(&mut active);
+        let second = Arc::new(AtomicBool::new(false));
+        active = Some(second.clone());
+        assert!(!current_request(&active, &first));
+        assert!(current_request(&active, &second));
+        cancel(&mut active);
+        assert!(!current_request(&active, &second));
+    }
+}
+
+#[test]
+fn delayed_skip_cannot_outlive_sleep() {
+    let mut state = Playback::default();
+    state.finish_once();
+    let revision = state.autoplay_revision;
+    assert!(state.may_advance(revision, Sleep::Off, None));
+    assert!(!state.may_advance(revision, Sleep::EndOfSong, None));
+    assert!(!state.may_advance(revision, Sleep::Minutes(1), Some(Instant::now())));
+    state.invalidate_autoplay();
+    assert!(!state.may_advance(revision, Sleep::Off, None));
 }

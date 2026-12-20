@@ -14,8 +14,8 @@ const DISCORD_APP: &str = "1571674595331670026";
 impl NabyTune {
     /// A new song started: everything that follows the playing song catches up.
     pub(crate) fn on_track_changed(&mut self, cx: &mut Context<Self>) {
-        self.lyric_offset = self.current().and_then(|t| settings::get(&format!("lyrics_offset.{}", t.video_id))).and_then(|v| v.parse().ok()).unwrap_or(0);
         self.listen_start();
+        self.update_home_history(cx);
         self.prefetch_next(cx);
         self.radio_top_up(cx);
         self.save_session();
@@ -38,7 +38,9 @@ impl NabyTune {
             }
             cx.notify();
         }
+        settings::flush(false);
         self.listen_tick();
+        if let Some(tray) = &self.tray { tray.set_playing(self.playback_active()); }
         self.update_presence();
         if self.playing && self.session_saved.elapsed() > Duration::from_secs(10) {
             self.save_session();
@@ -49,6 +51,7 @@ impl NabyTune {
 
     /// Writes the queue, the song and where in it, for next time.
     pub(crate) fn save_session(&mut self) {
+        settings::flush(true);
         self.session_saved = Instant::now();
         let Some(index) = self.index.filter(|i| *i < self.queue.len()) else { return };
         // A long queue (a big playlist) is kept around the song: 200 either way is plenty.
@@ -134,13 +137,13 @@ impl NabyTune {
         }
     }
 
-    fn update_tray(&self) {
+    pub(crate) fn update_tray(&self) {
         let Some(tray) = &self.tray else { return };
         match self.current() {
             Some(t) => tray.set_tooltip(&format!("{} — {}", t.title, t.artist)),
             None => tray.set_tooltip("NabyTune"),
         }
-        tray.set_playing(self.playing);
+        tray.set_playing(self.playback_active());
     }
 
     // ---- Discord -------------------------------------------------------------------
@@ -153,15 +156,15 @@ impl NabyTune {
             }
             return;
         }
-        let presence = self.current().filter(|_| !self.loading && !self.length.is_zero()).map(|t| discord::Presence {
+        let presence = self.current().filter(|track| !self.loading && !self.length.is_zero() && (!crate::local::is_local(&track.video_id) || self.local_presence)).map(|t| discord::Presence {
             title: t.title.to_string(),
             artist: t.artist.to_string(),
-            album: t.detail.split(" • ").nth(1).map(str::to_string),
-            cover_url: t.thumbnail.as_ref().map(|url| if url.contains("ytimg.com") { url.clone() } else { youtube::sized(url, 544) }),
+            album: crate::youtube::VideoId::parse(&t.video_id).and_then(|_| t.detail.split(" • ").nth(1).map(str::to_string)),
+            cover_url: t.thumbnail.as_ref().filter(|_| crate::youtube::VideoId::parse(&t.video_id).is_some()).map(|url| if url.contains("ytimg.com") { url.clone() } else { youtube::sized(url, 544) }),
             position: self.now(),
             length: Some(self.length),
-            playing: self.playing,
-            url: Some(format!("https://music.youtube.com/watch?v={}", t.video_id)),
+            playing: self.playback_active(),
+            url: crate::youtube::VideoId::parse(&t.video_id).map(|id| crate::share::song_link(id.get())),
         });
         if presence.is_none() && self.discord.is_none() {
             return;
@@ -180,26 +183,7 @@ impl NabyTune {
         settings::set("eq_gains", &crate::eq::format(&gains));
     }
 
-    // ---- Lyric timing --------------------------------------------------------------
 
-    /// Where the lyrics are: the song's position, less the listener's nudge for this song.
-    pub(crate) fn lyric_now(&self) -> Duration {
-        let now = self.now().as_millis() as i64 - self.lyric_offset;
-        Duration::from_millis(now.max(0) as u64)
-    }
-
-    /// Nudges this song's lyrics later (positive) or earlier, by `ms`; kept for the song.
-    pub(crate) fn nudge_lyrics(&mut self, ms: i64) {
-        self.lyric_offset = (self.lyric_offset + ms).clamp(-10_000, 10_000);
-        if let Some(t) = self.current() {
-            let key = format!("lyrics_offset.{}", t.video_id);
-            if self.lyric_offset == 0 {
-                settings::remove_prefixed(&key);
-            } else {
-                settings::set(&key, &self.lyric_offset.to_string());
-            }
-        }
-    }
 }
 
 pub(crate) fn show_window(hwnd: isize) {

@@ -73,22 +73,21 @@ impl NabyTune {
         if at == i || at >= self.queue.len() {
             return;
         }
-        self.queue.remove(at);
+        let removed = self.queue.remove(at);
         if at < i {
             self.index = Some(i - 1);
         }
         self.queue_changed(cx);
+        if at > i { self.remember_removed(at, vec![removed]); }
     }
 
     /// What comes next may have changed: shuffle's pick and the song fetched ahead follow.
     pub(crate) fn queue_changed(&mut self, cx: &mut Context<Self>) {
+        self.queue_undo = None;
         if self.shuffle {
             self.shuffle_next = self.pick_shuffle();
         }
-        let next = self.next_index().and_then(|n| self.queue.get(n)).map(|t| t.video_id.clone());
-        if self.prefetched.as_ref().is_some_and(|(id, _)| Some(id) != next.as_ref()) {
-            self.prefetched = None;
-        }
+        self.queue_edited();
         self.prefetch_next(cx);
         self.prefetch_next_cover(cx);
         self.save_session();
@@ -122,7 +121,7 @@ impl NabyTune {
         self.library.save();
         self.recommended.retain(|t| t.video_id != track.video_id);
         if self.current().is_some_and(|c| c.video_id == track.video_id) {
-            self.skip(1, cx);
+            self.skip_disliked(cx);
         } else if let Some(at) = self.queue.iter().position(|t| t.video_id == track.video_id) {
             self.remove_from_queue(at, cx);
         }
@@ -132,12 +131,12 @@ impl NabyTune {
     /// Hearts and dislikes go to YouTube Music too: signed in, with Settings' "Sync likes"
     /// on (as it is unless turned off).
     pub(crate) fn likes_go_online(&self) -> bool {
-        self.sync_likes && self.youtube.signed_in()
+        !self.library.recovery_needed && self.sync_likes && self.youtube.signed_in()
     }
 
     fn rate_online(&mut self, video_id: &str, rating: Rating, cx: &mut Context<Self>) {
         // A file on this PC is liked here only: YouTube Music doesn't know it.
-        if !self.likes_go_online() || crate::local::is_local(video_id) {
+        if !self.likes_go_online() || crate::youtube::VideoId::parse(video_id).is_none() {
             return;
         }
         // Kept until YouTube Music takes it, so a rating made offline goes later.
@@ -231,12 +230,18 @@ impl NabyTune {
         if !self.likes_go_online() {
             return;
         }
-        let youtube = self.youtube.clone();
+        self.likes_revision = self.likes_revision.wrapping_add(1);
+        let request = self.likes_revision;
+        self.library.begin_likes_read();
+        self.likes_read = false;
+        self.likes_error = false;
+        cx.notify();
+        let youtube = self.youtube.account_snapshot();
         let revision = self.account_revision;
         cx.spawn(async move |this, cx| {
             let found = cx.background_executor().spawn(async move { youtube.liked_songs() }).await;
             let _ = this.update(cx, |app, cx| {
-                if app.account_revision != revision || !app.likes_go_online() {
+                if app.likes_revision != request || app.account_revision != revision || !app.likes_go_online() {
                     return;
                 }
                 match found {
@@ -245,9 +250,13 @@ impl NabyTune {
                         let (added, removed) = app.library.merge_account_likes(fresh, complete);
                         crate::audio::log(format!("account likes: {added} added, {removed} unliked, complete {complete}"));
                         app.library.save();
-                        app.likes_read = true;
+                        app.likes_read = complete;
+                        app.likes_error = !complete;
                     }
-                    Err(e) => crate::audio::log(format!("account likes didn't come: {e:#}")),
+                    Err(_) => {
+                        app.library.cancel_likes_read();
+                        app.likes_error = true;
+                    }
                 }
                 app.send_ratings(cx);
                 cx.notify();
@@ -277,11 +286,14 @@ impl NabyTune {
     pub(crate) fn track_menu_overlay(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let menu = self.track_menu.as_ref()?;
         let track = menu.track.clone();
-        let playing = self.current().is_some_and(|c| c.video_id == track.video_id);
+        let playing = menu.queued.map_or_else(
+            || self.current().is_some_and(|c| c.video_id == track.video_id),
+            |n| self.index == Some(n),
+        );
         let liked = self.is_liked(&track.video_id);
         let item = |id: &'static str, glyph: &'static str, label: SharedString| {
-            div()
-                .id(id)
+            crate::controls::control(div().id(id), label.clone())
+                .flex_none()
                 .h(px(34.0))
                 .px(px(10.0))
                 .flex()
@@ -289,14 +301,23 @@ impl NabyTune {
                 .gap(px(10.0))
                 .rounded(px(8.0))
                 .cursor_pointer()
-                .text_size(px(13.0))
+                .text_size(crate::controls::text(13.0))
                 .hover(|s| s.bg(rgba(SUBTLE)))
-                .child(div().w(px(16.0)).font_family(ICONS).text_size(px(13.0)).text_color(rgba(SECONDARY)).child(glyph))
+                .child(
+                    div()
+                        .w(px(16.0))
+                        .font_family(ICONS)
+                        .text_size(crate::controls::text(13.0))
+                        .text_color(rgba(SECONDARY))
+                        .child(glyph),
+                )
                 .child(div().flex_1().truncate().child(label))
         };
-        let separator = || div().my(px(4.0)).mx(px(6.0)).h(px(1.0)).bg(rgba(STROKE));
+        let separator = || div().flex_none().my(px(4.0)).mx(px(6.0)).h(px(1.0)).bg(rgba(STROKE));
         let mut card = div()
             .id("track-menu")
+            .max_h((window.viewport_size().height - px(16.)).max(px(80.)))
+            .overflow_y_scroll()
             .w(px(240.0))
             .p(px(6.0))
             .flex()
@@ -315,46 +336,83 @@ impl NabyTune {
             }))
             .child(
                 div()
+                    .flex_none()
                     .px(px(10.0))
                     .pt(px(6.0))
                     .pb(px(6.0))
                     .flex()
                     .flex_col()
-                    .child(div().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).truncate().child(track.title.clone()))
-                    .child(div().text_size(px(11.0)).text_color(rgba(TERTIARY)).truncate().child(track.artist.clone())),
+                    .child(
+                        div()
+                            .text_size(crate::controls::text(13.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .truncate()
+                            .child(track.title.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_size(crate::controls::text(11.0))
+                            .text_color(rgba(TERTIARY))
+                            .truncate()
+                            .child(track.artist.clone()),
+                    ),
             )
             .child(separator());
         // Its height, for where it fits: items, separators, the song at the top.
-        let mut rows = 3.0f32;
-        let mut separators = 4.0f32;
+        let mut rows = 0.0f32;
         if !playing {
             let (a, b) = (track.clone(), track.clone());
             card = card
-                .child(item("tm-next", "\u{E7A7}", t("Play next").into()).on_click(cx.listener(move |this, _, _, cx| {
-                    this.close_track_menu();
-                    this.play_next(a.clone(), cx);
-                })))
-                .child(item("tm-queue", "\u{E8FD}", t("Add to queue").into()).on_click(cx.listener(move |this, _, _, cx| {
-                    this.close_track_menu();
-                    this.add_to_queue(b.clone(), cx);
-                })));
+                .child(
+                    item("tm-next", "\u{E7A7}", t("Play next").into()).on_click(cx.listener(move |this, _, _, cx| {
+                        this.close_track_menu();
+                        this.play_next(a.clone(), cx);
+                    })),
+                )
+                .child(
+                    item("tm-queue", "\u{E8FD}", t("Add to queue").into()).on_click(cx.listener(move |this, _, _, cx| {
+                        this.close_track_menu();
+                        this.add_to_queue(b.clone(), cx);
+                    })),
+                );
             rows += 2.0;
-        } else {
-            separators -= 1.0;
         }
         if let Some(at) = menu.queued.filter(|_| !playing) {
-            card = card.child(item("tm-unqueue", "\u{E711}", t("Remove from queue").into()).on_click(cx.listener(move |this, _, _, cx| {
+            for (id, code, name, to) in [
+                ("tm-up", "\u{E74A}", "Move up", at.saturating_sub(1)),
+                ("tm-down", "\u{E74B}", "Move down", at + 1),
+            ] {
+                if to >= self.queue.len() || self.index.is_none_or(|current| to <= current) {
+                    continue;
+                }
+                let expected = track.video_id.clone();
+                card = card.child(item(id, code, t(name).into()).on_click(cx.listener(move |app, _, _, cx| {
+                    app.close_track_menu();
+                    if app.queue.get(at).is_some_and(|tr| tr.video_id == expected) {
+                        app.reorder(at, to, cx);
+                    }
+                })));
+                rows += 1.;
+            }
+            let queued_id = track.video_id.clone();
+            card = card.child(item("tm-unqueue", "\u{E711}", t("Remove from queue").into()).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    this.close_track_menu();
+                    if this.queue.get(at).is_some_and(|t| t.video_id == queued_id) {
+                        this.remove_from_queue(at, cx);
+                    }
+                },
+            )));
+            rows += 1.0;
+        }
+        if crate::youtube::VideoId::parse(&track.video_id).is_some() {
+            let radio_seed = track.clone();
+            card = card.child(item("tm-radio", "\u{EC05}", t("Start radio").into()).on_click(cx.listener(move |this, _, _, cx| {
                 this.close_track_menu();
-                this.remove_from_queue(at, cx);
+                this.start_radio(radio_seed.clone(), cx);
             })));
             rows += 1.0;
         }
-        let radio_seed = track.clone();
-        card = card.child(item("tm-radio", "\u{EC05}", t("Start radio").into()).on_click(cx.listener(move |this, _, _, cx| {
-            this.close_track_menu();
-            this.start_radio(radio_seed.clone(), cx);
-        })));
-        rows += 1.0;
         let (a, b) = (track.clone(), track.clone());
         card = card
             .child(separator())
@@ -410,9 +468,10 @@ impl NabyTune {
             })));
             rows += 1.0;
         }
-        let height = 48.0 + (rows - 3.0) * 35.0 + separators * 9.0 + 14.0;
+        // Header, four dividers and the outer frame stay fixed as items are added.
+        let height = 55. + rows * 35. + 4. * 10. + 14.;
         let viewport = window.viewport_size();
-        let x = f32::from(at.x).clamp(8.0, f32::from(viewport.width) - 248.0);
+        let x = f32::from(at.x).clamp(8.0, (f32::from(viewport.width) - 248.0).max(8.));
         let y = if f32::from(at.y) + height > f32::from(viewport.height) - 8.0 { f32::from(at.y) - height } else { f32::from(at.y) };
         Some(deferred(div().absolute().left(px(x)).top(px(y.max(8.0))).child(card)).with_priority(3).into_any_element())
     }

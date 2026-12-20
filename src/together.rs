@@ -11,7 +11,7 @@ use crate::appearance::{accent, on_accent};
 use crate::blend::{self, Taste};
 use crate::i18n::{t, tf};
 use crate::listen_along::{self as la, CatchUp, Heard, HostState, Message, Reader, Song};
-use crate::{chrome, library, local, settings, stats, NabyTune, Tab, Track, SECONDARY, STROKE, SUBTLE, SUBTLE_STRONG, TERTIARY};
+use crate::{chrome, library, settings, stats, youtube::VideoId, NabyTune, Tab, Track, SECONDARY, STROKE, SUBTLE, SUBTLE_STRONG, TERTIARY};
 
 /// Segoe Fluent Icons' People.
 pub(crate) const PEOPLE: &str = "\u{E716}";
@@ -68,6 +68,12 @@ pub(crate) struct BlendWait {
     reader: Reader,
 }
 
+pub(crate) struct Preview {
+    taste: Taste,
+    join: Option<String>,
+    relay: String,
+}
+
 /// A Blend made: with whom, how alike, and its playlist.
 #[derive(Clone)]
 pub(crate) struct BlendMade {
@@ -96,7 +102,7 @@ fn song_of(track: &Track) -> Song {
         artist: track.artist.to_string(),
         detail: track.detail.to_string(),
         duration: track.duration.to_string(),
-        thumbnail: track.thumbnail.clone(),
+        thumbnail: track.thumbnail.clone().filter(|url| crate::share::shared_cover(url)),
     }
 }
 
@@ -106,16 +112,24 @@ fn apart(a: Duration, b: Duration) -> Duration {
 
 /// The relay Settings names (ntfy.sh unless another).
 pub(crate) fn relay() -> String {
-    settings::get("listen_relay").map(|r| r.trim().trim_end_matches('/').to_string()).filter(|r| r.starts_with("http")).unwrap_or_else(|| la::DEFAULT_RELAY.to_string())
+    settings::get("listen_relay").and_then(|r| la::relay_url(&r)).unwrap_or_else(|| la::DEFAULT_RELAY.to_string())
 }
 
 impl NabyTune {
-    /// The name friends see: the account's first name, else Windows' user name.
+    fn accept_invite(&mut self, kind: &str, code: &str, target: &str) -> bool {
+        let key = format!("{kind}/{target}/{code}");
+        if target == relay() || self.confirm_invite.take().is_some_and(|(pending, when)| pending == key && when.elapsed().as_secs() <= 30) {
+            self.confirm_invite = None;
+            return true;
+        }
+        self.confirm_invite = Some((key, Instant::now()));
+        false
+    }
+
+    /// Only share the account name when selected. Never fall back to the Windows login.
     fn my_name(&self) -> String {
-        self.account
-            .as_ref()
-            .and_then(|a| a.name.split_whitespace().next().map(str::to_string))
-            .or_else(|| std::env::var("USERNAME").ok())
+        if settings::get("share_name").as_deref() != Some("1") { return t("A friend").to_string(); }
+        self.account.as_ref().and_then(|a| a.name.split_whitespace().next().map(str::to_string))
             .map(|n| n.trim().chars().take(30).collect::<String>())
             .filter(|n| !n.is_empty())
             .unwrap_or_else(|| t("A friend").to_string())
@@ -167,8 +181,13 @@ impl NabyTune {
             cx.notify();
             return;
         };
-        self.leave_session(cx);
         let relay = relay_named.unwrap_or_else(relay);
+        if !self.accept_invite("listen", &code, &relay) {
+            self.together_error = Some(tf("This invite uses {}. Join again within 30 seconds to confirm.", &[&relay]).into());
+            cx.notify();
+            return;
+        }
+        self.leave_session(cx);
         // The latest news first: where the host is already.
         let reader = la::read(&relay, &la::news_topic(&code), CatchUp::Latest);
         let session = self.new_session(Role::Friend, code, relay, reader);
@@ -224,7 +243,7 @@ impl NabyTune {
     /// A friend's song for the host's queue.
     pub(crate) fn suggest_to_session(&mut self, track: &Track, cx: &mut Context<Self>) {
         let Some(s) = self.together.as_ref().filter(|s| s.role == Role::Friend && !s.ended) else { return };
-        if local::is_local(&track.video_id) {
+        if VideoId::parse(&track.video_id).is_none() {
             self.note(t("Songs from this PC can't go to the session"), cx);
             return;
         }
@@ -347,7 +366,7 @@ impl NabyTune {
             return None;
         }
         let (song, local) = match current {
-            Some(t) if local::is_local(&t.video_id) => (None, Some(format!("{} · {}", t.title, t.artist))),
+            Some(t) if VideoId::parse(&t.video_id).is_none() => (None, Some(String::new())),
             Some(t) => (Some(song_of(t)), None),
             None => (None, None),
         };
@@ -355,14 +374,14 @@ impl NabyTune {
             .next_index()
             .filter(|n| Some(*n) != self.index)
             .and_then(|n| self.queue.get(n))
-            .filter(|t| !local::is_local(&t.video_id))
+            .filter(|t| VideoId::parse(&t.video_id).is_some())
             .map(song_of);
         Some(HostState {
             host: s.name.clone(),
             song,
             local,
             next,
-            playing: self.playing && current.is_some(),
+            playing: self.playback_active() && current.is_some(),
             position_ms: self.now().as_millis() as u64,
             at: la::unix_ms(),
             requests: s.requests,
@@ -410,8 +429,8 @@ impl NabyTune {
             return;
         };
         // News from a session whose host went away mid-song long ago: nothing to join yet.
-        let length = chrome::clock_seconds(&song.duration).map(Duration::from_secs_f64);
-        if state.playing && length.is_some_and(|l| state.position_at(now) > l + Duration::from_secs(30)) {
+        let length = chrome::clock_seconds(&song.duration).and_then(|s| Duration::try_from_secs_f64(s).ok());
+        if state.playing && length.is_some_and(|l| state.position_at(now) > l.saturating_add(Duration::from_secs(30))) {
             return;
         }
         if self.current().is_none_or(|t| t.video_id != song.id) {
@@ -486,63 +505,101 @@ impl NabyTune {
     // ---- Blend ------------------------------------------------------------------------
 
     /// The taste here: what's been played lately and the hearts. Reads the Stats log.
-    fn my_taste(&self, cx: &mut Context<Self>) -> gpui::Task<Taste> {
+    fn my_taste(&self, cx: &mut Context<Self>) -> gpui::Task<Option<Taste>> {
         let liked: Vec<blend::LikedSong> =
             self.library.liked.iter().map(|s| (s.video_id.clone(), s.title.clone(), s.artist.clone(), s.thumbnail.clone())).collect();
         let name = self.my_name();
         let known = self.stats.listens.clone();
+        let hidden = known.as_ref().map(|_| self.stats.hidden.clone());
+        let include_likes = settings::get("blend_likes").as_deref() != Some("0");
         cx.background_executor().spawn(async move {
             let listens = known.unwrap_or_else(|| stats::default_path().map(|p| stats::load(&p)).unwrap_or_default());
+            let mut disk = stats::Hidden::load(&stats::hidden_path()?).ok()?;
+            // If saving a new privacy preference failed, apply both sets.
+            if let Some(edited) = hidden.filter(|edited| edited != &disk) {
+                disk.songs.extend(edited.songs);
+                disk.artists.extend(edited.artists);
+            }
+            let hidden = disk;
+            let listens: Vec<_> = listens.into_iter().filter(|l| crate::youtube::VideoId::parse(&l.video_id).is_some() && !hidden.hides(l)).collect();
+            let liked: Vec<_> = liked.into_iter().filter(|(id, _, artist, _)| include_likes && crate::youtube::VideoId::parse(id).is_some()
+                && !hidden.hides_song(id) && !stats::split_artists(artist).iter().any(|a| hidden.hides_artist(a))).collect();
             let now = la::unix_ms() / 1000;
-            Taste::from_listening(la::new_code(), name, &listens, &liked, now)
+            Some(Taste::from_listening(la::new_code(), name, &listens, &liked, now))
         })
     }
 
-    /// Starts a Blend: this taste goes to the relay under a new code, for a friend to answer.
-    pub(crate) fn start_blend(&mut self, cx: &mut Context<Self>) {
-        if self.blend_busy {
-            return;
-        }
+    pub(crate) fn discard_blend_preview(&mut self) {
+        self.blend_revision = self.blend_revision.wrapping_add(1);
+        self.blend_preview = None;
+        self.blend_busy = false;
+    }
+
+    fn preview_blend(&mut self, join: Option<String>, relay: String, cx: &mut Context<Self>) {
+        if self.blend_busy || self.blend_wait.is_some() { return; }
+        self.discard_blend_preview();
         self.blend_busy = true;
         self.blend_error = None;
+        let revision = self.blend_revision;
         let task = self.my_taste(cx);
-        cx.spawn(async move |this, cx| {
-            let mine = task.await;
-            let _ = this.update(cx, |app, cx| {
+        cx.spawn(async move |this,cx| {
+            let taste = task.await;
+            let _ = this.update(cx, |app,cx| {
+                if revision != app.blend_revision { return; }
                 app.blend_busy = false;
-                if mine.is_empty() {
-                    app.blend_error = Some(t("Play some music first: a Blend is made from what you listen to").into());
+                let Some(taste) = taste else {
+                    app.blend_error = Some(t("Cannot read hidden songs and artists. Check stats_hidden.json and try again.").into());
                     cx.notify();
                     return;
+                };
+                if taste.is_empty() && join.is_none() {
+                    app.blend_error = Some(t("Play some music first: a Blend is made from what you listen to").into());
+                } else {
+                    app.blend_preview = Some(Preview { taste, join, relay });
                 }
-                let code = la::new_code();
-                let relay = relay();
-                let (http, topic, text) = (la::client(), la::blend_topic(&code), mine.to_json());
-                let send_relay = relay.clone();
-                let sent = cx.background_executor().spawn(async move { la::send_text(&http, &send_relay, &topic, text) });
-                settings::set("blend_waiting", &format!("{code} {relay}"));
-                settings::set("blend_mine", &mine.to_json());
-                let reader = la::read(&relay, &la::blend_topic(&code), CatchUp::All);
-                app.blend_wait = Some(BlendWait { code, relay, mine, reader });
-                cx.spawn(async move |this, cx| {
-                    if let Err(e) = sent.await {
-                        let _ = this.update(cx, |app, cx| {
-                            app.blend_error = Some(tf("The Blend couldn't be shared: {}", &[&format!("{e:#}")]).into());
-                            app.blend_wait = None;
-                            settings::set("blend_waiting", "");
-                            cx.notify();
-                        });
-                    }
-                })
-                .detach();
                 cx.notify();
             });
+        }).detach();
+        cx.notify();
+    }
+
+    pub(crate) fn start_blend(&mut self, cx: &mut Context<Self>) {
+        self.preview_blend(None, relay(), cx);
+    }
+
+    fn share_preview(&mut self, cx: &mut Context<Self>) {
+        let Some(Preview { taste, join, relay }) = self.blend_preview.take() else { return; };
+        if let Some(code) = join { self.answer_blend(code, relay, taste, cx); }
+        else { self.host_blend(taste, relay, cx); }
+    }
+
+    /// Starts a Blend: this taste goes to the relay under a new code, for a friend to answer.
+    fn host_blend(&mut self, mine: Taste, relay: String, cx: &mut Context<Self>) {
+        let code = la::new_code();
+        let pending = code.clone();
+        let (http, topic, text) = (la::client(), la::blend_topic(&code), mine.to_json());
+        let send_relay = relay.clone();
+        let sent = cx.background_executor().spawn(async move { la::send_text(&http, &send_relay, &topic, text) });
+        settings::set("blend_waiting", &format!("{code} {relay}"));
+        settings::set("blend_mine", &mine.to_json());
+        let reader = la::read(&relay, &la::blend_topic(&code), CatchUp::All);
+        self.blend_wait = Some(BlendWait { code, relay, mine, reader });
+        cx.spawn(async move |this, cx| {
+            if let Err(e) = sent.await {
+                let _ = this.update(cx, |app, cx| {
+                    if !app.blend_wait.as_ref().is_some_and(|wait| wait.code == pending) { return; }
+                    app.blend_error = Some(tf("The Blend couldn't be shared: {}", &[&format!("{e:#}")]).into());
+                    app.blend_wait = None;
+                    settings::set("blend_waiting", "");
+                    cx.notify();
+                });
+            }
         })
         .detach();
         cx.notify();
     }
 
-    /// A Blend started here before NabyTune last closed: still waiting for the friend.
+    /// A Blend started here before NabyTune last closed.
     pub(crate) fn resume_blend(&mut self) {
         let waiting = settings::get("blend_waiting").unwrap_or_default();
         let Some((code, relay)) = waiting.split_once(' ') else { return };
@@ -575,12 +632,19 @@ impl NabyTune {
         if self.blend_busy {
             return;
         }
-        self.blend_busy = true;
-        self.blend_error = None;
         let relay = relay_named.unwrap_or_else(relay);
-        let task = self.my_taste(cx);
+        if !self.accept_invite("blend", &code, &relay) {
+            self.blend_error = Some(tf("This invite uses {}. Join again within 30 seconds to confirm.", &[&relay]).into());
+            cx.notify();
+            return;
+        }
+        self.preview_blend(Some(code), relay, cx);
+    }
+
+    fn answer_blend(&mut self, code: String, relay: String, mine: Taste, cx: &mut Context<Self>) {
+        self.blend_busy = true;
+        let revision = self.blend_revision;
         cx.spawn(async move |this, cx| {
-            let mine = task.await;
             let topic = la::blend_topic(&code);
             let (read_relay, read_topic) = (relay.clone(), topic.clone());
             // The tastes left there so far, oldest (the one who started it) first.
@@ -598,6 +662,7 @@ impl NabyTune {
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
+                if revision != app.blend_revision { return; }
                 app.blend_busy = false;
                 match theirs {
                     Ok(Some(theirs)) => {
@@ -656,7 +721,7 @@ impl NabyTune {
                 thumbnail: s.thumbnail.clone(),
             })
             .collect();
-        self.library.playlists.retain(|p| p.name != name);
+        let name = self.library.available_playlist_name(&name);
         self.library.playlists.push(library::Playlist { name: name.clone(), tracks });
         self.library.save();
         self.blend_made = Some(BlendMade { friend: friend.clone(), score: mixed.score, shared: mixed.shared_artists, playlist: name });
@@ -694,7 +759,7 @@ impl NabyTune {
             .size_full()
             .flex()
             .flex_col()
-            .child(div().flex_none().px_4().pt_4().pb_2().text_size(px(16.0)).font_weight(FontWeight::SEMIBOLD).child(t("Together")))
+            .child(div().flex_none().px_4().pt_4().pb_2().text_size(crate::controls::text(16.0)).font_weight(FontWeight::SEMIBOLD).child(t("Together")))
             .child(body)
             .into_any_element()
     }
@@ -704,6 +769,7 @@ impl NabyTune {
         match &self.together {
             None => {
                 card = card
+                    .child(hint(tf("Shared as {} via {}", &[&self.my_name(), &relay()])))
                     .child(hint(t("Hear the same song at the same moment as your friends, each on your own PC. One of you hosts; the others join with the code.")))
                     .child(button("host-session", t("Host a session"), true).on_click(cx.listener(|this, _, _, cx| this.host_session(cx))))
                     .child(field_row(self.join_field.clone(), button("join-session", t("Join"), false).on_click(cx.listener(|this, _, _, cx| {
@@ -723,7 +789,7 @@ impl NabyTune {
                     .child(hint(t("You're hosting. Friends hear what you play, from where you are.")))
                     .child(code_view(&la::invite_code(&s.code, &s.relay)))
                     .child(button("copy-invite", t("Copy invite"), true).on_click(cx.listener(|this, _, _, cx| this.copy_session_invite(cx))))
-                    .child(div().text_size(px(13.0)).child(listening))
+                    .child(div().text_size(crate::controls::text(13.0)).child(listening))
                     .child(toggle_row("session-requests", t("Friends can add songs to your queue"), s.requests).on_click(cx.listener(|this, _, _, cx| {
                         if let Some(s) = this.together.as_mut() {
                             s.requests = !s.requests;
@@ -744,7 +810,7 @@ impl NabyTune {
                         _ => tf("{} isn't playing anything right now", &[&host]).into(),
                     },
                 };
-                card = card.child(div().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).child(tf("Listening along with {}", &[&host]))).child(hint(what));
+                card = card.child(div().text_size(crate::controls::text(13.0)).font_weight(FontWeight::SEMIBOLD).child(tf("Listening along with {}", &[&host]))).child(hint(what));
                 if !s.ended && !s.following {
                     card = card.child(button("follow-again", t("Follow again"), true).on_click(cx.listener(|this, _, _, cx| this.follow_again(cx))));
                 }
@@ -755,20 +821,41 @@ impl NabyTune {
             }
         }
         if let Some(s) = &self.together {
+            if let Some(host) = &s.host {
+                if s.following && !s.ended && host.song.is_some() {
+                    let delta = apart(host.position_at(la::unix_ms()), self.now()).as_millis();
+                    card = card.child(hint(tf("Playback difference · {} ms", &[&delta])));
+                }
+            }
+            if s.trouble.is_some() && !s.ended {
+                card = card.child(button("retry-relay", t("Reconnect"), false).on_click(cx.listener(|app, _, _, cx| {
+                    if let Some(s) = &mut app.together {
+                        s.reader = if s.role == Role::Host { la::read(&s.relay, &la::inbox_topic(&s.code), CatchUp::Nothing) }
+                            else { la::read(&s.relay, &la::news_topic(&s.code), CatchUp::Latest) };
+                        s.connected = false;
+                        s.trouble = None;
+                        s.sent = None;
+                        cx.notify();
+                    }
+                })));
+            }
             let status: SharedString = match (&s.trouble, s.connected) {
                 (Some(why), _) => tf("The relay isn't answering ({}); trying again…", &[why]).into(),
                 (None, false) => t("Connecting…").into(),
                 (None, true) => tf("Connected through {}", &[&s.relay.trim_start_matches("https://")]).into(),
             };
-            card = card.child(div().text_size(px(11.0)).text_color(rgba(if s.trouble.is_some() { 0xff8a80ff } else { TERTIARY })).child(status));
+            card = card.child(div().text_size(crate::controls::text(11.0)).text_color(rgba(if s.trouble.is_some() { 0xff8a80ff } else { TERTIARY })).child(status));
         }
-        card.child(div().text_size(px(11.0)).text_color(rgba(TERTIARY)).child(t(
-            "It goes through a public relay: what plays and your first name, under the session's secret code. Nothing else leaves your PC.",
+        card.child(div().text_size(crate::controls::text(11.0)).text_color(rgba(TERTIARY)).child(t(
+            "The relay receives your display name, online song details and playback position. Local song details stay private.",
         )))
     }
 
     fn blend_card(&mut self, cx: &mut Context<Self>) -> gpui::Div {
-        let mut card = panel_card("Blend").child(hint(t(
+        let mut card = panel_card("Blend")
+            .child(hint(tf("Shared as {} via {}", &[&self.my_name(), &relay()])))
+            .child(hint(t("Local files and songs or artists hidden in Stats are excluded.")))
+            .child(hint(t(
             "Your taste and a friend's in one playlist: the songs you both love, then turn about from each of you. And how alike you are.",
         )));
         if let Some(made) = self.blend_made.clone() {
@@ -786,10 +873,19 @@ impl NabyTune {
                     .flex_col()
                     .gap(px(4.0))
                     .child(div().text_size(px(28.0)).font_weight(FontWeight::BOLD).text_color(rgb(accent())).child(format!("{}%", made.score)))
-                    .child(div().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).child(tf("alike with {}", &[&made.friend])))
-                    .child(div().text_size(px(12.0)).text_color(rgba(SECONDARY)).child(shared))
+                    .child(div().text_size(crate::controls::text(13.0)).font_weight(FontWeight::SEMIBOLD).child(tf("alike with {}", &[&made.friend])))
+                    .child(div().text_size(crate::controls::text(12.0)).text_color(rgba(SECONDARY)).child(shared))
                     .child(button("open-blend", t("Open the playlist"), true).mt(px(6.0)).on_click(cx.listener(|this, _, _, cx| this.open_blend(cx)))),
             );
+        }
+        if let Some(preview) = &self.blend_preview {
+            let songs = preview.taste.songs.iter().map(|s| format!("{} — {}", s.title, s.artist)).collect::<Vec<_>>().join("\n");
+            let artists = preview.taste.artists.iter().map(|(name,_)| name.as_str()).collect::<Vec<_>>().join(", ");
+            return card.child(hint(tf("Shared as {} via {}", &[&preview.taste.name, &preview.relay])))
+                .child(hint(t("The relay receives these songs, artists and listening weights.")))
+                .child(div().id("blend-review").max_h(px(180.0)).overflow_y_scroll().child(hint(format!("{artists}\n\n{songs}"))))
+                .child(button("confirm-blend", t("Share Blend"), true).on_click(cx.listener(|app, _, _, cx| app.share_preview(cx))))
+                .child(button("dismiss-blend", t("Cancel"), false).on_click(cx.listener(|app, _, _, cx| { app.discard_blend_preview(); cx.notify(); })));
         }
         match &self.blend_wait {
             Some(w) => {
@@ -828,15 +924,15 @@ fn panel_card(title: &'static str) -> gpui::Div {
         .flex()
         .flex_col()
         .gap(px(10.0))
-        .child(div().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).child(t(title)))
+        .child(div().text_size(crate::controls::text(14.0)).font_weight(FontWeight::SEMIBOLD).child(t(title)))
 }
 
 fn hint(text: impl Into<SharedString>) -> gpui::Div {
-    div().text_size(px(12.0)).text_color(rgba(SECONDARY)).child(text.into())
+    div().text_size(crate::controls::text(12.0)).text_color(rgba(SECONDARY)).child(text.into())
 }
 
 fn warning(text: SharedString) -> gpui::Div {
-    div().text_size(px(12.0)).text_color(rgba(0xff8a80ff)).child(text)
+    div().text_size(crate::controls::text(12.0)).text_color(rgba(0xff8a80ff)).child(text)
 }
 
 fn button(id: &'static str, label: impl Into<SharedString>, primary: bool) -> gpui::Stateful<gpui::Div> {
@@ -849,7 +945,7 @@ fn button(id: &'static str, label: impl Into<SharedString>, primary: bool) -> gp
         .justify_center()
         .rounded_full()
         .cursor_pointer()
-        .text_size(px(13.0))
+        .text_size(crate::controls::text(13.0))
         .font_weight(FontWeight::SEMIBOLD)
         .map(|d| {
             if primary {
@@ -885,6 +981,6 @@ fn toggle_row(id: &'static str, label: impl Into<SharedString>, on: bool) -> gpu
         .items_center()
         .gap_3()
         .cursor_pointer()
-        .child(div().flex_1().text_size(px(13.0)).child(label.into()))
+        .child(div().flex_1().text_size(crate::controls::text(13.0)).child(label.into()))
         .child(crate::settings_page::switch("together-switch", on))
 }

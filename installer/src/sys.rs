@@ -67,7 +67,7 @@ pub fn desktop_shortcut() -> Option<PathBuf> {
 pub fn data_dirs() -> Vec<PathBuf> {
     ["APPDATA", "LOCALAPPDATA"]
         .iter()
-        .filter_map(|v| std::env::var_os(v))
+        .filter_map(std::env::var_os)
         .map(|d| PathBuf::from(d).join("NabyTune"))
         .collect()
 }
@@ -292,7 +292,21 @@ fn norm(p: &Path) -> String {
     p.to_string_lossy().trim_end_matches('\\').to_lowercase()
 }
 
-/// Processes (other than this one) running an exe that lives directly in `dir`.
+fn is_app(p: &Path) -> bool {
+    p.file_name().and_then(|n| n.to_str()).is_some_and(|exe|
+        exe.eq_ignore_ascii_case("NabyTune.exe") || exe.eq_ignore_ascii_case("naby-login.exe"))
+}
+
+#[test]
+fn unrelated_executables_are_never_targets() {
+    assert!(is_app(Path::new("NABYTUNE.EXE")));
+    assert!(is_app(Path::new("naby-login.exe")));
+    for name in ["other.exe", "NabyTune.exe.old", "NabyTune-Setup.exe", "uninstall.exe"] {
+        assert!(!is_app(Path::new(name)));
+    }
+}
+
+/// Only NabyTune processes running directly in `dir`.
 pub fn processes_in(dir: &Path) -> Vec<(u32, PathBuf)> {
     let dir = norm(dir);
     let me = unsafe { GetCurrentProcessId() };
@@ -309,7 +323,7 @@ pub fn processes_in(dir: &Path) -> Vec<(u32, PathBuf)> {
             let pid = entry.th32ProcessID;
             if pid != me && pid != 0 {
                 if let Some(path) = process_path(pid) {
-                    if path.parent().map(norm).as_deref() == Some(dir.as_str()) {
+                    if is_app(&path) && path.parent().map(norm).as_deref() == Some(dir.as_str()) {
                         found.push((pid, path));
                     }
                 }
@@ -350,7 +364,10 @@ pub fn close_processes(procs: &[(u32, PathBuf)]) -> Result<(), String> {
     if procs.is_empty() {
         return Ok(());
     }
-    let pids: Vec<u32> = procs.iter().map(|(p, _)| *p).collect();
+    let pids: Vec<u32> = procs.iter().filter_map(|(pid, expected)| {
+        let actual = process_path(*pid)?;
+        (is_app(&actual) && norm(&actual) == norm(expected)).then_some(*pid)
+    }).collect();
     unsafe {
         let handles: Vec<HANDLE> = pids.iter().map(|&pid| OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, 0, pid)).filter(|h| !h.is_null()).collect();
         EnumWindows(Some(close_windows_of), &pids as *const Vec<u32> as LPARAM);

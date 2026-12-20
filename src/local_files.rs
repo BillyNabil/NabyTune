@@ -125,6 +125,8 @@ pub fn scan_in_background(folders: Vec<PathBuf>, index: PathBuf) -> std::io::Res
 
 /// `scan`, also saying how many files were read and how many came from the index.
 pub fn scan_with_stats(folders: &[PathBuf], index: &Path) -> (Vec<LocalTrack>, ScanStats) {
+    static SCAN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _scan = SCAN.lock().unwrap_or_else(|e| e.into_inner());
     let files = walk(folders);
     let known = load_index(index);
     let mut stats = ScanStats { found: files.len(), ..Default::default() };
@@ -519,6 +521,7 @@ fn limit_size(img: RgbaImage) -> RgbaImage {
 }
 
 /// The whole file, for `decoder::AudioSource::new`.
+#[allow(dead_code)] // examples/local_files.rs uses this convenience helper.
 pub fn read(path: &Path) -> anyhow::Result<Vec<u8>> {
     fs::read(path).with_context(|| format!("reading {}", path.display()))
 }

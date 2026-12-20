@@ -140,18 +140,18 @@ impl NabyTune {
                 .gap_2()
                 .rounded(px(6.0))
                 .cursor_pointer()
-                .text_size(px(13.0))
+                .text_size(crate::controls::text(13.0))
                 .map(|d| match primary {
                     true => d.bg(rgb(accent())).text_color(rgb(on_accent())).font_weight(FontWeight::SEMIBOLD).hover(|s| s.opacity(0.9)),
                     false => d.border_1().border_color(rgba(STROKE)).bg(rgba(SUBTLE_STRONG)).hover(|s| s.bg(rgba(0xffffff26))),
                 })
-                .child(div().font_family(ICONS).text_size(px(12.0)).child(glyph))
+                .child(div().font_family(ICONS).text_size(crate::controls::text(12.0)).child(glyph))
                 .child(label)
         };
         let check = || button("update-check", "\u{E72C}", t("Check for updates").into(), false).on_click(cx.listener(|this, _, _, cx| this.check_updates(false, cx)));
         match &self.update {
             Update::Idle => (t("Updates come from NabyTune's releases on GitHub").into(), check().into_any_element()),
-            Update::Checking => (t("Checking…").into(), div().text_size(px(12.0)).text_color(rgba(SECONDARY)).child("…").into_any_element()),
+            Update::Checking => (t("Checking…").into(), div().text_size(crate::controls::text(12.0)).text_color(rgba(SECONDARY)).child("…").into_any_element()),
             Update::Latest => (t("You have the newest version").into(), check().into_any_element()),
             Update::Failed(e) => (tf("Couldn't check: {}", &[e]).into(), check().into_any_element()),
             Update::Available(r) => {

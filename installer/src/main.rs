@@ -221,75 +221,112 @@ fn unpack() -> Result<Vec<(String, Vec<u8>)>, String> {
     let mut files = Vec::new();
     let mut at = 0usize;
     let mut take = |n: usize| -> Result<&[u8], String> {
-        let s = raw.get(at..at + n).ok_or_else(bad)?;
+        let s = raw.get(at..at.checked_add(n).ok_or_else(bad)?).ok_or_else(bad)?;
         at += n;
         Ok(s)
     };
     let count = u32::from_le_bytes(take(4)?.try_into().unwrap());
-    for _ in 0..count {
+    if count as usize != payload::FILES.len() { return Err(bad()); }
+    for i in 0..count {
         let nlen = u16::from_le_bytes(take(2)?.try_into().unwrap()) as usize;
         let name = String::from_utf8(take(nlen)?.to_vec()).map_err(|_| bad())?;
-        let len = u64::from_le_bytes(take(8)?.try_into().unwrap()) as usize;
+        if name != payload::FILES[i as usize] || name.contains(['/', '\\', ':']) || matches!(name.as_str(), "" | "." | "..")
+            || name.eq_ignore_ascii_case(UNINSTALLER) { return Err(bad()); }
+        let len = usize::try_from(u64::from_le_bytes(take(8)?.try_into().unwrap())).map_err(|_| bad())?;
         files.push((name, take(len)?.to_vec()));
     }
+    if at != raw.len() || raw.len() != payload::RAW_LEN { return Err(bad()); }
     Ok(files)
 }
 
-/// Writes `data` beside `dest` and renames it over, retrying while the old file is still locked
-/// (an exe that has only just exited, a virus scanner reading it). If it stays locked for some
-/// 10 s, the old file is renamed aside to `.old` (Windows allows that even for a running exe),
-/// which the next install or the uninstaller removes.
-fn put_file(dest: &Path, write: impl Fn(&Path) -> std::io::Result<()>) -> Result<(), String> {
-    let tmp = dest.with_extension("new");
-    if let Err(e) = write(&tmp) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("could not write {}: {e}", tmp.display()));
+#[test]
+fn packaged_files_round_trip_byte_for_byte() {
+    let files = unpack().expect("unpack the real embedded archive");
+    let dir = Path::new(env!("NABY_PAYLOAD_DIR"));
+    assert!(files.iter().any(|(name, bytes)| name == APP_EXE && !bytes.is_empty()));
+    for (name, bytes) in files {
+        let original = std::fs::read(dir.join(&name)).unwrap();
+        assert!(original == bytes, "incorrect contents for {name}");
     }
-    let mut last = None;
-    for attempt in 0..30 {
-        match std::fs::rename(&tmp, dest) {
-            Ok(()) => return Ok(()),
-            Err(e) => {
-                last = Some(e);
-                std::thread::sleep(std::time::Duration::from_millis(if attempt < 10 { 200 } else { 400 }));
+}
+
+/// Stage the complete payload before touching the installed executables. The
+/// previous files stay on the same volume until the last rename succeeds.
+fn replace_payload(dir: &Path, staged: &Path, names: &[String]) -> Result<(), String> {
+    let mut replaced: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
+    for (i, name) in names.iter().enumerate() {
+        let dest = dir.join(name);
+        let result = (|| -> std::io::Result<()> {
+            let backup = if dest.try_exists()? {
+                let meta = std::fs::symlink_metadata(&dest)?;
+                if !meta.is_file() { return Err(std::io::ErrorKind::InvalidInput.into()); }
+                let backup = staged.join(format!("backup-{i}"));
+                std::fs::rename(&dest, &backup)?;
+                Some(backup)
+            } else { None };
+            replaced.push((dest.clone(), backup));
+            std::fs::rename(staged.join(format!("new-{i}")), &dest)
+        })();
+        if let Err(e) = result {
+            let mut message = format!("could not replace {}: {e}", dest.display());
+            for (path, backup) in replaced.into_iter().rev() {
+                let restored = if let Some(old) = backup { std::fs::rename(old, &path) }
+                    else if path.exists() { std::fs::remove_file(&path) } else { Ok(()) };
+                if let Err(e) = restored { message.push_str(&format!("\nRestore {} from {}: {e}", path.display(), staged.display())); }
             }
+            return Err(message);
         }
     }
-    let old = dest.with_extension("old");
-    let _ = std::fs::remove_file(&old);
-    if std::fs::rename(dest, &old).is_ok() {
-        if std::fs::rename(&tmp, dest).is_ok() {
-            return Ok(());
-        }
-        let _ = std::fs::rename(&old, dest);
+    for (_, old) in replaced {
+        if let Some(old) = old { let _ = std::fs::remove_file(old); }
     }
-    let _ = std::fs::remove_file(&tmp);
-    let why = last.map(|e| e.to_string()).unwrap_or_default();
-    Err(format!("could not replace {}: {why}", dest.display()))
+    Ok(())
+}
+
+#[test]
+fn failed_replacement_rolls_back_existing_and_new_files() {
+    let root = std::env::temp_dir().join(format!("nabytune-rollback-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let stage = root.join("stage");
+    std::fs::create_dir(&stage).unwrap();
+    std::fs::write(root.join("one"), b"original").unwrap();
+    std::fs::write(stage.join("new-0"), b"replacement").unwrap();
+    std::fs::write(stage.join("new-1"), b"another").unwrap();
+    let names = vec!["one".to_owned(), "two".to_owned(), "missing".to_owned()];
+    assert!(replace_payload(&root, &stage, &names).is_err());
+    assert_eq!(std::fs::read(root.join("one")).unwrap(), b"original");
+    assert!(!root.join("two").exists());
+    std::fs::remove_file(root.join("one")).unwrap();
+    std::fs::remove_dir(stage).unwrap();
+    std::fs::remove_dir(root).unwrap();
 }
 
 fn do_install(plan: &Plan, desktop: bool) -> Result<u64, String> {
     let dir = &plan.dir;
     let files = unpack()?;
-    sys::close_processes(&sys::processes_in(dir))?;
     std::fs::create_dir_all(dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
-    // Files an earlier install had to move aside while they were in use.
-    for name in files.iter().map(|(n, _)| n.as_str()).chain([UNINSTALLER]) {
-        let _ = std::fs::remove_file(dir.join(name).with_extension("old"));
-    }
-
-    let mut total = 0u64;
-    for (name, data) in &files {
-        put_file(&dir.join(name), |p| std::fs::write(p, data))?;
-        total += data.len() as u64;
-    }
-    // Ourselves, as the uninstaller (unless this already is that copy).
     let me = std::env::current_exe().map_err(|e| e.to_string())?;
     let uninstaller = dir.join(UNINSTALLER);
-    if !same_file(&me, &uninstaller) {
-        put_file(&uninstaller, |p| std::fs::copy(&me, p).map(|_| ()))?;
-    }
-    total += std::fs::metadata(&uninstaller).map(|m| m.len()).unwrap_or(0);
+    let stage = dir.join(format!(".naby-install-{}", std::process::id()));
+    std::fs::create_dir(&stage).map_err(|e| format!("could not create {}: {e}", stage.display()))?;
+    let mut names: Vec<_> = files.iter().map(|(name, _)| name.clone()).collect();
+    let result = (|| {
+        for (i, (_, data)) in files.iter().enumerate() {
+            std::fs::write(stage.join(format!("new-{i}")), data).map_err(|e| e.to_string())?;
+        }
+        if !same_file(&me, &uninstaller) {
+            names.push(UNINSTALLER.to_owned());
+            std::fs::copy(&me, stage.join(format!("new-{}", files.len()))).map_err(|e| e.to_string())?;
+        }
+        sys::close_processes(&sys::processes_in(dir))?;
+        replace_payload(dir, &stage, &names)
+    })();
+    // Leave any failed rollback backups for recovery.
+    for i in 0..names.len() { let _ = std::fs::remove_file(stage.join(format!("new-{i}"))); }
+    let _ = std::fs::remove_dir(&stage);
+    result?;
+    let total = files.iter().map(|(_, data)| data.len() as u64).sum::<u64>()
+        + std::fs::metadata(&uninstaller).map(|m| m.len()).unwrap_or(0);
 
     let exe = dir.join(APP_EXE);
     let has_ico = files.iter().any(|(n, _)| n.eq_ignore_ascii_case(ICON_FILE));

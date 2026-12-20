@@ -17,7 +17,7 @@ mod blend;
 mod decoder;
 mod desktop_lyrics;
 mod floating_window;
-mod dsp;
+mod fluid;
 mod eq;
 mod i18n;
 mod integrations;
@@ -34,13 +34,21 @@ mod discord;
 mod onboarding;
 mod pages;
 mod radio;
+mod queue;
 mod romaji;
 mod search_box;
+mod search;
 mod browse;
+mod discovery;
 mod chrome;
+mod controls;
 mod lyrics_view;
+mod lyric_layout;
+mod lyric_tools;
+mod lyric_sync;
 mod player;
 mod prefetch;
+mod streaming;
 mod stage;
 mod settings;
 mod settings_page;
@@ -55,7 +63,7 @@ mod track_menu;
 mod tray;
 mod updater;
 mod updates;
-mod visualizer;
+mod sleeve;
 mod youtube;
 
 use std::cell::{Cell, RefCell};
@@ -67,7 +75,7 @@ use std::time::{Duration, Instant};
 
 use appearance::{accent, accent_wash, on_accent, Material};
 use gpui::{
-    actions, deferred, div, img, prelude::*, AnimationExt as _, px, relative, rgb, rgba, size, AnyElement, App, Bounds, Context, Entity, FocusHandle,
+    actions, deferred, div, img, prelude::*, px, relative, rgb, rgba, size, AnyElement, App, Bounds, Context, Entity, FocusHandle,
     Focusable, FontWeight, KeyBinding, ObjectFit, Pixels, RenderImage, SharedString, StyledImage, Subscription, TitlebarOptions,
     Window, WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowOptions,
 };
@@ -91,23 +99,21 @@ const SUBTLE_STRONG: u32 = 0xffff_ff14;
 const DOCK: u32 = 0x2c2c_2c99;
 /// Panels: rgb(40 40 40 / 0.8) over a 30 px backdrop blur.
 const GLASS: u32 = 0x2828_28cc;
-const SECONDARY: u32 = 0xffff_ff99;
-const TERTIARY: u32 = 0xffff_ff66;
+const SECONDARY: u32 = 0xffff_ffbe;
+const TERTIARY: u32 = 0xffff_ff99;
 /// The window's ground with the Solid material: Windows 11's dark app background.
 const SOLID: u32 = 0x202020;
 const PANEL: f32 = 340.0;
 const SEEK: f32 = 440.0;
 /// The dock's volume slider.
 const VOLUME: f32 = 92.0;
-/// The full-screen player's rail: its distance from the right edge, and the room kept
-/// clear for it (lyrics wrap before they reach it).
-const RAIL_EDGE: f32 = 20.0;
-const RAIL_ROOM: f32 = RAIL_EDGE + 34.0 + 28.0;
-
 actions!(
     nabytune,
     [
         FocusSearch,
+        RefreshHome,
+        NextControl,
+        PrevControl,
         TogglePlay,
         CloseFullScreen,
         SeekBack,
@@ -134,7 +140,9 @@ actions!(
 const PLAYER_KEYS: &str = "NabyTune && !SearchBox";
 
 /// The keyboard shortcuts, as Settings lists them: (keys, what they do).
-const SHORTCUTS: [(&str, &str); 18] = [
+const SHORTCUTS: [(&str, &str); 20] = [
+    ("Tab / Shift + Tab", "Move between controls"),
+    ("F5", "Refresh Home"),
     ("Space", "Play or pause"),
     ("← / →", "Back or ahead 5 seconds"),
     ("↑ / ↓", "Volume up or down"),
@@ -156,6 +164,7 @@ const SHORTCUTS: [(&str, &str); 18] = [
 ];
 
 /// How a lyric column is set: the side panel's, or the full-screen player's.
+#[derive(Clone, Copy, PartialEq)]
 struct LyricStyle {
     text: f32,
     line_height: f32,
@@ -270,10 +279,22 @@ enum StageLayout {
     Bleed,
     Lyrics,
     Card,
+    Vinyl,
+    Panorama,
+    Cinema,
 }
 
 impl StageLayout {
-    const ALL: [StageLayout; 5] = [StageLayout::Side, StageLayout::Center, StageLayout::Bleed, StageLayout::Lyrics, StageLayout::Card];
+    const ALL: [StageLayout; 8] = [
+        Self::Side,
+        Self::Center,
+        Self::Bleed,
+        Self::Lyrics,
+        Self::Card,
+        Self::Vinyl,
+        Self::Panorama,
+        Self::Cinema,
+    ];
     fn name(self) -> &'static str {
         t(match self {
             StageLayout::Side => "Side by side",
@@ -281,6 +302,9 @@ impl StageLayout {
             StageLayout::Bleed => "Full cover",
             StageLayout::Lyrics => "Lyrics only",
             StageLayout::Card => "Card",
+            Self::Vinyl => "Vinyl",
+            Self::Panorama => "Panorama",
+            Self::Cinema => "Cinema",
         })
     }
     fn key(self) -> &'static str {
@@ -290,6 +314,9 @@ impl StageLayout {
             StageLayout::Bleed => "bleed",
             StageLayout::Lyrics => "lyrics",
             StageLayout::Card => "card",
+            Self::Vinyl => "vinyl",
+            Self::Panorama => "panorama",
+            Self::Cinema => "cinema",
         }
     }
     fn from_key(key: &str) -> Option<Self> {
@@ -303,29 +330,28 @@ enum StageBackdrop {
     Ambient,
     SoftCover,
     Cover,
-    Gradient,
     Dark,
+    Fluid,
 }
 
 impl StageBackdrop {
-    const ALL: [StageBackdrop; 5] =
-        [StageBackdrop::Ambient, StageBackdrop::SoftCover, StageBackdrop::Cover, StageBackdrop::Gradient, StageBackdrop::Dark];
+    const ALL: [Self; 5] = [Self::Ambient, Self::SoftCover, Self::Cover, Self::Dark, Self::Fluid];
     fn name(self) -> &'static str {
         t(match self {
-            StageBackdrop::Ambient => "Ambient",
-            StageBackdrop::SoftCover => "Blurred cover",
-            StageBackdrop::Cover => "Cover",
-            StageBackdrop::Gradient => "Gradient",
-            StageBackdrop::Dark => "Dark",
+            Self::Ambient => "Ambient",
+            Self::SoftCover => "Blurred cover",
+            Self::Cover => "Cover",
+            Self::Dark => "Dark",
+            Self::Fluid => "Fluid",
         })
     }
     fn key(self) -> &'static str {
         match self {
-            StageBackdrop::Ambient => "ambient",
-            StageBackdrop::SoftCover => "soft",
-            StageBackdrop::Cover => "cover",
-            StageBackdrop::Gradient => "gradient",
-            StageBackdrop::Dark => "dark",
+            Self::Ambient => "ambient",
+            Self::SoftCover => "soft",
+            Self::Cover => "cover",
+            Self::Dark => "dark",
+            Self::Fluid => "fluid",
         }
     }
     fn from_key(key: &str) -> Option<Self> {
@@ -366,11 +392,14 @@ struct StageArt {
     colors: [u32; 2],
 }
 
-/// Where an "Aa" menu opens from.
+/// The rail and the side panel share a single popover.
 #[derive(Clone, Copy, PartialEq)]
-enum LookAnchor {
-    Stage,
+enum PlayerMenu {
+    Lyrics,
     Panel,
+    Language,
+    View,
+    Volume,
 }
 const STAGE_COVER: f32 = 440.0;
 /// The full-screen cover's pixel size: enough for the largest layout.
@@ -451,68 +480,61 @@ const ART_BUDGET: usize = 64 << 20;
 const CARD_FETCH: u32 = 264;
 const CARD_KEEP: u32 = 256;
 
-/// Fetches what `start` needs to play a track: lossless from the addons when one has it,
-/// else YouTube's stream; and its big cover when `big` names one to fetch.
+/// Probe and prime audio on a worker. Artwork is requested independently.
 fn fetch_loaded(youtube: &youtube::YouTube, request: &LoadRequest) -> anyhow::Result<Loaded> {
-    // The listener's own file: read from disk, its cover from its tags or folder.
+    let cancelled = || request.cancel.load(std::sync::atomic::Ordering::Acquire);
+    let length = |seconds: Option<f64>| seconds.and_then(|s| Duration::try_from_secs_f64(s).ok()).unwrap_or_default();
+    anyhow::ensure!(!cancelled(), "load cancelled");
     if let Some(path) = local_files::path_of(&request.video_id) {
-        let bytes = local_files::read(&path)?;
-        let big = local_files::cover(&path).map(|img| BigCover::from(&img));
-        let kind = local_files::extension_hint(&path).unwrap_or_default().to_uppercase();
-        return anyhow::Ok(Loaded {
-            bytes,
-            length: request.seconds.map_or(Duration::ZERO, Duration::from_secs_f64),
+        let input = audio::Input::prepare(request.cancel.clone(), move || {
+            let file = std::fs::File::open(&path).map_err(|e| e.to_string())?;
+            decoder::AudioSource::open(Box::new(file))
+        }).map_err(anyhow::Error::msg)?;
+        return Ok(Loaded {
+            length: input.duration.unwrap_or_else(|| length(request.seconds)),
+            quality: tf("{} · on this PC", &[&input.quality]).into(),
+            input,
             volume: 1.0,
-            cover: big.as_ref().map(|b| b.cover.clone()),
-            cover_large: big.as_ref().map(|b| b.cover_large.clone()),
-            quality: tf("{} · on this PC", &[&kind]).into(),
             lossless_from: None,
-            big,
         });
     }
-    // Large enough for the full-screen player's biggest cover, and a full-bleed backdrop.
-    // The backgrounds too: the song may have started before its row's artwork arrived.
-    let big = request.big.as_ref().and_then(|url| youtube.cover_image(url).ok()).map(|img| BigCover::from(&img));
-    let (cover, cover_large) = (big.as_ref().map(|b| b.cover.clone()), big.as_ref().map(|b| b.cover_large.clone()));
+    anyhow::ensure!(youtube::VideoId::parse(&request.video_id).is_some(), "invalid song ID");
     let http = youtube.client();
     for addon in &request.addons {
+        anyhow::ensure!(!cancelled(), "load cancelled");
         let found = (|| -> anyhow::Result<Option<Loaded>> {
             let Some(hit) = addon::find(&http, addon, &request.title, &request.artist, request.seconds, request.tier)? else { return Ok(None) };
+            anyhow::ensure!(!cancelled(), "load cancelled");
             let stream = addon.stream(&http, &hit.id, request.tier)?;
-            let bytes = addon::download(&http, &stream)?;
-            let length = hit.duration.or(request.seconds).map_or(Duration::ZERO, Duration::from_secs_f64);
-            audio::log(format!("lossless: {} from {} (listed as {}; {} bytes)", stream.label(), addon.name, hit.quality, bytes.len()));
+            let bytes = decoder::Bytes::new(addon::download_cancellable(&http, &stream, &request.cancel)?);
+            let input = audio::Input::prepare(request.cancel.clone(), move || decoder::AudioSource::new(bytes.clone())).map_err(anyhow::Error::msg)?;
             Ok(Some(Loaded {
-                bytes,
-                length,
+                length: input.duration.unwrap_or_else(|| length(hit.duration.or(request.seconds))),
+                quality: input.quality.clone().into(),
+                input,
                 volume: 1.0,
-                cover: cover.clone(),
-                cover_large: cover_large.clone(),
-                quality: stream.label().into(),
                 lossless_from: Some(addon.name.clone()),
-                big: big.clone(),
             }))
         })();
-        match found {
-            Ok(Some(loaded)) => return anyhow::Ok(loaded),
-            Ok(None) => audio::log(format!("lossless: \"{}\" isn't on {}", request.title, addon.name)),
-            Err(e) => audio::log(format!("lossless: {} failed: {e:#}", addon.name)),
+        if let Ok(Some(loaded)) = found {
+            return Ok(loaded);
         }
     }
-    let (stream, stand_in) = match youtube.resolve(&request.video_id) {
+    anyhow::ensure!(!cancelled(), "load cancelled");
+    let (stream, alternate) = match youtube.resolve(&request.video_id) {
         Ok(stream) => (stream, false),
-        // Not playable here (taken down, blocked in this country, or refused to this player):
-        // the same song from another upload, when YouTube Music has one.
-        Err(e) => match stand_in(youtube, request) {
+        Err(e) if !cancelled() => match stand_in(youtube, request) {
             Some(stream) => (stream, true),
             None => return Err(e),
         },
+        Err(e) => return Err(e),
     };
-    let bytes = youtube.download(&stream)?;
-    // YouTube's loudness normalisation: louder-than-reference tracks are turned down.
     let volume = 10f32.powf(-stream.loudness_db.max(0.0) / 20.0);
-    let quality: SharedString = if stand_in { t("AAC 128 kbps · another upload").into() } else { "AAC 128 kbps".into() };
-    anyhow::Ok(Loaded { bytes, length: stream.length, volume, cover, cover_large, quality, lossless_from: None, big })
+    let quality = if alternate { tf("{} · another upload", &[&stream.quality()]) } else { stream.quality() };
+    let length = if stream.length.is_zero() { length(request.seconds) } else { stream.length };
+    let cancel = request.cancel.clone();
+    let input = audio::Input::prepare(cancel.clone(), move || streaming::open(&http, &stream, &cancel)).map_err(anyhow::Error::msg)?;
+    Ok(Loaded { length: input.duration.unwrap_or(length), input, volume, quality: quality.into(), lossless_from: None })
 }
 
 /// Another upload of the song `request` names, when its own won't play: YouTube Music's search
@@ -533,8 +555,10 @@ fn stand_in(youtube: &youtube::YouTube, request: &LoadRequest) -> Option<youtube
         if !(same_title && same_artist && close) {
             continue;
         }
+        if request.cancel.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
         if let Ok(stream) = youtube.resolve(&item.video_id) {
-            audio::log(format!("stand-in: \"{}\" ({}) plays as {} ({})", request.title, request.video_id, item.video_id, item.title));
             return Some(stream);
         }
     }
@@ -548,32 +572,25 @@ struct LoadRequest {
     title: String,
     artist: String,
     seconds: Option<f64>,
-    /// The big cover to fetch, when it isn't at hand already.
-    big: Option<String>,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
     addons: Vec<addon::Addon>,
     tier: addon::Tier,
 }
 
 /// A track ready to hand to the engine.
 struct Loaded {
-    bytes: Vec<u8>,
+    input: audio::Input,
     length: Duration,
     volume: f32,
-    cover: Option<Arc<RenderImage>>,
-    cover_large: Option<Arc<RenderImage>>,
-    /// What plays: "FLAC 24-bit/96 kHz" from an addon, or YouTube's "AAC 128 kbps".
     quality: SharedString,
-    /// The addon it came from, when it did.
     lossless_from: Option<String>,
-    /// The big cover, made ready, once fetched.
-    big: Option<BigCover>,
 }
 
 enum Lyrics {
     Idle,
     Loading,
     Missing,
-    Ready(Vec<lyrics::Line>),
+    Ready(Rc<[lyrics::Line]>),
 }
 
 /// What sits under each lyric line when asked for: the line in Latin letters.
@@ -597,7 +614,7 @@ struct LyricMotion {
     single_line: Option<usize>,
     scroll: MotionState,
     /// Each line's top and height, relative to the first line.
-    layout: Rc<RefCell<Vec<(f32, f32)>>>,
+    layout: Rc<RefCell<lyric_layout::Layout>>,
     viewport: Rc<Cell<f32>>,
 }
 
@@ -610,7 +627,7 @@ impl LyricMotion {
             single: MotionState::default(),
             single_line: None,
             scroll: MotionState::default(),
-            layout: Rc::new(RefCell::new(Vec::new())),
+            layout: Rc::new(RefCell::new(lyric_layout::Layout::default())),
             viewport: Rc::new(Cell::new(0.0)),
         }
     }
@@ -665,9 +682,11 @@ struct FeedShelf {
     cards: Vec<youtube::Card>,
 }
 
-/// The artwork key for a card: its page, or its song.
+/// Dynamic mixes can rotate their artwork without changing their playlist ID.
+/// Separate keys also isolate a delayed image from a previous refresh.
 fn card_key(card: &youtube::Card) -> String {
-    format!("card:{}", card.browse_id.as_deref().or(card.video_id.as_deref()).unwrap_or(&card.title))
+    let id = card.browse_id.as_deref().or(card.video_id.as_deref()).unwrap_or(&card.title);
+    format!("card:{id}:{}", card.thumbnail.as_deref().unwrap_or_default())
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -734,12 +753,22 @@ struct NabyTune {
     home: Listing,
     feed: Feed,
     feed_motion: Vec<MotionState>,
-    /// A playlist or album being opened from a card, by title.
-    opening: Option<SharedString>,
+    discovery: discovery::Discovery,
+    local_presence: bool,
+    local_lyrics: bool,
+    likes_error: bool,
+    likes_revision: u64,
+    scan_revision: u64,
+    reduced_motion: bool,
+    high_contrast: bool,
+    settings_group: usize,
+    settings_filter: Entity<SearchBox>,
+    settings_query: String,
     /// A short note in the dock (a link copied…), and when it came.
     note: Option<(SharedString, Instant)>,
-    results: Listing,
+    results: Vec<Track>,
     query: SharedString,
+    search_state: search::SearchState,
     searching: bool,
     search_error: Option<String>,
     art: HashMap<String, Art>,
@@ -747,11 +776,14 @@ struct NabyTune {
     art_order: std::collections::VecDeque<String>,
     art_bytes: usize,
     art_pending: HashSet<String>,
+    art_failed: HashMap<String, Instant>,
     /// When the images nothing uses any more were last let go of.
     images_swept: Instant,
 
     // ---- What plays
     queue: Vec<Track>,
+    queue_undo: Option<queue::Removed>,
+    queue_scroll: gpui::UniformListScrollHandle,
     index: Option<usize>,
     cover: Option<Arc<RenderImage>>,
     /// The full-screen player's cover, at its own size.
@@ -762,6 +794,8 @@ struct NabyTune {
     audio: audio::Audio,
     /// Counts loads, so a slow answer for a track already skipped is dropped.
     generation: u64,
+    playback: player::Playback,
+    playback_error: Option<String>,
     loading: bool,
     error: Option<String>,
     playing: bool,
@@ -774,14 +808,8 @@ struct NabyTune {
     full_screen: bool,
     stage_layout: StageLayout,
     stage_backdrop: StageBackdrop,
-    /// What moves with the music behind the full-screen player.
-    visual: visualizer::Visual,
+    fluid: fluid::Flow,
     stage_art: Option<StageArt>,
-    layout_menu: bool,
-    layout_menu_closed: Instant,
-    /// The full-screen player's volume: a button, its slider showing only once clicked.
-    stage_volume_open: bool,
-    stage_volume_closed: Instant,
     /// Closing, since when: the player slides down and fades before it's gone. The clock
     /// starts with the first frame drawn closing (`stage_close_drawn`), so a slow frame
     /// can't eat the start of the slide.
@@ -802,14 +830,16 @@ struct NabyTune {
     /// Every version of this song's lyrics found, best first; the listener can pick another
     /// when the first is off.
     lyric_options: Vec<lyrics::Found>,
+    lyric_revision: u64,
+    lyric_style: lyric_tools::Preferences,
+    lyric_tools: lyric_sync::Tools,
     extras: LyricExtras,
     /// Romaji already worked out, per song and lyric source.
     extras_cache: HashMap<String, Vec<Option<String>>>,
     lyric_language: lyrics_view::LyricLanguage,
     look: Look,
-    look_menu: Option<LookAnchor>,
-    /// When a click outside last closed the menu: the same click mustn't reopen it from "Aa".
-    look_menu_closed: Instant,
+    player_menu: Option<PlayerMenu>,
+    dismissed_menu: Option<(PlayerMenu, Instant)>,
 
     // ---- The side panel
     panel: Panel,
@@ -841,6 +871,7 @@ struct NabyTune {
     /// The listen-along session, hosted here or joined.
     together: Option<together::Session>,
     together_error: Option<SharedString>,
+    confirm_invite: Option<(String, Instant)>,
     /// Where a friend's session code is typed, and a friend's Blend code.
     join_field: Entity<SearchBox>,
     blend_field: Entity<SearchBox>,
@@ -849,6 +880,8 @@ struct NabyTune {
     /// A Blend started here, waiting for the friend; one being worked out; the last made.
     blend_wait: Option<together::BlendWait>,
     blend_busy: bool,
+    blend_preview: Option<together::Preview>,
+    blend_revision: u64,
     blend_error: Option<SharedString>,
     blend_made: Option<together::BlendMade>,
 
@@ -856,7 +889,8 @@ struct NabyTune {
     artist_view: Option<pages::ArtistView>,
     collection_view: Option<pages::CollectionView>,
     /// The pages before this one, for the way back.
-    back_stack: Vec<Tab>,
+    back_stack: Vec<pages::History>,
+    page_revision: u64,
     /// The right-click menu of a song.
     track_menu: Option<track_menu::TrackMenu>,
     track_menu_closed: Instant,
@@ -998,8 +1032,10 @@ impl NabyTune {
     fn new(seeds: Vec<Track>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         // The UI's language first, so every word drawn from here on is in it.
         i18n::set_language(&settings::get("language").unwrap_or_else(|| "en".into()));
+        controls::set_scale(settings::get("text_scale").and_then(|v| v.parse().ok()).unwrap_or(100));
         let youtube = Arc::new(youtube::YouTube::new());
-        let search = cx.new(|cx| SearchBox::new(youtube.clone(), window, cx));
+        let owner = cx.weak_entity();
+        let search = cx.new(|cx| SearchBox::new(owner, youtube.clone(), window, cx));
         let name_field = cx.new(|cx| SearchBox::field("Playlist name", 300.0, cx));
         let addon_field = cx.new(|cx| SearchBox::field("Addon address (https://…)", 340.0, cx));
         let join_field = cx.new(|cx| SearchBox::field("Friend's session code", 200.0, cx));
@@ -1009,8 +1045,35 @@ impl NabyTune {
             field.set_text(&settings::get("listen_relay").unwrap_or_default());
             field
         });
+        let settings_filter = cx.new(|cx| SearchBox::field("Search settings", 276.0, cx));
+        let lyric_tools = lyric_sync::Tools::new(cx);
         let subscription = vec![
+            cx.observe(&settings_filter, |app: &mut Self, field, cx| {
+                let query = field.read(cx).text().trim().to_lowercase();
+                if app.settings_query != query {
+                    app.settings_query = query;
+                    app.settings_group = 0;
+                    app.settings_motion.clear();
+                    cx.notify();
+                }
+            }),
             cx.subscribe(&search, |this, _, Submitted(query), cx| this.run_search(query.clone(), cx)),
+            cx.subscribe_in(&search, window, |app, _, hit: &search_box::Suggestion, window, cx| {
+                app.root.focus(window, cx);
+                app.accept_suggestion(hit.clone(), cx);
+            }),
+            cx.subscribe_in(&lyric_tools.title, window, |app, _, _: &Submitted, window, cx| {
+                app.lyric_tools.artist.focus_handle(cx).focus(window, cx)
+            }),
+            cx.subscribe_in(&lyric_tools.artist, window, |app, _, _: &Submitted, window, cx| {
+                app.submit_lyric_search(false, window, cx)
+            }),
+            cx.subscribe_in(&lyric_tools.title, window, |app, _, _: &Dismissed, window, cx| {
+                app.dismiss_lyric_sheet(window, cx)
+            }),
+            cx.subscribe_in(&lyric_tools.artist, window, |app, _, _: &Dismissed, window, cx| {
+                app.dismiss_lyric_sheet(window, cx)
+            }),
             // Escape in an empty box hands the keyboard back to the app (Ctrl+P and the rest).
             cx.subscribe_in(&search, window, |this, _, _: &Dismissed, window, cx| this.root.focus(window, cx)),
             // The playlist name field: Enter renames, Escape gives up.
@@ -1027,8 +1090,16 @@ impl NabyTune {
             cx.subscribe(&blend_field, |this, _, Submitted(code), cx| this.join_blend(&code.clone(), cx)),
             // Settings' relay: an address of an ntfy server, or nothing for ntfy.sh.
             cx.subscribe(&relay_field, |this, _, Submitted(url), cx| {
-                let url = url.trim().trim_end_matches('/');
-                let url = if url.is_empty() || url.starts_with("http") { url.to_string() } else { format!("https://{url}") };
+                let url = if url.trim().is_empty() {
+                    String::new()
+                } else if let Some(valid) = listen_along::relay_url(url) {
+                    valid
+                } else {
+                    this.note(t("Use an HTTPS relay address without credentials or query parameters."), cx);
+                    return;
+                };
+                this.confirm_invite = None;
+                this.discard_blend_preview();
                 settings::set("listen_relay", &url);
                 this.note(if url.is_empty() { t("Listen along goes through ntfy.sh again").to_string() } else { tf("Listen along goes through {} from the next session", &[&url]) }, cx);
             }),
@@ -1042,22 +1113,39 @@ impl NabyTune {
         // Four repaints a second move the seek line, a line change repaints at once while
         // lyrics show; the same tick notices a track's end.
         cx.spawn(async move |this, cx| loop {
-            let fast = this.update(cx, |app, _| (app.lyrics_on_screen() || app.desk_lyrics.is_some()) && app.playing).unwrap_or(false);
-            cx.background_executor().timer(Duration::from_millis(if fast { 100 } else { 250 })).await;
+            let Ok(wait) = this.update(cx, |app, _| {
+                if app.fluid_running() && controls::is_visible(app.hwnd) {
+                    40
+                } else if app.playing
+                    && app.lyrics_synced
+                    && matches!(app.lyrics, Lyrics::Ready(_))
+                    && (app.desk_lyrics.is_some() || app.mini.is_some() || (controls::is_visible(app.hwnd) && app.lyrics_on_screen()))
+                {
+                    if !app.reduced_motion && (app.desk_lyrics.is_some() || app.look == Look::Karaoke) {
+                        40
+                    } else {
+                        80
+                    }
+                } else if !app.playing && !app.loading && app.together.is_none() && app.blend_wait.is_none() {
+                    400
+                } else {
+                    250
+                }
+            }) else {
+                break;
+            };
+            cx.background_executor().timer(Duration::from_millis(wait)).await;
             let alive = this.update(cx, |app, cx| {
                 // Media keys and Windows' media flyout.
                 for event in app.media.as_ref().map(|m| m.events()).unwrap_or_default() {
                     app.media_event(event, cx);
                 }
-                let status = app.audio.status();
-                if status.generation == app.generation && status.ended {
-                    app.track_ended(cx);
-                }
-                app.maybe_crossfade(cx);
+                app.engine_tick(cx);
                 app.tick_integrations(cx);
                 app.together_tick(cx);
                 // The sleep timer ran out: pause, and the timer is done.
                 if app.sleep_at.is_some_and(|at| Instant::now() >= at) {
+                    app.playback.invalidate_autoplay();
                     app.sleep = Sleep::Off;
                     app.sleep_at = None;
                     if app.playing {
@@ -1065,12 +1153,12 @@ impl NabyTune {
                     }
                     cx.notify();
                 }
-                if app.playing || app.loading {
-                    let line = if app.lyrics_on_screen() || app.desk_lyrics.is_some() { app.sung_line() } else { None };
+                if (app.playing || app.loading) && (controls::is_visible(app.hwnd) || app.mini.is_some() || app.desk_lyrics.is_some()) {
+                    let line = if app.lyrics_on_screen() || app.mini.is_some() || app.desk_lyrics.is_some() { app.sung_line() } else { None };
                     // Karaoke lights words between line changes: it needs every tick. So do
                     // the desktop lyrics, which light theirs the same way.
                     let karaoke = (app.lyrics_on_screen() && app.look == Look::Karaoke) || app.desk_lyrics.is_some();
-                    if karaoke || line != app.last_line || app.last_paint.elapsed() >= Duration::from_millis(240) {
+                    if karaoke || app.fluid_running() || line != app.last_line || app.last_paint.elapsed() >= Duration::from_millis(240) {
                         app.last_line = line;
                         app.last_paint = Instant::now();
                         cx.notify();
@@ -1100,10 +1188,21 @@ impl NabyTune {
             home: Listing::new(seeds),
             feed: Feed::Loading,
             feed_motion: Vec::new(),
-            opening: None,
+            discovery: discovery::Discovery::default(),
+            local_presence: settings::get("local_presence").as_deref() == Some("1"),
+            local_lyrics: settings::get("local_lyrics").as_deref() == Some("1"),
+            high_contrast: settings::get("high_contrast").as_deref() == Some("1"),
+            settings_group: 0,
+            settings_filter,
+            settings_query: String::new(),
+            reduced_motion: settings::get("reduce_motion").as_deref() == Some("1"),
+            likes_error: false,
+            likes_revision: 0,
+            scan_revision: 0,
             note: None,
-            results: Listing::new(Vec::new()),
+            results: Vec::new(),
             query: SharedString::default(),
+            search_state: search::SearchState::default(),
             searching: false,
             search_error: None,
             art_bytes: art.values().map(|a: &Art| ambient::bytes_of(&a.small)).sum(),
@@ -1111,7 +1210,10 @@ impl NabyTune {
             images_swept: Instant::now(),
             art,
             art_pending: HashSet::new(),
+            art_failed: HashMap::new(),
             queue: Vec::new(),
+            queue_undo: None,
+            queue_scroll: gpui::UniformListScrollHandle::new(),
             index: None,
             cover: None,
             cover_large: None,
@@ -1120,6 +1222,8 @@ impl NabyTune {
             youtube,
             audio: audio::Audio::new(),
             generation: 0,
+            playback: player::Playback::default(),
+            playback_error: None,
             loading: false,
             error: None,
             playing: false,
@@ -1130,12 +1234,8 @@ impl NabyTune {
             full_screen: false,
             stage_layout: settings::get("stage_layout").and_then(|k| StageLayout::from_key(&k)).unwrap_or(StageLayout::Side),
             stage_backdrop: settings::get("stage_backdrop").and_then(|k| StageBackdrop::from_key(&k)).unwrap_or(StageBackdrop::Ambient),
-            visual: settings::get("visualizer").and_then(|k| visualizer::Visual::from_key(&k)).unwrap_or(visualizer::Visual::Pulse),
+            fluid: fluid::Flow::default(),
             stage_art: None,
-            layout_menu: false,
-            layout_menu_closed: Instant::now(),
-            stage_volume_open: false,
-            stage_volume_closed: Instant::now(),
             stage_closing: None,
             failed_in_row: 0,
             stage_close_drawn: false,
@@ -1147,12 +1247,15 @@ impl NabyTune {
             lyrics_source: SharedString::default(),
             lyrics_synced: true,
             lyric_options: Vec::new(),
+            lyric_revision: 0,
+            lyric_style: lyric_tools::Preferences::load(),
+            lyric_tools,
             extras: LyricExtras::default(),
             extras_cache: HashMap::new(),
             lyric_language: lyrics_view::LyricLanguage::load(),
             look: settings::get("lyric_look").and_then(|k| Look::from_key(&k)).unwrap_or(Look::Focus),
-            look_menu: None,
-            look_menu_closed: Instant::now(),
+            player_menu: None,
+            dismissed_menu: None,
             panel: Panel::None,
             panel_motion: MotionState::default(),
             lyrics: Lyrics::Idle,
@@ -1179,16 +1282,20 @@ impl NabyTune {
             likes_read: false,
             together: None,
             together_error: None,
+            confirm_invite: None,
             join_field,
             blend_field,
             relay_field,
             blend_wait: None,
             blend_busy: false,
+            blend_preview: None,
+            blend_revision: 0,
             blend_error: None,
             blend_made: None,
             artist_view: None,
             collection_view: None,
             back_stack: Vec::new(),
+            page_revision: 0,
             track_menu: None,
             track_menu_closed: Instant::now(),
             discord: None,
@@ -1275,7 +1382,6 @@ impl NabyTune {
             }
             app.home = Listing::new(recent);
         }
-        app.recommend(cx);
         app.connect_addons(cx);
         // A session kept from last time: Home, library and requests as that account.
         if let Some(cookie) = account::load() {
@@ -1323,8 +1429,12 @@ impl Render for NabyTune {
                 cx.drop_image(image, Some(window));
             }
         }
+        // The stage has an opaque background. Keep the underlying page alive
+        // during its transitions only, not on every Fluid or karaoke frame.
+        let stage = self.stage(window, cx);
+        let covered = stage.as_ref().is_some_and(|(_, covers)| *covers);
         // ---- Ambient backdrop: the new cover's glow fades in over the last one.
-        let fade = Transition::Tween(Duration::from_millis(900), Easing::EaseInOut);
+        let fade = Transition::Tween(Duration::from_millis(if self.reduced_motion { 1 } else { 900 }), Easing::EaseInOut);
         let ambient_frame = self.ambient_motion.frame(
             Motion::new(Target::default().opacity(1.0)).initial(Target::default().opacity(0.0)).transition(fade),
             window,
@@ -1333,10 +1443,10 @@ impl Render for NabyTune {
         let layer = |image: Arc<RenderImage>| img(image).object_fit(ObjectFit::Cover).size_full();
         let mut backdrop = div().absolute().inset_0().overflow_hidden();
         // Solid: no see-through material, so the window paints its own dark ground.
-        if self.material == Material::Solid {
+        if self.material == Material::Solid || self.high_contrast {
             backdrop = backdrop.bg(rgb(SOLID));
         }
-        if self.show_ambient {
+        if !covered && self.show_ambient && !self.high_contrast {
             // Over a see-through material the glow is a tint, not a wall: drawn opaque it
             // would hide Mica, Mica Alt and Acrylic alike.
             let mut glow = div().absolute().inset_0().when(self.material != Material::Solid, |d| d.opacity(0.55));
@@ -1349,15 +1459,15 @@ impl Render for NabyTune {
             backdrop = backdrop.child(glow);
         }
 
-        let page = match self.tab {
-            Tab::Home => self.home_page(window, cx),
+        let page = (!covered).then(|| match self.tab {
+            Tab::Home => self.home_page(cx),
             Tab::Search => self.search_page(window, cx),
             Tab::Library => self.library_page(window, cx),
             Tab::Stats => self.stats_page(window, cx),
             Tab::Settings => self.settings_page(window, cx),
             Tab::Artist => self.artist_page(window, cx),
             Tab::Collection => self.collection_page(cx),
-        };
+        });
         let setup = self.setup_overlay(window, cx);
         // The playlist menu, by the mouse, kept inside the window.
         let menu = self.playlist_menu_card(cx).map(|card| {
@@ -1372,27 +1482,43 @@ impl Render for NabyTune {
         });
         let track_menu = self.track_menu_overlay(window, cx);
         let panel = self.side_panel(window, cx);
-        let titlebar = self.titlebar(cx);
+        let titlebar = (!covered).then(|| self.titlebar(window, cx));
         // No dock until something plays: an empty player bar is clutter. It rises in with the
         // first song.
-        let dock = self.index.is_some().then(|| {
+        let dock = (!covered && self.index.is_some()).then(|| {
             let rise = self.dock_motion.frame(
-                Motion::new(Target::default().y(0.0).opacity(1.0)).initial(Target::default().y(28.0).opacity(0.0)).transition(Transition::Spring(self.spring)),
+                Motion::new(Target::default().y(0.0).opacity(1.0)).initial(if self.reduced_motion { Target::default().y(0.0).opacity(1.0) } else { Target::default().y(28.0).opacity(0.0) }).transition(Transition::Spring(self.spring)),
                 window,
                 cx,
             );
             let dock = self.dock(window, cx);
             rise.apply(div().child(dock))
         });
-        let stage = self.stage(window, cx);
         div()
             .id("nabytune")
             .key_context("NabyTune")
+            .tab_group()
+            .when(self.lyric_tools.view == lyric_sync::Sheet::Timing, |d| {
+                d.on_key_down(cx.listener(Self::timing_key))
+            })
+            .on_action(cx.listener(|_, _: &NextControl, window, cx| window.focus_next(cx)))
+            .on_action(cx.listener(|_, _: &PrevControl, window, cx| window.focus_prev(cx)))
             .track_focus(&self.root)
+            .on_action(cx.listener(|this, _: &RefreshHome, _, cx| {
+                if this.tab == Tab::Home && !this.stage_open() && this.setup_step.is_none() {
+                    this.refresh_home(cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| this.search.focus_handle(cx).focus(window, cx)))
             .on_action(cx.listener(|this, _: &TogglePlay, _, cx| this.toggle(cx)))
-            .on_action(cx.listener(|this, _: &CloseFullScreen, _, cx| {
-                this.set_full_screen(false);
+            .on_action(cx.listener(|this, _: &CloseFullScreen, window, cx| {
+                if this.lyric_tools.view != lyric_sync::Sheet::Closed {
+                    this.dismiss_lyric_sheet(window, cx);
+                    return;
+                }
+                if this.player_menu.take().is_none() {
+                    this.set_full_screen(false);
+                }
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &SeekBack, _, cx| {
@@ -1443,11 +1569,11 @@ impl Render for NabyTune {
             .on_action(cx.listener(|this, _: &MiniPlayer, _, cx| this.open_mini_player(cx)))
             .on_action(cx.listener(|this, _: &DesktopLyrics, _, cx| this.toggle_desktop_lyrics(cx)))
             .on_action(cx.listener(|this, _: &LyricsEarlier, _, cx| {
-                this.nudge_lyrics(-250);
+                this.nudge_lyrics(-100);
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &LyricsLater, _, cx| {
-                this.nudge_lyrics(250);
+                this.nudge_lyrics(100);
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ToggleShuffle, _, cx| {
@@ -1481,7 +1607,11 @@ impl Render for NabyTune {
             .font_family(TEXT)
             .text_color(rgb(0xffffff))
             .child(backdrop)
-            .child(titlebar)
+            .children(titlebar)
+            .when(!covered && (self.library.recovery_needed || self.library.save_failed) && self.tab != Tab::Library,
+                |d| d.child(div().id("library-problem").py_1().px_4().bg(rgb(0x573608)).text_center()
+                    .cursor_pointer().child(t("Library changes are not being saved. Open Library to recover or export."))
+                    .on_click(cx.listener(|app, _, _, cx| { app.go_to(Tab::Library); cx.notify(); }))))
             // The page's layer: translucent over the backdrop, its edges a hairline.
             .child(
                 div()
@@ -1494,14 +1624,28 @@ impl Render for NabyTune {
                     .bg(rgba(LAYER))
                     .border_1()
                     .border_color(rgba(STROKE))
-                    .child(page)
+                    .children(page)
                     .children(panel),
             )
             .children(dock)
-            .children(stage)
+            .children(stage.map(|(element, _)| element))
+            .when(self.stage_open(), |d| d.when_some(self.playback_error.clone(), |d, error| {
+                d.child(div().absolute().top(px(52.0)).left_4().max_w(px(480.0)).rounded_lg().bg(rgb(0x25252b))
+                    .flex().gap_2().items_center().py_2().px_3().text_size(controls::text(14.0))
+                    .child(div().flex_1().child(error))
+                    .when(self.retryable_error(), |d| d.child(library_page::button("stage-retry", "\u{E72C}", t("Try again"), false)
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            if app.retryable_error() { app.toggle(cx); }
+                        })))))
+            }))
             .children(menu)
             .children(track_menu)
             .children(setup)
+            .children(self.lyric_sheet(cx))
+            .when(self.index.is_none() || self.stage_open() || self.setup_step.is_some(), |d| {
+                d.children(self.current_note().map(|note| div().absolute().bottom_4().left_4().max_w(px(460.0))
+                    .bg(rgb(0x25252b)).rounded_lg().py_2().px_4().text_size(px(14.0)).child(note)))
+            })
     }
 }
 
@@ -1601,11 +1745,14 @@ fn run() -> anyhow::Result<()> {
     gpui_platform::application().run(move |cx: &mut App| {
         search_box::bind_keys(cx);
         cx.bind_keys([
+            KeyBinding::new("tab", NextControl, Some("NabyTune")),
+            KeyBinding::new("shift-tab", PrevControl, Some("NabyTune")),
+            KeyBinding::new("f5", RefreshHome, Some(PLAYER_KEYS)),
             KeyBinding::new("ctrl-f", FocusSearch, None),
             KeyBinding::new("ctrl-p", TogglePlay, None),
             KeyBinding::new("escape", CloseFullScreen, Some("NabyTune")),
             // Single keys only while no text field has the keyboard.
-            KeyBinding::new("space", TogglePlay, Some(PLAYER_KEYS)),
+            KeyBinding::new("space", TogglePlay, Some("NabyTune && !SearchBox && !Button")),
             KeyBinding::new("left", SeekBack, Some(PLAYER_KEYS)),
             KeyBinding::new("right", SeekForward, Some(PLAYER_KEYS)),
             KeyBinding::new("up", VolumeUp, Some(PLAYER_KEYS)),

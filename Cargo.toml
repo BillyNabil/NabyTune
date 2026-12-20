@@ -1,10 +1,16 @@
 [package]
-name = "nabytune-gpui-proto"
+name = "nabytune"
+default-run = "nabytune-gpui-proto"
 version = "0.3.0"
-description = "NabyTune: a native GPUI mini player, to judge animation and memory before moving the UI off WebView2"
+description = "Native Windows music player for YouTube Music and local files"
 edition = "2021"
 license = "GPL-3.0-only"
 publish = false
+
+# Keep the existing executable name for local scripts and the packager.
+[[bin]]
+name = "nabytune-gpui-proto"
+path = "src/main.rs"
 
 [dependencies]
 gpui = { package = "gpui-ce", version = "=0.2.2" }
@@ -29,6 +35,8 @@ base64 = "0.22"
 raw-window-handle = "0.6"
 # Windows' accent colour (registry) and the window material (DWM backdrop); audio threads'
 # priority (MMCSS) and power throttling (Threading).
+# Capture only the dedicated Wrapped preview surface, never desktop pixels.
+windows-capture = "=1.5.0"
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_System_Registry", "Win32_Security_Cryptography", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_HiDpi", "Win32_System_LibraryLoader", "Win32_Graphics_Gdi", "Win32_System_Threading"] }
 # Signing in to YouTube Music: Google's own page in a small WebView2 window (src/bin/naby-login.rs),
 # and the SAPISIDHASH its cookies sign requests with.

@@ -5,6 +5,7 @@
 #[allow(dead_code)]
 mod lyrics_sources;
 #[path = "../src/lyrics.rs"]
+#[allow(dead_code)] // Only a subset of the player API is exercised here.
 mod lyrics;
 #[path = "../src/romaji.rs"]
 mod romaji;

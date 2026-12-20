@@ -56,7 +56,23 @@ pub fn accent() -> u32 {
 
 /// Text and icons on an accent fill: near-black on a light accent, white on a dark one.
 pub fn on_accent() -> u32 {
-    if luminance(accent()) > 0.4 { 0x111408 } else { 0xffffff }
+    foreground(accent())
+}
+
+fn foreground(bg: u32) -> u32 {
+    let light = luminance(bg) + 0.05;
+    if light / (luminance(0x111408) + 0.05) >= 4.5 { 0x111408 }
+    else if 1.05 / light >= 4.5 { 0xffffff }
+    else { 0 }
+}
+
+#[test]
+fn accent_text_is_legible() {
+    for bg in PRESETS.iter().map(|p| p.1).chain((0..=255).map(|v| 0x010101 * v)) {
+        let a = luminance(bg) + 0.05;
+        let b = luminance(foreground(bg)) + 0.05;
+        assert!(a.max(b) / a.min(b) >= 4.5);
+    }
 }
 
 /// The accent at `alpha` (0–255), for washes behind accent text.
@@ -122,7 +138,7 @@ pub fn system_accent() -> Option<u32> {
         RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), RRF_RT_REG_DWORD, std::ptr::null_mut(), (&mut value as *mut u32).cast(), &mut size)
     };
     // Stored as 0xAABBGGRR.
-    (status == 0).then(|| ((value & 0xff) << 16) | (value & 0xff00) | ((value >> 16) & 0xff))
+    (status == 0).then_some( ((value & 0xff) << 16) | (value & 0xff00) | ((value >> 16) & 0xff))
 }
 
 /// The lightness Settings' brightness strip runs between: all but black, to all but white.

@@ -85,6 +85,7 @@ pub fn check(http: &reqwest::blocking::Client, repo: &str, current: &str) -> Res
             release.sha256 = Some(fetch_checksum(http, &url)?);
         }
     }
+    if is_installed() { required_digest(&release)?; }
     Ok(Some(release))
 }
 
@@ -212,16 +213,12 @@ fn update_dir() -> PathBuf {
 /// checked against the size and SHA-256 the release gave; if it does not match, it is deleted
 /// and this fails.
 pub fn download(http: &reqwest::blocking::Client, release: &Release, mut progress: impl FnMut(u64, u64)) -> Result<PathBuf> {
+    required_digest(release)?;
     let dir = update_dir();
-    fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     let safe: String = release.version.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')).collect();
     let name = format!("NabyTune-Setup-{safe}.exe");
-    // Earlier downloads are of no more use.
-    if let Ok(entries) = fs::read_dir(&dir) {
-        for entry in entries.flatten() {
-            let _ = fs::remove_file(entry.path());
-        }
-    }
+    clean_downloads();
+    fs::create_dir_all(&dir)?;
     let part = dir.join(format!("{name}.part"));
     if let Err(e) = fetch_to(http, release, &part, &mut progress) {
         let _ = fs::remove_file(&part);
@@ -237,6 +234,7 @@ pub fn download(http: &reqwest::blocking::Client, release: &Release, mut progres
 }
 
 fn fetch_to(http: &reqwest::blocking::Client, release: &Release, to: &Path, progress: &mut impl FnMut(u64, u64)) -> Result<()> {
+    let expected = required_digest(release)?;
     if !release.url.starts_with("https://") {
         bail!("refusing to download the update over {}", release.url);
     }
@@ -278,19 +276,31 @@ fn fetch_to(http: &reqwest::blocking::Client, release: &Release, to: &Path, prog
     if &head != b"MZ" {
         bail!("the download is not a Windows program");
     }
-    if let Some(expected) = &release.sha256 {
-        let got = hash.finish()?;
-        if !got.eq_ignore_ascii_case(expected) {
-            bail!("the update is damaged: its SHA-256 is {got}, not {expected}");
-        }
+    let got = hash.finish()?;
+    if got != expected {
+        bail!("the update is damaged: SHA-256 verification failed");
     }
     Ok(())
 }
 
-/// Deletes whatever downloads are left in %TEMP%\NabyTune-update (best effort: a setup that is
-/// still running stays until next time). Worth calling once at startup.
+fn required_digest(release: &Release) -> Result<String> {
+    release.sha256.as_deref().and_then(sha256_hex)
+        .ok_or_else(|| anyhow!("No valid SHA-256 is available for this update. Installation stopped."))
+}
+
+/// Leave unrelated files alone if another program used the same temporary directory.
 pub fn clean_downloads() {
-    let _ = fs::remove_dir_all(update_dir());
+    let dir = update_dir();
+    if let Ok(entries) = fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with("NabyTune-Setup-") && (name.ends_with(".exe") || name.ends_with(".exe.part")) {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+    let _ = fs::remove_dir(dir);
 }
 
 /// SHA-256 through Windows' CNG, fed as the download comes in.
@@ -486,6 +496,16 @@ mod tests {
         // A digest that is not SHA-256 is no help either.
         json["assets"][1]["digest"] = Value::String("md5:0123".into());
         assert_eq!(parse_release(&json, "0.1.0").unwrap().unwrap().release.sha256, None);
+    }
+
+    #[test]
+    fn refuses_unverifiable_installers_before_download() {
+        let mut release = parse_release(&sample(), "0.1.0").unwrap().unwrap().release;
+        assert!(required_digest(&release).is_ok());
+        for digest in [None, Some(String::new()), Some("malformed".to_string())] {
+            release.sha256 = digest;
+            assert!(required_digest(&release).is_err());
+        }
     }
 
     #[test]

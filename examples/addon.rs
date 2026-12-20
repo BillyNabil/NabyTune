@@ -3,6 +3,7 @@
 //! `cargo run --release --example addon -- <addon url> "Title" "Artist" seconds`
 
 #[path = "../src/addon.rs"]
+#[allow(dead_code)] // Only a subset of the player API is exercised here.
 mod addon;
 #[path = "../src/decoder.rs"]
 mod decoder;
@@ -13,6 +14,7 @@ mod prefetch;
 #[allow(dead_code)]
 mod lyrics_sources;
 #[path = "../src/lyrics.rs"]
+#[allow(dead_code)] // Only a subset of the player API is exercised here.
 mod lyrics;
 
 use std::time::{Duration, Instant};

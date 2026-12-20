@@ -7,14 +7,14 @@
 //! NabyTune sits minimised) a packet that came late was a hole in the sound: the stutter and
 //! the crackle.
 //!
-//! A `Prefetched` source decodes on a thread of its own, a couple of seconds ahead, into a
+//! A `Prefetched` source decodes on a thread of its own, several seconds ahead, into a
 //! ring the callback only copies out of. A hiccup on the decoding side now has seconds to
 //! catch up instead of milliseconds. The callback's own thread is also given the priority
 //! audio needs (see `boost_output_thread`): cpal 0.15 means to, but hands Windows a thread
 //! id where a handle belongs, so its thread ran at normal priority.
 
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::Thread;
 use std::time::{Duration, Instant};
@@ -23,12 +23,18 @@ use std::time::{Duration, Instant};
 pub trait Decode: Send + 'static {
     /// Appends the next stretch of interleaved samples to `out`. False at the end.
     fn read_into(&mut self, out: &mut Vec<f32>) -> bool;
+    /// The last packet failed, as distinct from reaching the end.
+    fn failure(&self) -> Option<String> {
+        None
+    }
     /// Goes to `to` in the track.
     fn seek_to(&mut self, to: Duration) -> Result<(), String>;
 }
 
-/// How far ahead the decoder runs.
-const AHEAD: Duration = Duration::from_secs(2);
+/// Leave room for a slow byte range without delaying the first sample.
+/// 48 kHz stereo gets ~5.46 s (2 MiB). Limit unusually large channel layouts.
+const AHEAD_SECONDS: usize = 5;
+const MAX_SAMPLES: usize = 1 << 20;
 /// What's decoded before a track (or a seek) starts sounding, so it starts on music, not on
 /// a gap.
 const PRIME: Duration = Duration::from_millis(150);
@@ -36,6 +42,10 @@ const PRIME: Duration = Duration::from_millis(150);
 const PRIME_WAIT: Duration = Duration::from_millis(1500);
 /// How many samples the callback copies out of the ring at a time.
 const CHUNK: usize = 1024;
+
+fn ring_capacity(samples_per_second: usize) -> usize {
+    samples_per_second.saturating_mul(AHEAD_SECONDS).clamp(16 * CHUNK, MAX_SAMPLES).next_power_of_two()
+}
 
 /// A seek the callback asked for: which one, and where to.
 struct SeekRequest {
@@ -62,6 +72,12 @@ struct Shared {
     finished: AtomicBool,
     /// The source is gone: the decoding thread stops.
     stop: AtomicBool,
+    // Only samples actually consumed by the output count. Underrun silence
+    // and the distance skipped by a seek never advance this clock.
+    rendered: AtomicU64,
+    buffering: AtomicBool,
+    requested: AtomicU64,
+    failure: Mutex<Option<Failure>>,
     seek: Mutex<Option<SeekRequest>>,
     done: Mutex<Option<SeekDone>>,
     done_signal: Condvar,
@@ -70,6 +86,44 @@ struct Shared {
 impl Shared {
     fn buffered(&self) -> usize {
         self.written.load(Ordering::Acquire).wrapping_sub(self.read.load(Ordering::Acquire))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Failure {
+    Decode,
+    Seek,
+}
+
+/// The control thread can seek directly, even while the sink is paused. Neither
+/// the device callback nor the control thread waits for network reads.
+#[derive(Clone)]
+pub struct Playhead {
+    shared: Arc<Shared>,
+    thread: Thread,
+    per_second: u64,
+}
+
+impl Playhead {
+    pub fn progress(&self) -> Duration {
+        Duration::from_secs_f64(self.shared.rendered.load(Ordering::Acquire) as f64 / self.per_second as f64)
+    }
+
+    pub fn buffering(&self) -> bool {
+        self.shared.buffering.load(Ordering::Acquire)
+    }
+
+    pub fn failure(&self) -> Option<Failure> {
+        *self.shared.failure.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn seek(&self, to: Duration) -> u64 {
+        let mut request = self.shared.seek.lock().unwrap_or_else(|e| e.into_inner());
+        let id = self.shared.requested.fetch_add(1, Ordering::AcqRel) + 1;
+        self.shared.buffering.store(true, Ordering::Release);
+        *request = Some(SeekRequest { id, to });
+        self.thread.unpark();
+        id
     }
 }
 
@@ -83,22 +137,29 @@ pub struct Prefetched {
     /// Samples copied out of the ring, being handed over one at a time.
     chunk: Vec<f32>,
     at: usize,
-    /// Silence played while the ring ran dry. As many samples are dropped once it fills
-    /// again, so the position rodio counts stays the music's (and the lyrics with it).
-    owed: usize,
-    /// Never drop more than this to catch up: past it, the music just goes on late.
-    owed_limit: usize,
+    /// Emit a whole silent frame on underrun to preserve channel alignment.
+    silence: u16,
+    // A single packet after an underrun isn't enough to restart cleanly.
+    recovering: bool,
+    reserve: usize,
+    delivered: u64,
     seeks: u64,
 }
 
 impl Prefetched {
     /// Starts decoding `decoder` (`channels` × `rate`, `duration` long when known) on a
     /// thread of its own, and waits for its first moments.
+    #[cfg(test)]
     pub fn new(decoder: impl Decode, channels: u16, rate: u32, duration: Option<Duration>) -> Self {
+        Self::try_new(decoder, channels, rate, duration).unwrap()
+    }
+
+    pub fn try_new(decoder: impl Decode, channels: u16, rate: u32, duration: Option<Duration>) -> Result<Self, String> {
         let channels = channels.max(1);
         let rate = rate.max(1);
         let per_second = rate as usize * channels as usize;
-        let size = ((per_second as f64 * AHEAD.as_secs_f64()) as usize).max(16 * CHUNK).next_power_of_two();
+        let size = ring_capacity(per_second);
+        let reserve = ((rate as f64 * PRIME.as_secs_f64()) as usize * channels as usize).clamp(1, size / 2);
         let shared = Arc::new(Shared {
             ring: (0..size).map(|_| AtomicU32::new(0)).collect(),
             mask: size - 1,
@@ -106,6 +167,10 @@ impl Prefetched {
             read: AtomicUsize::new(0),
             finished: AtomicBool::new(false),
             stop: AtomicBool::new(false),
+            rendered: AtomicU64::new(0),
+            buffering: AtomicBool::new(false),
+            requested: AtomicU64::new(0),
+            failure: Mutex::new(None),
             seek: Mutex::new(None),
             done: Mutex::new(None),
             done_signal: Condvar::new(),
@@ -113,8 +178,16 @@ impl Prefetched {
         let feed = shared.clone();
         let handle = std::thread::Builder::new()
             .name("nabytune-decode".into())
-            .spawn(move || decode(feed, decoder))
-            .expect("decoding thread");
+            .spawn(move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| decode(feed.clone(), decoder)));
+                if result.is_err() {
+                    *feed.failure.lock().unwrap_or_else(|e| e.into_inner()) = Some(Failure::Decode);
+                    // No worker remains to acknowledge a pending seek.
+                    feed.requested.store(0, Ordering::Release);
+                    feed.finished.store(true, Ordering::Release);
+                }
+            })
+            .map_err(|e| e.to_string())?;
         let source = Self {
             shared,
             decoder_thread: handle.thread().clone(),
@@ -123,19 +196,38 @@ impl Prefetched {
             duration,
             chunk: Vec::with_capacity(CHUNK),
             at: 0,
-            owed: 0,
-            owed_limit: per_second / 2,
+            silence: 0,
+            recovering: false,
+            reserve,
+            delivered: 0,
             seeks: 0,
         };
         source.prime();
-        source
+        Ok(source)
+    }
+
+    pub fn playhead(&self) -> Playhead {
+        Playhead {
+            shared: self.shared.clone(),
+            thread: self.decoder_thread.clone(),
+            per_second: self.rate as u64 * self.channels as u64,
+        }
+    }
+
+    fn discard_before(&mut self, id: u64, mark: usize) {
+        self.shared.read.store(mark, Ordering::Release);
+        self.chunk.clear();
+        self.at = 0;
+        self.silence = 0;
+        self.recovering = false;
+        self.seeks = id;
+        self.decoder_thread.unpark();
     }
 
     /// Waits (a little) until the first moments are decoded, or the track ended before that.
     fn prime(&self) {
-        let want = ((self.rate as f64 * PRIME.as_secs_f64()) as usize * self.channels as usize).min(self.shared.ring.len() / 2);
         let deadline = Instant::now() + PRIME_WAIT;
-        while self.shared.buffered() < want && !self.shared.finished.load(Ordering::Acquire) && Instant::now() < deadline {
+        while self.shared.buffered() < self.reserve && !self.shared.finished.load(Ordering::Acquire) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(1));
         }
     }
@@ -144,15 +236,8 @@ impl Prefetched {
     fn refill(&mut self) -> bool {
         let shared = &self.shared;
         let written = shared.written.load(Ordering::Acquire);
-        let mut read = shared.read.load(Ordering::Relaxed);
-        let mut available = written.wrapping_sub(read);
-        if self.owed > 0 && available > 0 {
-            let skip = self.owed.min(available);
-            read = read.wrapping_add(skip);
-            available -= skip;
-            self.owed -= skip;
-        }
-        let n = available.min(CHUNK);
+        let read = shared.read.load(Ordering::Relaxed);
+        let n = written.wrapping_sub(read).min(CHUNK);
         self.chunk.clear();
         for i in 0..n {
             self.chunk.push(f32::from_bits(shared.ring[read.wrapping_add(i) & shared.mask].load(Ordering::Relaxed)));
@@ -180,18 +265,49 @@ impl Iterator for Prefetched {
 
     fn next(&mut self) -> Option<f32> {
         boost_output_thread();
-        if self.at >= self.chunk.len() && !self.refill() {
-            if self.shared.finished.load(Ordering::Acquire) && self.shared.buffered() == 0 {
-                return None;
-            }
-            // The decoder is behind: silence for now, made up for once it catches up.
-            if self.owed < self.owed_limit {
-                self.owed += 1;
-            }
+        if self.silence > 0 {
+            self.silence -= 1;
             return Some(0.0);
+        }
+        let requested = self.shared.requested.load(Ordering::Acquire);
+        if requested != 0 && requested != self.seeks {
+            // A late result for an earlier drag of the seek bar cannot release
+            // samples from that position into a newer request.
+            let mark = self.shared.done.try_lock().ok().and_then(|done| done.as_ref().filter(|d| d.id == requested).map(|d| d.mark));
+            let Some(mark) = mark else {
+                self.silence = self.channels - 1;
+                return Some(0.0);
+            };
+            self.discard_before(requested, mark);
+        }
+        if self.at >= self.chunk.len() {
+            // Never sleep or block the device. Let the decoder refill a small
+            // reserve instead of rapidly alternating audio with silence. Always
+            // drain the final partial packet, even when shorter than the reserve.
+            if self.recovering && !self.shared.finished.load(Ordering::Acquire) && self.shared.buffered() < self.reserve {
+                self.silence = self.channels - 1;
+                return Some(0.0);
+            }
+            if !self.refill() {
+                if self.shared.finished.load(Ordering::Acquire) && self.shared.buffered() == 0 {
+                    return None;
+                }
+                self.shared.buffering.store(true, Ordering::Release);
+                self.recovering = true;
+                self.silence = self.channels - 1;
+                return Some(0.0);
+            }
+            self.recovering = false;
+        }
+        if self.at == 0 {
+            self.shared.buffering.store(false, Ordering::Release);
         }
         let sample = self.chunk[self.at];
         self.at += 1;
+        // Only this callback writes the counter. A store avoids an atomic
+        // read-modify-write on every sample.
+        self.delivered = self.delivered.wrapping_add(1);
+        self.shared.rendered.store(self.delivered, Ordering::Release);
         Some(sample)
     }
 }
@@ -210,26 +326,17 @@ impl rodio::Source for Prefetched {
         self.duration
     }
 
-    /// Asks the decoding thread to go to `pos` and waits for it, then for the first moments
-    /// from there. It runs in the output's callback, as the decoder's own seek did before;
-    /// only now the callback waits on the decoding thread rather than doing the work.
+    /// Synchronous Source API for direct consumers. The player itself sends
+    /// seeks via Playhead, outside the real-time callback.
     fn try_seek(&mut self, pos: Duration) -> Result<(), rodio::source::SeekError> {
-        self.seeks += 1;
-        let id = self.seeks;
-        *self.shared.seek.lock().unwrap_or_else(|e| e.into_inner()) = Some(SeekRequest { id, to: pos });
-        self.decoder_thread.unpark();
+        let id = self.playhead().seek(pos);
         let deadline = Instant::now() + PRIME_WAIT * 2;
         let mut done = self.shared.done.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if let Some(d) = done.as_ref().filter(|d| d.id == id) {
                 let (mark, result) = (d.mark, d.result.clone());
                 drop(done);
-                // What was decoded from the old place is skipped.
-                self.shared.read.store(mark, Ordering::Release);
-                self.chunk.clear();
-                self.at = 0;
-                self.owed = 0;
-                self.decoder_thread.unpark();
+                self.discard_before(id, mark);
                 self.prime();
                 return result.map_err(|e| rodio::source::SeekError::Other(Box::new(std::io::Error::other(e))));
             }
@@ -258,7 +365,11 @@ fn decode(shared: Arc<Shared>, mut decoder: impl Decode) {
             let result = decoder.seek_to(to);
             pending.clear();
             pending_at = 0;
-            shared.finished.store(false, Ordering::Release);
+            if id != shared.requested.load(Ordering::Acquire) {
+                continue;
+            }
+            *shared.failure.lock().unwrap_or_else(|e| e.into_inner()) = result.is_err().then_some(Failure::Seek);
+            shared.finished.store(result.is_err(), Ordering::Release);
             let mark = shared.written.load(Ordering::Acquire);
             *shared.done.lock().unwrap_or_else(|e| e.into_inner()) = Some(SeekDone { id, mark, result });
             shared.done_signal.notify_all();
@@ -267,8 +378,13 @@ fn decode(shared: Arc<Shared>, mut decoder: impl Decode) {
         if pending_at >= pending.len() {
             pending.clear();
             pending_at = 0;
-            if shared.finished.load(Ordering::Acquire) || !decoder.read_into(&mut pending) {
+            if !shared.finished.load(Ordering::Acquire) && !decoder.read_into(&mut pending) {
+                if decoder.failure().is_some() {
+                    *shared.failure.lock().unwrap_or_else(|e| e.into_inner()) = Some(Failure::Decode);
+                }
                 shared.finished.store(true, Ordering::Release);
+            }
+            if shared.finished.load(Ordering::Acquire) {
                 // Nothing more to decode: wait for a seek back, or the end.
                 std::thread::park_timeout(Duration::from_millis(200));
                 continue;
@@ -313,11 +429,11 @@ fn boost_output_thread() {
     #[cfg(windows)]
     unsafe {
         use windows_sys::Win32::System::Threading::{AvSetMmThreadCharacteristicsW, GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL};
-        let task: Vec<u16> = "Pro Audio".encode_utf16().chain(Some(0)).collect();
+        // No allocation, formatting or log file I/O on the output callback.
+        const TASK: &[u16] = &[80, 114, 111, 32, 65, 117, 100, 105, 111, 0]; // "Pro Audio"
         let mut index = 0u32;
-        let mmcss = AvSetMmThreadCharacteristicsW(task.as_ptr(), &mut index);
-        let raised = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
-        log(format!("output thread: mmcss {}, time-critical {}", !mmcss.is_null(), raised != 0));
+        AvSetMmThreadCharacteristicsW(TASK.as_ptr(), &mut index);
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
     }
 }
 
@@ -421,7 +537,7 @@ mod tests {
         let mut source = Prefetched::new(Counting { slow: Duration::from_millis(2), ..counting(50_000) }, 1, 1000, None);
         assert_eq!(source.next(), Some(0.0));
         assert_eq!(source.next(), Some(1.0));
-        assert_eq!(source.owed, 0);
+        assert!(!source.playhead().buffering());
     }
 
     #[test]
@@ -450,24 +566,102 @@ mod tests {
     }
 
     #[test]
-    fn a_dry_ring_pays_its_silence_back() {
-        // A decoder far slower than the music: the ring runs dry.
-        let mut source = Prefetched::new(Counting { packet: 64, slow: Duration::from_millis(30), ..counting(10_000) }, 1, 1000, None);
-        // Pulled far faster than the music would be: every gap is paid back, however long.
-        source.owed_limit = usize::MAX;
-        let mut out = Vec::new();
-        let started = Instant::now();
-        while out.len() < 6000 && started.elapsed() < Duration::from_secs(20) {
-            match source.next() {
-                Some(s) => out.push(s),
-                None => break,
+    fn a_dry_ring_preserves_music_and_does_not_count_silence() {
+        // Keep the second packet out of the ring until the first has drained.
+        struct Delayed(std::sync::mpsc::Receiver<()>);
+        impl Decode for Delayed {
+            fn read_into(&mut self, out: &mut Vec<f32>) -> bool {
+                if self.0.recv().is_err() {
+                    return false;
+                }
+                out.extend((1..=200).map(|n| n as f32));
+                true
+            }
+            fn seek_to(&mut self, _: Duration) -> Result<(), String> {
+                Ok(())
             }
         }
-        // Whatever is music sits where it belongs: sample i is i, or silence in its place.
-        for (i, s) in out.iter().enumerate() {
-            assert!(*s == 0.0 || *s == i as f32, "sample {i} is {s}");
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(()).unwrap();
+        let mut source = Prefetched::new(Delayed(rx), 1, 1000, None);
+        let head = source.playhead();
+        for _ in 0..200 { source.next(); }
+        for _ in 0..50 { assert_eq!(source.next(), Some(0.0)); }
+        assert!(head.buffering());
+        assert_eq!(head.progress(), Duration::from_millis(200));
+        tx.send(()).unwrap();
+        drop(tx);
+        assert_eq!(pull(&mut source), Some(1.0));
+        assert_eq!(head.progress(), Duration::from_millis(201));
+        assert!(!head.buffering());
+    }
+
+    #[test]
+    fn headroom_is_bounded_for_high_sample_rates() {
+        assert_eq!(ring_capacity(48_000 * 2), 524_288);
+        for samples in [1, 44_100 * 2, 192_000 * 8, usize::MAX] {
+            let size = ring_capacity(samples);
+            assert!(size.is_power_of_two() && size <= MAX_SAMPLES);
         }
-        assert!(out.iter().skip(1).any(|s| *s != 0.0), "some music came through");
+    }
+
+    #[test]
+    fn small_packets_after_a_stall_wait_for_reserve_then_drain_the_tail() {
+        struct Packets(std::sync::mpsc::Receiver<usize>);
+        impl Decode for Packets {
+            fn read_into(&mut self, out: &mut Vec<f32>) -> bool {
+                let Ok(n) = self.0.recv() else { return false };
+                out.resize(n, 1.0);
+                true
+            }
+            fn seek_to(&mut self, _: Duration) -> Result<(), String> { Ok(()) }
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(200).unwrap();
+        let mut source = Prefetched::new(Packets(rx), 2, 500, None);
+        let head = source.playhead();
+        let wait_for = |n| {
+            let end = Instant::now() + Duration::from_secs(2);
+            while head.shared.buffered() < n && Instant::now() < end { std::thread::yield_now(); }
+            assert!(head.shared.buffered() >= n);
+        };
+        for _ in 0..200 { assert_eq!(source.next(), Some(1.0)); }
+        for _ in 0..10 { assert_eq!(source.next(), Some(0.0)); }
+        tx.send(20).unwrap();
+        wait_for(20);
+        for _ in 0..10 { assert_eq!(source.next(), Some(0.0)); }
+        assert_eq!(head.progress(), Duration::from_millis(200));
+        assert!(head.buffering());
+        tx.send(140).unwrap();
+        wait_for(160);
+        for _ in 0..160 { assert_eq!(source.next(), Some(1.0)); }
+        assert!(!head.buffering());
+        for _ in 0..2 { assert_eq!(source.next(), Some(0.0)); }
+        tx.send(10).unwrap();
+        drop(tx);
+        let end = Instant::now() + Duration::from_secs(2);
+        while !head.shared.finished.load(Ordering::Acquire) && Instant::now() < end { std::thread::yield_now(); }
+        for _ in 0..10 { assert_eq!(source.next(), Some(1.0)); }
+        assert_eq!(source.next(), None);
+        assert_eq!(head.progress(), Duration::from_millis(370));
+    }
+
+    #[test]
+    fn latest_async_seek_wins_without_counting_skipped_samples() {
+        let mut source = Prefetched::new(counting(100_000), 1, 1000, None);
+        let head = source.playhead();
+        pull(&mut source);
+        head.seek(Duration::from_secs(40));
+        head.seek(Duration::from_secs(7));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            assert!(Instant::now() < deadline);
+            match source.next() {
+                Some(0.0) => std::thread::yield_now(),
+                sample => { assert_eq!(sample, Some(7000.0)); break; }
+            }
+        }
+        assert_eq!(head.progress(), Duration::from_millis(2));
     }
 
     #[test]

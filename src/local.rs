@@ -39,9 +39,13 @@ pub(crate) fn saved_folders() -> Vec<PathBuf> {
 impl NabyTune {
     /// Reads the folders again (in the background): new files show, gone ones go.
     pub(crate) fn scan_local(&mut self, cx: &mut Context<Self>) {
+        self.scan_revision = self.scan_revision.wrapping_add(1);
+        let revision = self.scan_revision;
         let folders = self.local_folders.clone();
         if folders.is_empty() {
             self.local_tracks.clear();
+            self.update_local_results();
+            self.local_scanning = false;
             cx.notify();
             return;
         }
@@ -51,8 +55,10 @@ impl NabyTune {
         cx.spawn(async move |this, cx| {
             let found = cx.background_executor().spawn(async move { local_files::scan(&folders, &index) }).await;
             let _ = this.update(cx, |app, cx| {
+                if app.scan_revision != revision { return; }
                 app.local_scanning = false;
                 app.local_tracks = found;
+                app.update_local_results();
                 cx.notify();
             });
         })
@@ -93,10 +99,8 @@ impl NabyTune {
     /// A file's cover, for its row (read from the file, in the background).
     pub(crate) fn fetch_local_art(&mut self, track: &Track, cx: &mut Context<Self>) {
         let key = track.video_id.clone();
-        if self.art.contains_key(&key) || !self.art_pending.insert(key.clone()) {
-            return;
-        }
         let Some(path) = local_files::path_of(&key) else { return };
+        if !self.want_art(&key) { return; }
         cx.spawn(async move |this, cx| {
             let art = cx
                 .background_executor()
@@ -107,6 +111,8 @@ impl NabyTune {
                 if let Some(art) = art {
                     app.keep_art(key, art);
                     cx.notify();
+                } else {
+                    app.art_failed.insert(key, std::time::Instant::now());
                 }
             });
         })
@@ -122,10 +128,6 @@ impl NabyTune {
     pub(crate) fn local_section(&mut self, cx: &mut Context<Self>) -> gpui::Div {
         let count = self.local_tracks.len();
         let shown = if self.local_show_all { count } else { count.min(SHOWN) };
-        let tracks: Vec<Track> = self.local_tracks.iter().take(shown).map(track_of).collect();
-        for t in &tracks {
-            self.fetch_local_art(t, cx);
-        }
         let pill = |id: (&'static str, usize), glyph: &'static str, label: SharedString| {
             div()
                 .id(id)
@@ -136,12 +138,12 @@ impl NabyTune {
                 .gap_2()
                 .rounded_full()
                 .cursor_pointer()
-                .text_size(px(12.0))
+                .text_size(crate::controls::text(12.0))
                 .bg(rgba(SUBTLE_STRONG))
                 .border_1()
                 .border_color(rgba(STROKE))
                 .hover(|s| s.bg(rgba(0xffffff26)))
-                .child(div().font_family(ICONS).text_size(px(11.0)).child(glyph))
+                .child(div().font_family(ICONS).text_size(crate::controls::text(11.0)).child(glyph))
                 .child(label)
         };
         let mut folders = div().flex().flex_wrap().gap_2();
@@ -163,10 +165,7 @@ impl NabyTune {
             (false, 0, false) => t("No music found in these folders").into(),
             (false, n, false) => songs(n).into(),
         };
-        let mut list = div().flex().flex_col().mx(px(-12.0));
-        for (i, track) in tracks.iter().enumerate() {
-            list = list.child(self.row(Source::Local, i, track, true, cx));
-        }
+        let list = self.virtual_songs(Source::Local, shown, cx).flex_none().h(px((shown as f32 * 56.0).min(448.0)));
         div()
             .flex()
             .flex_col()
@@ -176,11 +175,14 @@ impl NabyTune {
                     .flex()
                     .items_end()
                     .gap_3()
+                    .flex_wrap()
                     .child(Self::heading(t("On this PC"), 20.0))
-                    .child(div().pb(px(3.0)).text_size(px(12.0)).text_color(rgba(SECONDARY)).child(status)),
+                    .when(count > 0, |d| d.child(crate::library_page::button("search-local", "\u{E721}", t("Search on this PC"), false)
+                        .on_click(cx.listener(|app, _, window, cx| app.focus_local_search(window, cx)))))
+                    .child(div().pb(px(3.0)).text_size(crate::controls::text(12.0)).text_color(rgba(SECONDARY)).child(status)),
             )
             .child(folders)
-            .when(!tracks.is_empty(), |d| d.child(list))
+            .when(shown > 0, |d| d.child(list))
             .when(count > SHOWN, |d| {
                 let all = self.local_show_all;
                 d.child(
@@ -193,7 +195,7 @@ impl NabyTune {
                         .justify_center()
                         .rounded(px(8.0))
                         .cursor_pointer()
-                        .text_size(px(13.0))
+                        .text_size(crate::controls::text(13.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .bg(rgba(SUBTLE))
                         .hover(|s| s.bg(rgba(SUBTLE_STRONG)))

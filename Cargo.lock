@@ -4310,7 +4310,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "nabytune-gpui-proto"
+name = "nabytune"
 version = "0.3.0"
 dependencies = [
  "anyhow",
@@ -4335,6 +4335,7 @@ dependencies = [
  "unicode-normalization",
  "unicode-script",
  "wana_kana",
+ "windows-capture",
  "windows-sys 0.59.0",
  "wry",
 ]

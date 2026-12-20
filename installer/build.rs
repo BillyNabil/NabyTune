@@ -124,7 +124,7 @@ fn main() {
     let manifest = out.join("setup.manifest");
     fs::write(&manifest, MANIFEST).unwrap();
     let nums: Vec<u16> = version
-        .split(|c: char| c == '.' || c == '-' || c == '+')
+        .split(['.', '-', '+'])
         .take(3)
         .map(|p| p.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().unwrap_or(0))
         .collect();

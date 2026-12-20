@@ -3,13 +3,30 @@
 //!
 //! - A visitor ID first. Without one VISIONOS answers "Sign in to confirm you're not a bot".
 //! - No `adPlaybackContext`: with it, googlevideo cuts streams off after ~1.3 MB.
-//! - googlevideo refuses a request without a range, so the file comes down in 1 MB ranges.
+//! - googlevideo requires byte ranges. Playback requests them only as the decoder reads.
 
 use std::sync::Mutex;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context as _, Result};
 use serde_json::{json, Value};
+
+/// Boundary between opaque local library keys and identifiers sent over the network.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VideoId<'a>(&'a str);
+
+impl<'a> VideoId<'a> {
+    pub fn parse(raw: &'a str) -> Option<Self> {
+        (raw.len() == 11 && raw.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))).then_some(Self(raw))
+    }
+
+    pub fn get(self) -> &'a str { self.0 }
+}
+
+fn require_id(id: &str) -> Result<()> {
+    anyhow::ensure!(VideoId::parse(id).is_some(), "This song has no YouTube Music ID");
+    Ok(())
+}
 
 const VISIONOS_UA: &str =
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
@@ -79,7 +96,7 @@ fn list_items<'a>(v: &'a Value, out: &mut Vec<&'a Value>) {
 }
 
 /// A playlist, album or mix on a Home shelf.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Card {
     pub title: String,
     pub subtitle: String,
@@ -110,12 +127,14 @@ fn last_thumbnail(v: &Value) -> Option<String> {
 fn song(item: &Value, card: Option<&Card>) -> Option<SearchItem> {
     let video_id = item["playlistItemData"]["videoId"]
         .as_str()
+        .or_else(|| item["navigationEndpoint"]["watchEndpoint"]["videoId"].as_str())
         .or_else(|| {
             item["overlay"]["musicItemThumbnailOverlayRenderer"]["content"]["musicPlayButtonRenderer"]["playNavigationEndpoint"]
                 ["watchEndpoint"]["videoId"]
                 .as_str()
         })?
         .to_string();
+    VideoId::parse(&video_id)?;
     let column = |i: usize| runs(&item["flexColumns"][i]["musicResponsiveListItemFlexColumnRenderer"]["text"]);
     let title = column(0);
     if title.is_empty() {
@@ -129,8 +148,17 @@ fn song(item: &Value, card: Option<&Card>) -> Option<SearchItem> {
         .filter(|p| is_clock(p))
         .cloned()
         .or_else(|| Some(runs(&item["fixedColumns"][0]["musicResponsiveListItemFixedColumnRenderer"]["text"])).filter(is_clock));
-    let named: Vec<&String> = parts.iter().filter(|p| !is_clock(p)).collect();
-    let artist = named.first().map(|s| s.to_string()).or_else(|| card.map(|c| card_artist(&c.subtitle))).unwrap_or_default();
+    let named: Vec<&String> = parts
+        .iter()
+        .filter(|p| !is_clock(p))
+        .enumerate()
+        .filter_map(|(i, p)| (!(i == 0 && parts.len() > 1 && matches!(p.as_str(), "Song" | "Video" | "Lagu" | "Single"))).then_some(p))
+        .collect();
+    let artist = named
+        .first()
+        .map(|s| s.to_string())
+        .or_else(|| card.map(|c| card_artist(&c.subtitle)))
+        .unwrap_or_default();
     Some(SearchItem {
         video_id,
         title,
@@ -165,7 +193,7 @@ fn shelf_item(item: &Value) -> Option<ShelfItem> {
         .map(str::to_string)
         // A mix opens as a watch playlist; its page is the same id behind "VL".
         .or_else(|| nav["watchPlaylistEndpoint"]["playlistId"].as_str().map(|id| format!("VL{id}")));
-    let video_id = nav["watchEndpoint"]["videoId"].as_str().map(str::to_string);
+    let video_id = nav["watchEndpoint"]["videoId"].as_str().and_then(VideoId::parse).map(|id| id.get().to_string());
     if browse_id.is_none() && video_id.is_none() {
         return None;
     }
@@ -257,7 +285,7 @@ fn panel_track(item: &Value) -> Option<SearchItem> {
     } else {
         &item["playlistPanelVideoWrapperRenderer"]["primaryRenderer"]["playlistPanelVideoRenderer"]
     };
-    let id = p["videoId"].as_str()?;
+    let id = VideoId::parse(p["videoId"].as_str()?)?.get();
     // "Artist • Album • Year" for a song; "Artist • 885M views • 6.4M likes" for a video.
     let byline = runs(&p["longBylineText"]);
     let parts: Vec<&str> = byline.split(" • ").collect();
@@ -367,7 +395,7 @@ fn any_card(card: &Value) -> Option<Card> {
         .as_str()
         .map(str::to_string)
         .or_else(|| nav["watchPlaylistEndpoint"]["playlistId"].as_str().map(|id| format!("VL{id}")));
-    let video_id = nav["watchEndpoint"]["videoId"].as_str().map(str::to_string);
+    let video_id = nav["watchEndpoint"]["videoId"].as_str().and_then(VideoId::parse).map(|id| id.get().to_string());
     if browse_id.is_none() && video_id.is_none() {
         return None;
     }
@@ -389,9 +417,11 @@ pub fn is_artist(card: &Card) -> bool {
 }
 
 /// One audio stream of one track.
+#[derive(Clone)]
 pub struct Stream {
     pub url: String,
     pub content_length: u64,
+    pub bitrate: Option<u64>,
     pub length: Duration,
     /// How much louder than YouTube's reference the track is; NabyTune turns it down by as much.
     pub loudness_db: f32,
@@ -437,7 +467,7 @@ fn next_page_token(list: &Value) -> Option<String> {
 
 /// A saved mix's playlist id, from its browse id ("VLRD…" → "RD…"): mixes are radios, with
 /// no page of their own to list.
-fn mix_id(browse_id: &str) -> Option<&str> {
+pub(crate) fn mix_id(browse_id: &str) -> Option<&str> {
     let id = browse_id.strip_prefix("VL").unwrap_or(browse_id);
     id.starts_with("RD").then_some(id)
 }
@@ -465,6 +495,78 @@ fn find_all<'a>(v: &'a Value, key: &str, out: &mut Vec<&'a Value>) {
     }
 }
 
+fn lyrics_tab(page: &Value) -> Option<&str> {
+    let mut ids = Vec::new();
+    find_all(page, "browseId", &mut ids);
+    ids.into_iter()
+        .filter_map(Value::as_str)
+        .find(|id| id.starts_with("MPLYt") && id.len() > 5 && id.len() <= 1024)
+}
+
+fn lyrics_on_page(page: &Value, secs: u64) -> Option<crate::lyrics::Found> {
+    use crate::lyrics::{candidate, Line};
+    let mut groups = Vec::new();
+    find_all(page, "timedLyricsData", &mut groups);
+    for rows in groups.into_iter().filter_map(Value::as_array) {
+        let mut lines = Vec::new();
+        let mut complete = true;
+        for row in rows.iter().take(10001) {
+            let Some(text) = row["lyricLine"].as_str() else { continue };
+            let ms = &row["cueRange"]["startTimeMilliseconds"];
+            let stamp = ms.as_u64().or_else(|| ms.as_str()?.parse().ok()).filter(|n| *n <= 86_400_000);
+            if stamp.is_none() && !text.trim().is_empty() {
+                complete = false;
+            }
+            lines.push(Line::new(Duration::from_millis(stamp.unwrap_or(0)), text.trim().to_owned()));
+        }
+        if !complete {
+            for line in &mut lines {
+                line.at = Duration::ZERO;
+            }
+        }
+        if let Some(hit) = candidate("YouTube Music", lines, None, secs) {
+            return Some(hit);
+        }
+    }
+    let mut shelves = Vec::new();
+    find_all(page, "musicDescriptionShelfRenderer", &mut shelves);
+    // A new banner or a source credit can precede the actual text.
+    shelves
+        .into_iter()
+        .filter_map(|shelf| {
+            let desc = &shelf["description"];
+            let body = desc["simpleText"].as_str().map(str::to_owned).unwrap_or_else(|| runs(desc));
+            let lines = body
+                .lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .take(10001)
+                .map(|s| Line::new(Duration::ZERO, s.to_owned()))
+                .collect();
+            candidate("YouTube Music", lines, None, secs)
+        })
+        .max_by_key(|hit| hit.lines.len())
+}
+
+#[test]
+fn lyrics_ignore_unrelated_metadata_and_accept_both_tab_layouts() {
+    let next = json!({"text":"MPLYtfake","tabs":[{"browseId":"VLnotlyrics"},{"endpoint":{"browseId":"MPLYtactual"}}]});
+    assert_eq!(lyrics_tab(&next), Some("MPLYtactual"));
+    let plain = json!({"sections":[{"other":true},{"musicDescriptionShelfRenderer":{"description":{"simpleText":"One\nTwo\nThree"}}}]});
+    let hit = lyrics_on_page(&plain, 60).unwrap();
+    assert!(!hit.synced);
+    assert_eq!(hit.lines.len(), 3);
+    let mut page = json!({"lyricsData":{"timedLyricsData":[{"lyricLine":"One","cueRange":{"startTimeMilliseconds":"5000"}},
+        {"lyricLine":"Two","cueRange":{"startTimeMilliseconds":35000}}]}});
+    let hit = lyrics_on_page(&page, 60).unwrap();
+    assert!(hit.synced);
+    assert_eq!(hit.lines[1].at, Duration::from_secs(35));
+    page["lyricsData"]["timedLyricsData"][1]["cueRange"] = Value::Null;
+    let hit = lyrics_on_page(&page, 60).unwrap();
+    assert!(!hit.synced);
+    assert_eq!(hit.lines[0].text, "One");
+}
+
 fn suggestion_queries(response: &Value, input: &str) -> Vec<String> {
     let mut rows = Vec::new();
     find_all(response, "searchSuggestionRenderer", &mut rows);
@@ -478,6 +580,25 @@ fn suggestion_queries(response: &Value, input: &str) -> Vec<String> {
         })
         .take(6)
         .collect()
+}
+
+fn quick_results(tracks: &Value, artists: &Value) -> (Vec<SearchItem>, Vec<Card>) {
+    let mut rows = vec![];
+    list_items(tracks, &mut rows);
+    let mut seen = std::collections::HashSet::new();
+    let songs = rows
+        .into_iter()
+        .filter_map(|row| song(row, None))
+        .filter(|track| seen.insert(track.video_id.clone()))
+        .take(5)
+        .collect();
+    seen.clear();
+    let artists = search_cards_from(artists, "UC")
+        .into_iter()
+        .filter(|c| seen.insert(c.title.to_lowercase()))
+        .take(2)
+        .collect();
+    (songs, artists)
 }
 
 impl YouTube {
@@ -497,6 +618,25 @@ impl YouTube {
                 "context": { "client": { "clientName": "WEB_REMIX", "clientVersion": WEB_REMIX_VERSION, "hl": language } },
                 "input": query,
             }))
+    }
+
+    /// Anonymous, debounced quick results. Typing does not use an account cookie.
+    pub fn quick_search(&self, query: &str) -> Result<(Vec<SearchItem>, Vec<Card>)> {
+        let page = |params: &str| -> Result<Value> {
+            Ok(self.http.post("https://music.youtube.com/youtubei/v1/search?prettyPrint=false")
+                .header("origin","https://music.youtube.com")
+                .timeout(Duration::from_secs(4))
+                .json(&json!({"context":{"client":{"clientName":"WEB_REMIX","clientVersion":WEB_REMIX_VERSION,"hl":"en"}}, "query":query, "params":params}))
+                .send()?.error_for_status()?.json()?)
+        };
+        let (tracks, artists) = std::thread::scope(|s| {
+            let artists = s.spawn(|| page("EgWKAQIgAWoKEAkQBRAKEAMQBA%3D%3D"));
+            (page("EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D"), artists.join().ok().and_then(Result::ok))
+        });
+        if tracks.is_err() && artists.is_none() {
+            bail!("Could not reach the catalog");
+        }
+        Ok(quick_results(&tracks.unwrap_or_default(), &artists.unwrap_or_default()))
     }
 
     pub fn search_suggestions(&self, query: &str, language: &str) -> Result<Vec<String>> {
@@ -527,6 +667,7 @@ impl YouTube {
     /// A song's audio stream. YouTube's player answers differently by client: a video one
     /// client is told is "not available" another can often play, so each is tried in turn.
     pub fn resolve(&self, video_id: &str) -> Result<Stream> {
+        require_id(video_id)?;
         let visitor = self.visitor_data()?;
         let mut failed = Vec::new();
         // NABYTUNE_PROTO_PLAYER=<client name>: only that client, to try one on its own.
@@ -572,10 +713,12 @@ impl YouTube {
             .find_map(|itag| formats.iter().find(|f| f["itag"] == *itag && f["url"].is_string()))
             .context("no AAC audio stream with a plain URL")?;
         let content_length = format["contentLength"].as_str().and_then(|s| s.parse().ok()).context("no contentLength")?;
+        anyhow::ensure!(content_length > 0 && content_length <= i64::MAX as u64, "invalid stream length");
         let length = player["videoDetails"]["lengthSeconds"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0);
         Ok(Stream {
             url: format["url"].as_str().unwrap().to_string(),
             content_length,
+            bitrate: format["averageBitrate"].as_u64().or_else(|| format["bitrate"].as_u64()).filter(|n| *n > 0),
             length: Duration::from_secs(length),
             loudness_db: player["playerConfig"]["audioConfig"]["loudnessDb"].as_f64().unwrap_or(0.0) as f32,
             user_agent: client.user_agent,
@@ -604,6 +747,20 @@ impl YouTube {
         Ok(items.into_iter().filter_map(|item| song(item, None)).collect())
     }
 
+    /// Search Music's browseable rows and two-column cards. Keep artists,
+    /// albums and playlists distinct from playable results.
+    pub fn search_cards(&self, query: &str, prefix: &str) -> Result<Vec<Card>> {
+        let params = match prefix {
+            "UC" => "EgWKAQIgAWoKEAkQBRAKEAMQBA%3D%3D",
+            "MPRE" => "EgWKAQIYAWoKEAkQBRAKEAMQBA%3D%3D",
+            "VL" => "EgWKAQIoAWoKEAkQBRAKEAMQBA%3D%3D",
+            "" => "",
+            _ => return Ok(vec![]),
+        };
+        let page = self.music("search", if params.is_empty() { json!({"query":query}) } else { json!({"query": query, "params": params}) })?;
+        Ok(search_cards_from(&page, prefix))
+    }
+
     /// The HTTP client, for other services (lossless addons) to share its connections.
     pub fn client(&self) -> reqwest::blocking::Client {
         self.http.clone()
@@ -629,6 +786,10 @@ impl YouTube {
 
     /// A WEB_REMIX call to `endpoint`, signed as the account when one is signed in.
     fn music(&self, endpoint: &str, body: Value) -> Result<Value> {
+        self.music_with_timeout(endpoint, body, None)
+    }
+
+    fn music_with_timeout(&self, endpoint: &str, body: Value, limit: Option<Duration>) -> Result<Value> {
         let mut request = json!({
             "context": { "client": { "clientName": "WEB_REMIX", "clientVersion": WEB_REMIX_VERSION, "hl": "en", "gl": "ID" } },
         });
@@ -648,11 +809,19 @@ impl YouTube {
                 post = post.header("authorization", auth);
             }
         }
+        if let Some(budget) = limit {
+            post = post.timeout(budget);
+        }
         let response = post.json(&request).send()?;
         if matches!(response.status().as_u16(), 401 | 403) && self.signed_in() {
             bail!("YouTube Music turned the sign-in away: sign in again in Settings");
         }
-        Ok(response.error_for_status()?.json()?)
+        let response = response.error_for_status()?;
+        if limit.is_some() {
+            let text = crate::lyrics::read_response(response).context("Invalid lyrics page")?;
+            return Ok(serde_json::from_str(&text)?);
+        }
+        Ok(response.json()?)
     }
 
     fn browse(&self, body: Value) -> Result<Value> {
@@ -694,6 +863,7 @@ impl YouTube {
 
     /// Adds a song to one of the account's playlists (`playlist_id` with or without "VL").
     pub fn add_to_playlist(&self, playlist_id: &str, video_id: &str) -> Result<()> {
+        require_id(video_id)?;
         let id = playlist_id.trim_start_matches("VL");
         let done = self.music(
             "browse/edit_playlist",
@@ -708,15 +878,29 @@ impl YouTube {
     /// then more after a continuation token each, as YouTube Music's own page loads them on
     /// scrolling down.
     pub fn home(&self) -> Result<Vec<Shelf>> {
+        self.home_sections(None, false)
+    }
+
+    /// A manual shelf refresh can stop as soon as its carousel arrives.
+    pub fn home_sections(&self, target: Option<&str>, keep_existing: bool) -> Result<Vec<Shelf>> {
         let first = self.browse(json!({ "browseId": "FEmusic_home" }))?;
         let mut token = next_page_token(&first);
         let mut pages = vec![first];
         let mut seen = std::collections::HashSet::new();
         while let Some(t) = token.take() {
+            if let Some(title) = target {
+                let mut renderers = Vec::new();
+                find_all(pages.last().unwrap(), "musicCarouselShelfRenderer", &mut renderers);
+                if renderers.iter().any(|s| runs(&s["header"]["musicCarouselShelfBasicHeaderRenderer"]["title"]) == title) { break; }
+            }
             if pages.len() >= HOME_PAGES || !seen.insert(t.clone()) {
                 break;
             }
-            let Ok(page) = self.browse(json!({ "continuation": t })) else { break };
+            let page = match self.browse(json!({ "continuation": t })) {
+                Ok(page) => page,
+                Err(e) if keep_existing => return Err(e),
+                Err(_) => break,
+            };
             token = next_page_token(&page);
             pages.push(page);
         }
@@ -739,6 +923,10 @@ impl YouTube {
                 }
             }
         }
+        if target.is_some() {
+            return Ok(shelves);
+        }
+        anyhow::ensure!(!shelves.is_empty(), "No playable home shelves");
         // The newest albums, from YouTube Music's own "new releases" page. Optional: Home stands without it.
         if let Ok(releases) = self.browse(json!({ "browseId": "FEmusic_new_releases_albums" })) {
             let items: Vec<ShelfItem> = releases["contents"]["singleColumnBrowseResultsRenderer"]["tabs"][0]["tabRenderer"]["content"]
@@ -792,6 +980,7 @@ impl YouTube {
 
     /// The songs of a playlist or an album page, every page of them. Album tracks carry no
     /// artwork or artist of their own; the card's stand in.
+    #[allow(dead_code)] // CLI example for browsing playlists.
     pub fn tracks(&self, browse_id: &str, card: &Card) -> Result<Vec<SearchItem>> {
         if let Some(mix) = mix_id(browse_id) {
             return self.mix(mix, &card.title);
@@ -804,6 +993,7 @@ impl YouTube {
 
     /// Likes, dislikes or clears a song's rating on the account.
     pub fn rate(&self, video_id: &str, rating: Rating) -> Result<()> {
+        require_id(video_id)?;
         let endpoint = match rating {
             Rating::Like => "like/like",
             Rating::Dislike => "like/dislike",
@@ -819,12 +1009,16 @@ impl YouTube {
         let card = Card { title: "Liked music".into(), subtitle: String::new(), thumbnail: None, browse_id: Some("VLLM".into()), video_id: None };
         let page = self.browse(json!({ "browseId": "VLLM" }))?;
         let (pages, complete) = self.all_list_pages(page);
-        Ok((Self::songs_of(&pages, Some(&card)), complete))
+        let songs = Self::songs_of(&pages, Some(&card));
+        let complete = complete && likes_are_complete(&pages, songs.len());
+        anyhow::ensure!(!songs.is_empty() || complete, "Could not verify the liked songs list");
+        Ok((songs, complete))
     }
 
     /// Where a song's artist and album pages are: (artist, album) browse ids, as its row on
     /// YouTube Music links them.
     pub fn song_links(&self, video_id: &str) -> Result<(Option<String>, Option<String>)> {
+        require_id(video_id)?;
         let next = self.music("next", json!({ "videoId": video_id, "isAudioOnly": true }))?;
         let mut panels = Vec::new();
         find_all(&next, "playlistPanelVideoRenderer", &mut panels);
@@ -1010,6 +1204,8 @@ impl YouTube {
     /// `video_id` the song, which then comes first), an artist's (`ArtistPage::radio` or
     /// `shuffle`, no `video_id` needed), or a chip's `playlist_id` and `params`.
     pub fn radio_start(&self, video_id: Option<&str>, playlist_id: &str, params: Option<&str>) -> Result<RadioPage> {
+        if let Some(id) = video_id { require_id(id)?; }
+        anyhow::ensure!(!playlist_id.contains("file:"), "Local radio is unavailable");
         let mut body = json!({ "playlistId": playlist_id, "isAudioOnly": true, "enablePersistentPlaylistPanel": true });
         if let Some(id) = video_id {
             body["videoId"] = json!(id);
@@ -1098,43 +1294,45 @@ impl YouTube {
 
     /// Every version of a track's lyrics there is, best first: synced from the lyric
     /// providers, then YouTube Music's own text. All asked at once.
-    pub fn lyrics(&self, video_id: &str, title: &str, artist: &str, length: Duration) -> Vec<crate::lyrics::Found> {
-        let (mut found, plain) = std::thread::scope(|s| {
-            let plain = s.spawn(|| self.plain_lyrics(video_id).ok().flatten());
-            (crate::lyrics::fetch(&self.http, title, artist, length), plain.join().ok().flatten())
+    pub fn lyrics_status(&self, video_id: &str, title: &str, artist: &str, length: Duration) -> (Vec<crate::lyrics::Found>, bool) {
+        let ((mut found, failed), plain) = std::thread::scope(|s| {
+            let plain = s.spawn(|| self.song_lyrics(video_id, length.as_secs()));
+            (
+                crate::lyrics::fetch_status(&self.http, title, artist, length),
+                plain.join().ok().and_then(Result::ok),
+            )
         });
-        found.extend(plain);
-        found
+        let unreachable = failed && plain.is_none();
+        found.extend(plain.flatten());
+        crate::lyrics::matching::rank(&mut found, length.as_secs());
+        (found, unreachable)
     }
 
-    /// The "Lyrics" tab of the song on YouTube Music: whole text, no timings.
-    fn plain_lyrics(&self, video_id: &str) -> Result<Option<crate::lyrics::Found>> {
-        let next: Value = self
+    /// Browse just the song's lyrics tab. A slow page must not hold up all
+    /// timed candidates for two full application-wide HTTP timeouts.
+    fn song_lyrics(&self, video_id: &str, secs: u64) -> Result<Option<crate::lyrics::Found>> {
+        require_id(video_id)?;
+        let start = std::time::Instant::now();
+        let response = self
             .http
             .post("https://music.youtube.com/youtubei/v1/next?prettyPrint=false")
             .header("origin", "https://music.youtube.com")
+            .timeout(Duration::from_millis(2600))
             .json(&json!({
-                "context": { "client": { "clientName": "WEB_REMIX", "clientVersion": WEB_REMIX_VERSION, "hl": "en", "gl": "ID" } },
-                "videoId": video_id,
+                "context":{"client":{"clientName":"WEB_REMIX","clientVersion":WEB_REMIX_VERSION,"hl":"en","gl":"ID"}},
+                "videoId":video_id
             }))
             .send()?
-            .error_for_status()?
-            .json()?;
-        // The lyrics tab's page id starts "MPLYt".
-        let text = next.to_string();
-        let Some(at) = text.find("\"MPLYt") else { return Ok(None) };
-        let browse_id: String = text[at + 1..].chars().take_while(|c| *c != '"').collect();
-        let page = self.browse(json!({ "browseId": browse_id }))?;
-        let body = runs(&page["contents"]["sectionListRenderer"]["contents"][0]["musicDescriptionShelfRenderer"]["description"]);
-        let lines: Vec<crate::lyrics::Line> = body
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .map(|l| crate::lyrics::Line::new(Duration::ZERO, l.to_string()))
-            .collect();
-        Ok((!lines.is_empty()).then_some(crate::lyrics::Found { lines, synced: false, source: "YouTube Music", length: None }))
+            .error_for_status()?;
+        let body = crate::lyrics::read_response(response).context("Invalid song page")?;
+        let next: Value = serde_json::from_str(&body)?;
+        let Some(id) = lyrics_tab(&next) else { return Ok(None) };
+        let budget = Duration::from_secs(5)
+            .saturating_sub(start.elapsed())
+            .max(Duration::from_millis(100));
+        let page = self.music_with_timeout("browse", json!({"browseId":id}), Some(budget))?;
+        Ok(lyrics_on_page(&page, secs))
     }
-
 
     /// An image, decoded.
     /// A song's cover, as large as there is: an album's at 800 px, or for a music video its
@@ -1158,28 +1356,96 @@ impl YouTube {
         Ok(image::load_from_memory(&bytes)?.to_rgba8())
     }
 
-    /// The whole stream, in 1 MB ranges.
+    /// For the command-line examples. Playback normally uses Stream::range.
+    #[allow(dead_code)]
     pub fn download(&self, stream: &Stream) -> Result<Vec<u8>> {
-        let mut bytes = Vec::with_capacity(stream.content_length as usize);
-        let mut start = 0;
-        while start < stream.content_length {
-            let end = (start + CHUNK).min(stream.content_length) - 1;
-            let chunk = self
-                .http
-                .get(format!("{}&range={start}-{end}", stream.url))
-                .header("user-agent", stream.user_agent)
-                .send()?
-                .error_for_status()
-                .with_context(|| format!("googlevideo refused bytes {start}-{end}"))?
-                .bytes()?;
-            if chunk.is_empty() {
-                bail!("googlevideo sent nothing for bytes {start}-{end}");
+        stream.download(&self.http, &std::sync::atomic::AtomicBool::new(false))
+    }
+}
+
+impl Stream {
+    pub fn quality(&self) -> String {
+        match self.bitrate {
+            Some(n) => format!("AAC {} kbps", n.saturating_add(500) / 1000),
+            None => "AAC".into(),
+        }
+    }
+
+    /// A precise inclusive range. Accept YouTube's query protocol (often HTTP
+    /// 200) and standard HTTP ranges. Never concatenate a duplicate or short
+    /// response as though it came from another offset. Strip signed URLs from errors.
+    pub fn range(&self, http: &reqwest::blocking::Client, start: u64, end: u64, cancel: &std::sync::atomic::AtomicBool) -> Result<Vec<u8>> {
+        anyhow::ensure!(start <= end && end < self.content_length && end - start < CHUNK, "invalid byte range");
+        let count = end - start + 1;
+        let request = |query: bool| -> Result<Vec<u8>> {
+            let range = format!("{start}-{end}");
+            let request = if query {
+                let separator = if self.url.contains('?') { '&' } else { '?' };
+                http.get(format!("{}{separator}range={range}", self.url))
+            } else {
+                http.get(&self.url).header("range", format!("bytes={range}"))
+            };
+            let response = request.header("user-agent", self.user_agent).timeout(Duration::from_secs(12))
+                .send().and_then(|r| r.error_for_status()).map_err(reqwest::Error::without_url)?;
+            if let Some(header) = response.headers().get("content-range") {
+                let expected = format!("bytes {range}/{}", self.content_length);
+                anyhow::ensure!(header.to_str().ok() == Some(expected.as_str()), "unexpected byte range");
+            } else {
+                anyhow::ensure!(query || start == 0, "range request ignored");
             }
-            start += chunk.len() as u64;
-            bytes.extend_from_slice(&chunk);
+            read_audio(response, count, cancel)
+        };
+        check_cancelled(cancel)?;
+        request(true).or_else(|_| {
+            check_cancelled(cancel)?;
+            request(false)
+        })
+    }
+
+    /// A bounded fallback for containers that cannot be probed progressively.
+    pub fn download(&self, http: &reqwest::blocking::Client, cancel: &std::sync::atomic::AtomicBool) -> Result<Vec<u8>> {
+        anyhow::ensure!((1..=32 * CHUNK).contains(&self.content_length), "stream too large for buffered fallback");
+        let mut bytes = Vec::new();
+        while (bytes.len() as u64) < self.content_length {
+            let start = bytes.len() as u64;
+            let end = (start + CHUNK).min(self.content_length) - 1;
+            match self.range(http, start, end, cancel) {
+                Ok(chunk) => bytes.extend_from_slice(&chunk),
+                Err(_) if start == 0 => {
+                    // A server ignoring Range may still provide the whole object.
+                    check_cancelled(cancel)?;
+                    let response = http.get(&self.url).header("user-agent", self.user_agent)
+                        .send().and_then(|r| r.error_for_status()).map_err(reqwest::Error::without_url)?;
+                    return read_audio(response, self.content_length, cancel);
+                }
+                Err(e) => return Err(e),
+            }
         }
         Ok(bytes)
     }
+}
+
+fn check_cancelled(cancel: &std::sync::atomic::AtomicBool) -> Result<()> {
+    anyhow::ensure!(!cancel.load(std::sync::atomic::Ordering::Acquire), "playback cancelled");
+    Ok(())
+}
+
+fn read_audio(mut response: reqwest::blocking::Response, count: u64, cancel: &std::sync::atomic::AtomicBool) -> Result<Vec<u8>> {
+    use std::io::Read;
+    anyhow::ensure!(response.content_length().is_none_or(|n| n == count), "incorrect audio length");
+    let mut bytes = Vec::new();
+    let mut block = [0_u8; 16 * 1024];
+    loop {
+        check_cancelled(cancel)?;
+        let n = response.read(&mut block)?;
+        if n == 0 {
+            break;
+        }
+        anyhow::ensure!((bytes.len() + n) as u64 <= count, "oversized audio response");
+        bytes.extend_from_slice(&block[..n]);
+    }
+    anyhow::ensure!(bytes.len() as u64 == count, "incomplete audio response");
+    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -1205,4 +1471,143 @@ mod suggestion_tests {
         );
         assert!(suggestion_queries(&Value::Null, "crazy").is_empty());
     }
+}
+
+/// An absent renderer or a dropped row isn't proof of a removed like.
+fn likes_are_complete(pages: &[Value], count: usize) -> bool {
+    let mut rows = 0;
+    for (i, page) in pages.iter().enumerate() {
+        let mut lists = Vec::new();
+        if i == 0 {
+            find_all(page, "musicPlaylistShelfRenderer", &mut lists);
+        } else {
+            find_all(page, "musicPlaylistShelfContinuation", &mut lists);
+            find_all(page, "appendContinuationItemsAction", &mut lists);
+        }
+        // A new list/row format or an incomplete continuation can still add
+        // parsed songs, but is never authoritative for removing existing likes.
+        let [list] = lists.as_slice() else { return false };
+        let Some(contents) = list["contents"].as_array().or_else(|| list["continuationItems"].as_array()) else { return false };
+        let more = i + 1 < pages.len();
+        if next_page_token(list).is_some_and(|t| !t.is_empty()) != more { return false; }
+        if !more && list.get("continuations").is_some_and(|v| v.as_array().is_none_or(|a| !a.is_empty())) {
+            return false;
+        }
+        let before = rows;
+        for (n, row) in contents.iter().enumerate() {
+            if row["musicResponsiveListItemRenderer"].is_object() {
+                rows += 1;
+            } else if !(more && n + 1 == contents.len() && row["continuationItemRenderer"].is_object()) {
+                return false;
+            }
+        }
+        if rows == before { return false; }
+    }
+    rows == count && count > 0
+}
+
+#[cfg(test)]
+mod safety_tests {
+    use super::*;
+    #[test]
+    fn ids_are_strict_before_network_calls() {
+        for bad in ["", "file:C:/a.mp3", "file:a.flac", "aaaaaaaaaa/", "123", "https://youtu.be/abc"] {
+            assert!(require_id(bad).is_err());
+        }
+        assert_eq!(VideoId::parse("Aa0-bb_cc22").unwrap().get(), "Aa0-bb_cc22");
+    }
+
+    #[test]
+    fn unknown_response_cannot_clear_hearts() {
+        assert!(!likes_are_complete(&[json!({})], 0));
+        let page = json!({"musicPlaylistShelfRenderer":{"contents":[{"musicResponsiveListItemRenderer":{}}]}});
+        assert!(!likes_are_complete(std::slice::from_ref(&page), 0));
+        assert!(likes_are_complete(std::slice::from_ref(&page), 1));
+        assert!(!likes_are_complete(&[page.clone(), json!({})], 1));
+        let mut partial = page;
+        let rows = partial["musicPlaylistShelfRenderer"]["contents"].as_array_mut().unwrap();
+        rows.push(json!({"futureMusicRow":{}}));
+        assert!(!likes_are_complete(std::slice::from_ref(&partial), 1));
+        partial["musicPlaylistShelfRenderer"]["contents"][1] = json!({
+            "continuationItemRenderer":{"continuationEndpoint":{"continuationCommand":{"token":"more"}}}
+        });
+        assert!(!likes_are_complete(std::slice::from_ref(&partial), 1));
+        let next = json!({"appendContinuationItemsAction":{"continuationItems":[{"musicResponsiveListItemRenderer":{}}]}});
+        assert!(likes_are_complete(&[partial.clone(), next.clone()], 2));
+        assert!(!likes_are_complete(&[partial, next], 1));
+    }
+}
+
+fn search_cards_from(page: &Value, prefix: &str) -> Vec<Card> {
+    let mut items = Vec::new();
+    list_items(page, &mut items);
+    let mut cards = Vec::new();
+    find_all(page, "musicTwoRowItemRenderer", &mut cards);
+    let mut heroes = Vec::new();
+    find_all(page, "musicCardShelfRenderer", &mut heroes);
+    let heroes = heroes.into_iter().filter_map(|hero| {
+        let title = &hero["title"];
+        let id = title["runs"][0]["navigationEndpoint"]["browseEndpoint"]["browseId"]
+            .as_str()
+            .or_else(|| hero["onTap"]["browseEndpoint"]["browseId"].as_str())?;
+        Some(Card {
+            title: runs(title),
+            subtitle: runs(&hero["subtitle"]),
+            thumbnail: last_thumbnail(&hero["thumbnail"]["musicThumbnailRenderer"]["thumbnail"]),
+            browse_id: Some(id.to_owned()),
+            video_id: None,
+        })
+    });
+    let mut seen = std::collections::HashSet::new();
+    let rows = items.into_iter().filter_map(|item| {
+        let id = item["navigationEndpoint"]["browseEndpoint"]["browseId"].as_str()?;
+        let column = |i: usize| runs(&item["flexColumns"][i]["musicResponsiveListItemFlexColumnRenderer"]["text"]);
+        Some(Card {
+            title: column(0),
+            subtitle: column(1),
+            video_id: None,
+            browse_id: Some(id.to_owned()),
+            thumbnail: last_thumbnail(&item["thumbnail"]["musicThumbnailRenderer"]["thumbnail"]),
+        })
+    });
+    heroes
+        .chain(rows)
+        .chain(cards.into_iter().filter_map(any_card))
+        .filter(|c| {
+            !c.title.is_empty()
+                && c.browse_id.as_ref().is_some_and(|id| {
+                    ["UC", "MPRE", "VL"].iter().any(|p| id.starts_with(p)) && id.starts_with(prefix) && seen.insert(id.clone())
+                })
+        })
+        .take(40)
+        .collect()
+}
+
+#[test]
+fn quick_catalog_only_contains_playable_songs_and_artist_links() {
+    let row = |id: &str| {
+        json!({"musicResponsiveListItemRenderer":{
+            "playlistItemData":{"videoId":id},
+            "flexColumns":[{"musicResponsiveListItemFlexColumnRenderer":{"text":{"runs":[{"text":"Magnetic"}]}}},
+                {"musicResponsiveListItemFlexColumnRenderer":{"text":{"runs":[{"text":"Song • ILLIT • Super Real Me • 2:41"}]}}}]
+        }})
+    };
+    let artist = json!({"musicCardShelfRenderer":{"title":{"runs":[{"text":"ILLIT","navigationEndpoint":{"browseEndpoint":{"browseId":"UCexample"}}}]}}});
+    let (songs, artists) = quick_results(&json!([row("a1_b2-c3d4e"), row("invalid"), row("a1_b2-c3d4e")]), &artist);
+    assert_eq!(songs.len(), 1);
+    assert_eq!(songs[0].artist, "ILLIT");
+    assert_eq!(songs[0].duration, "2:41");
+    assert_eq!(artists.len(), 1);
+    assert_eq!(artists[0].title, "ILLIT");
+}
+
+#[test]
+fn mixed_results_keep_only_distinct_music_pages() {
+    let row = |id: &str| json!({"musicResponsiveListItemRenderer":{
+        "navigationEndpoint":{"browseEndpoint":{"browseId":id}},
+        "flexColumns":[{"musicResponsiveListItemFlexColumnRenderer":{"text":{"runs":[{"text":"An artist"}]}}}]
+    }});
+    let page = json!([row("UC123"),row("MPREabc"),row("UC123"),row("VLabc"),row("MPSPno")]);
+    assert_eq!(search_cards_from(&page,"").len(), 3);
+    assert_eq!(search_cards_from(&page,"MPRE").len(), 1);
 }

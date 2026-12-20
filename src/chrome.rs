@@ -12,7 +12,8 @@ impl NabyTune {
 
     // ---- Title bar --------------------------------------------------------------------
 
-    pub(crate) fn titlebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn titlebar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let compact = window.viewport_size().width < px(1180.);
         let caption = |id: &'static str, glyph: &'static str, area: WindowControlArea, close: bool| {
             div()
                 .id(id)
@@ -22,7 +23,7 @@ impl NabyTune {
                 .items_center()
                 .justify_center()
                 .font_family(ICONS)
-                .text_size(px(10.0))
+                .text_size(crate::controls::text(10.0))
                 .window_control_area(area)
                 .hover(move |s| if close { s.bg(rgb(0xc42b1c)) } else { s.bg(rgba(SUBTLE_STRONG)) })
                 .child(glyph)
@@ -30,16 +31,15 @@ impl NabyTune {
         let drag = |id: &'static str| div().id(id).flex_1().min_w(px(16.0)).h_full().window_control_area(WindowControlArea::Drag);
         let tab = |id: &'static str, label: &'static str, this: Tab, current: Tab| {
             let active = this == current;
-            div()
-                .id(id)
+            controls::control(div().id(id), label).aria_selected(active)
                 .relative()
                 .h(px(32.0))
-                .px(px(14.0))
+                .px(px(if compact { 8. } else { 14. }))
                 .flex()
                 .items_center()
                 .rounded(px(6.0))
                 .cursor_pointer()
-                .text_size(px(13.0))
+                .text_size(crate::controls::text(13.0))
                 .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
                 .text_color(if active { rgb(0xffffff) } else { rgba(SECONDARY) })
                 .hover(|s| s.bg(rgba(SUBTLE)).text_color(rgb(0xffffff)))
@@ -72,31 +72,31 @@ impl NabyTune {
                     .flex()
                     .items_center()
                     .gap(px(10.0))
-                    .pr_5()
+                    .pr(px(if compact { 6. } else { 20. }))
                     .window_control_area(WindowControlArea::Drag)
                     .child(brand_mark(18.0))
                     .child(
                         div()
                             .flex()
                             .items_baseline()
-                            .text_size(px(15.0))
+                            .text_size(crate::controls::text(15.0))
                             .child(div().font_family(DISPLAY).font_weight(FontWeight::SEMIBOLD).child("Naby"))
-                            .child(div().font_family("Georgia").italic().text_size(px(16.0)).text_color(rgba(0xffffffb3)).child("Tune")),
+                            .child(div().font_family("Georgia").italic().text_size(crate::controls::text(16.0)).text_color(rgba(0xffffffb3)).child("Tune")),
                     ),
             )
             .child(tab("tab-home", t("Home"), Tab::Home, self.tab).on_click(cx.listener(|this, _, _, cx| {
-                this.tab = Tab::Home;
+                this.go_to(Tab::Home);
                 cx.notify();
             })))
             .child(tab("tab-library", t("Library"), Tab::Library, self.tab).on_click(cx.listener(|this, _, _, cx| {
-                this.tab = Tab::Library;
+                this.go_to(Tab::Library);
                 this.library_motion.clear();
                 cx.notify();
             })))
             .child(tab("tab-stats", t("Stats"), Tab::Stats, self.tab).on_click(cx.listener(|this, _, _, cx| this.open_stats(cx))))
             .when(!self.query.is_empty(), |d| {
                 d.child(tab("tab-search", t("Search"), Tab::Search, self.tab).on_click(cx.listener(|this, _, _, cx| {
-                    this.tab = Tab::Search;
+                    this.go_to(Tab::Search);
                     cx.notify();
                 })))
             })
@@ -105,8 +105,7 @@ impl NabyTune {
             .child(drag("drag-right"))
             .child(
                 // Settings sits with the window's own buttons, and looks like one of them.
-                div()
-                    .id("open-settings")
+                controls::icon_control(div().id("open-settings"), "open-settings")
                     .self_start()
                     .w(px(46.0))
                     .h(px(32.0))
@@ -115,7 +114,7 @@ impl NabyTune {
                     .justify_center()
                     .cursor_pointer()
                     .font_family(ICONS)
-                    .text_size(px(13.0))
+                    .text_size(crate::controls::text(13.0))
                     .when(self.tab == Tab::Settings, |d| d.bg(rgba(SUBTLE_STRONG)))
                     .hover(|s| s.bg(rgba(SUBTLE_STRONG)))
                     .child("\u{E713}")
@@ -142,89 +141,34 @@ impl NabyTune {
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_size(px(14.0))
+                .text_size(crate::controls::text(14.0))
                 .text_color(rgba(SECONDARY))
                 .child(t("Queue is empty"))
                 .into_any_element();
         };
-        let mut list = div().id("up-next").flex_1().min_h_0().overflow_y_scroll().px_2().pb_3().flex().flex_col();
-        let queue = self.queue.clone();
-        for (j, track) in queue.iter().enumerate().skip(i) {
-            let here = j == i;
-            list = list.child(
-                div()
-                    .id(("next", j))
-                    .h(px(52.0))
-                    .flex_none()
-                    .px_2()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .rounded(px(6.0))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgba(SUBTLE)))
-                    .when(here, |d| d.bg(rgba(SUBTLE_STRONG)))
-                    .child(artwork(self.art.get(&track.video_id).map(|a| a.small.clone()), 36.0, 5.0))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .text_size(px(13.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .truncate()
-                                    .when(here, |d| d.text_color(rgb(accent())))
-                                    .child(track.title.clone()),
-                            )
-                            .child(div().text_size(px(12.0)).text_color(rgba(SECONDARY)).truncate().child(track.artist.clone())),
-                    )
-                    // On hover: × takes it out of the queue (not the one playing).
-                    .when(!here, |d| {
-                        d.child(
-                            div()
-                                .id(("next-remove", j))
-                                .size(px(26.0))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded(px(6.0))
-                                .font_family(ICONS)
-                                .text_size(px(11.0))
-                                .text_color(rgba(SECONDARY))
-                                .opacity(0.0)
-                                .group_hover(format!("next-{j}"), |s| s.opacity(1.0))
-                                .hover(|s| s.bg(rgba(SUBTLE_STRONG)).text_color(rgb(0xffffff)))
-                                .child("\u{E711}")
-                                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.remove_from_queue(j, cx);
-                                })),
-                        )
+        let count = self.queue.len().saturating_sub(i);
+        let this = cx.entity();
+        let list = gpui::uniform_list("up-next", count, move |range, _, cx| {
+            this.update(cx, |app, cx| {
+                range
+                    .filter_map(|n| {
+                        let j = i + n;
+                        let track = app.queue.get(j)?.clone();
+                        app.fetch_art(&track, cx);
+                        Some(app.queue_row(j, &track, cx))
                     })
-                    .group(format!("next-{j}"))
-                    .on_mouse_down(gpui::MouseButton::Right, {
-                        let t = track.clone();
-                        cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
-                            this.open_track_menu(t.clone(), event.position, Some(j));
-                            cx.notify();
-                        })
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.index = Some(j);
-                        this.playing = true;
-                        this.start(cx);
-                    })),
-            );
-        }
+                    .collect()
+            })
+        })
+        .w_full()
+        .flex_1()
+        .min_h_0()
+        .track_scroll(&self.queue_scroll);
         div()
             .size_full()
             .flex()
             .flex_col()
-            .child(div().px_4().pt_4().pb_2().text_size(px(16.0)).font_weight(FontWeight::SEMIBOLD).child(t("Up Next")))
+            .child(self.queue_controls(i, cx))
             .children(self.radio_header(cx))
             .child(list)
             .into_any_element()
@@ -239,7 +183,7 @@ impl NabyTune {
         let body = match self.panel {
             Panel::None => return None,
             Panel::Lyrics => {
-                let toggle = self.look_button(LookAnchor::Panel, cx);
+                let toggle = self.look_button(cx);
                 let column = self.lyric_column(&PANEL_LYRICS, window, cx);
                 div()
                     .size_full()
@@ -254,7 +198,7 @@ impl NabyTune {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .child(div().text_size(px(16.0)).font_weight(FontWeight::SEMIBOLD).child(t("Lyrics")))
+                            .child(div().text_size(crate::controls::text(16.0)).font_weight(FontWeight::SEMIBOLD).child(t("Lyrics")))
                             .child(toggle),
                     )
                     .child(div().flex_1().min_h_0().child(column))
@@ -282,8 +226,7 @@ impl NabyTune {
                     slide.apply(
                         div()
                             .size_full()
-                            .bg(rgba(GLASS))
-                            .backdrop_blur(px(30.0))
+                            .bg(rgb(if self.high_contrast { 0x111111 } else { 0x202023 }))
                             .border_l_1()
                             .border_color(rgba(STROKE))
                             .child(body),
@@ -319,7 +262,7 @@ impl NabyTune {
                     .while_press(Target::default().width(down * scale).height(down * scale)),
             )
         };
-        let round = |id: &'static str| div().id(id).rounded_full().flex().items_center().justify_center();
+        let round = |id: &'static str| controls::icon_control(div().id(id), id).rounded_full().flex().items_center().justify_center();
         let play_icon = if self.playing && self.index.is_some() {
             div()
                 .flex()
@@ -361,7 +304,7 @@ impl NabyTune {
             .gap(px(8.0 * scale))
             .child(action(shuffle_id, "\u{E8B1}", self.shuffle).on_click(cx.listener(|this, _, _, cx| {
                 this.shuffle = !this.shuffle;
-                cx.notify();
+                this.queue_changed(cx);
             })))
             .child(slot(40.0, previous.into_any_element()))
             .child(slot(50.0, play.into_any_element()))
@@ -372,7 +315,7 @@ impl NabyTune {
                     Repeat::All => Repeat::One,
                     Repeat::One => Repeat::Off,
                 };
-                cx.notify();
+                this.queue_changed(cx);
             })))
             // Full screen: the volume too, under the buttons (the dock is out of reach), as one
             // button; its slider shows once it's clicked.
@@ -394,7 +337,7 @@ impl NabyTune {
             .flex()
             .items_center()
             .gap_2()
-            .text_size(px(11.0))
+            .text_size(crate::controls::text(11.0))
             .text_color(rgba(TERTIARY))
             .child(div().w(px(40.0)).flex().justify_end().child(elapsed))
             .child(
@@ -543,16 +486,22 @@ impl NabyTune {
 
     pub(crate) fn dock(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let note = self.current_note();
-        let status: Option<(SharedString, u32)> = match (&self.error, &self.opening, self.loading) {
-            (Some(e), _, _) => Some((e.clone().into(), 0xff8a80ff)),
-            _ if note.is_some() => note.map(|n| (n, SECONDARY)),
-            (None, Some(title), _) => Some((tf("Opening “{}”…", &[title]).into(), SECONDARY)),
-            (None, None, true) => Some((t("Loading…").into(), SECONDARY)),
-            _ => None,
-        };
+        let status: Option<(SharedString, u32)> = if let Some(e) = self.playback_error.as_ref().or(self.error.as_ref()) {
+            Some((e.clone().into(), 0xffaca4ff))
+        } else if let Some(n) = note {
+            Some((n, SECONDARY))
+        } else if self.loading {
+            Some((t("Loading…").into(), SECONDARY))
+        } else if self.audio.status().buffering {
+            Some((t("Buffering…").into(), SECONDARY))
+        } else { None };
         let cover_frame = self.cover_motion.frame(
             Motion::new(Target::default().y(0.0).opacity(1.0))
-                .initial(Target::default().y(10.0).opacity(0.0))
+                .initial(if self.reduced_motion {
+                    Target::default().y(0.).opacity(1.)
+                } else {
+                    Target::default().y(10.).opacity(0.)
+                })
                 .transition(Transition::Spring(self.spring)),
             window,
             cx,
@@ -594,12 +543,19 @@ impl NabyTune {
                                 .items_center()
                                 .gap(px(6.0))
                                 .min_w_0()
-                                .child(div().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).truncate().child(track.title.clone()))
+                                .child(div().text_size(crate::controls::text(14.0)).font_weight(FontWeight::SEMIBOLD).truncate().child(track.title.clone()))
                                 .child(self.heart_button("dock-heart", 13.0, cx))
                                 .child(self.share_button("dock-share", 12.0, cx)),
                         )
                         .child(match &status {
-                            Some((text, color)) => div().text_size(px(12.0)).text_color(rgba(*color)).truncate().child(text.clone()),
+                            Some((text, color)) => div().flex().items_center().gap_2().min_w_0().text_size(crate::controls::text(12.0))
+                                .text_color(rgba(*color))
+                                .child(div().min_w_0().truncate().child(text.clone()))
+                                .when(self.retryable_error(), |d| d.child(crate::controls::control(div().id("retry-track"), t("Try again"))
+                                    .flex_none().cursor_pointer().underline().child(t("Try again"))
+                                    .on_click(cx.listener(|app, _, _, cx| {
+                                        if app.retryable_error() { app.toggle(cx); }
+                                    })))),
                             None => div()
                                 .flex()
                                 .items_center()
@@ -607,7 +563,7 @@ impl NabyTune {
                                 .min_w_0()
                                 .child(self.artist_link("dock-artist", &track, 12.0, cx))
                                 // Lossless from an addon: say so, as the old players' badge did.
-                                .when_some(self.lossless_from.as_ref().map(|_| self.quality.clone()), |d, quality| {
+                                .when_some((!self.loading && !self.quality.is_empty()).then(|| self.quality.clone()), |d, quality| {
                                     d.child(
                                         div()
                                             .flex_none()
@@ -616,7 +572,7 @@ impl NabyTune {
                                             .rounded(px(4.0))
                                             .border_1()
                                             .border_color(rgba(accent_wash(0x99)))
-                                            .text_size(px(10.0))
+                                            .text_size(crate::controls::text(10.0))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(rgb(accent()))
                                             .child(quality),
@@ -639,18 +595,21 @@ impl NabyTune {
                         .justify_center()
                         .child(brand_mark(22.0)),
                 )
-                .child(div().text_size(px(13.0)).text_color(rgba(TERTIARY)).child(t("Pick a song to start"))),
+                .child(div().text_size(crate::controls::text(13.0)).text_color(rgba(TERTIARY)).child(t("Pick a song to start"))),
         };
 
         let transport = self.transport(false, cx);
-        let seek = self.seek_line("seek", self.seek_bar.clone(), SEEK, cx);
+        // Reserve space for the title and both sets of controls on narrow screens.
+        let width = f32::from(window.viewport_size().width);
+        let seek_width = (width - 860.).clamp(176., SEEK);
+        let seek = self.seek_line("seek", self.seek_bar.clone(), seek_width, cx);
         div().p_2().child(
             div()
                 .h(px(84.0))
                 .px_4()
                 .flex()
                 .items_center()
-                .gap_6()
+                .gap(px(if width < 1160. { 10. } else { 24. }))
                 .rounded(px(14.0))
                 .bg(rgba(DOCK))
                 .backdrop_blur(px(28.0))
@@ -658,7 +617,16 @@ impl NabyTune {
                 .border_color(rgba(STROKE))
                 .shadow_lg()
                 .child(div().flex_1().min_w_0().child(now_playing))
-                .child(div().flex().flex_col().items_center().gap(px(2.0)).child(transport).child(seek))
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(2.0))
+                        .child(transport)
+                        .child(seek),
+                )
                 .child(
                     div()
                         .flex_1()
@@ -790,9 +758,8 @@ pub(crate) fn artwork(image: Option<Arc<RenderImage>>, side: f32, radius: f32) -
 }
 
 /// A 32 px square action in the dock or title bar; `on` lights it in the accent.
-pub(crate) fn action(id: impl Into<gpui::ElementId>, glyph: &'static str, on: bool) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
+pub(crate) fn action(id: &'static str, glyph: &'static str, on: bool) -> gpui::Stateful<gpui::Div> {
+    controls::icon_control(div().id(id), id)
         .size(px(32.0))
         .flex()
         .items_center()
@@ -800,7 +767,7 @@ pub(crate) fn action(id: impl Into<gpui::ElementId>, glyph: &'static str, on: bo
         .rounded(px(6.0))
         .cursor_pointer()
         .font_family(ICONS)
-        .text_size(px(15.0))
+        .text_size(crate::controls::text(15.0))
         .text_color(if on { rgb(accent()) } else { rgba(SECONDARY) })
         .hover(|s| s.bg(rgba(SUBTLE_STRONG)).text_color(rgb(0xffffff)))
         .child(glyph)

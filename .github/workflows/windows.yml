@@ -1,0 +1,57 @@
+name: Windows checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_BUILD_JOBS: "4"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Rust components
+        run: rustup toolchain install stable --profile minimal --component clippy --component rustfmt
+      - name: Select stable Rust
+        run: rustup default stable
+      - name: Check formatting of new modules
+        run: >-
+          rustfmt --edition 2021 --config max_width=140,skip_children=true --check
+          src/controls.rs src/discovery.rs src/lyric_tools.rs src/queue.rs
+          src/search.rs src/snapshot.rs src/streaming.rs src/wrapped.rs
+          src/lyric_layout.rs src/lyric_match.rs src/lyric_sync.rs src/wrapped_edition.rs
+          src/fluid.rs src/sleeve.rs src/stage.rs src/desktop_lyrics.rs src/mini.rs
+      - name: Check all targets
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Test application and examples
+        run: cargo test --locked --all-targets --no-fail-fast
+      - name: Build application and login helper
+        run: cargo build --locked --bins
+      - name: Package for tests
+        run: ./package.ps1 -SkipAppBuild -DebugBuild
+      - name: Verify portable files and installer checksum
+        run: ./scripts/check-package.ps1 -DebugBuild
+      - name: Check installer
+        run: |
+          $env:NABY_PAYLOAD_DIR = (Resolve-Path -LiteralPath target/package-debug/payload).Path
+          cargo clippy --locked --manifest-path installer/Cargo.toml --all-targets -- -D warnings
+      - name: Test installer and embedded files
+        run: |
+          $env:NABY_PAYLOAD_DIR = (Resolve-Path -LiteralPath target/package-debug/payload).Path
+          cargo test --locked --manifest-path installer/Cargo.toml
+      - name: Check release package on manual runs
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          ./package.ps1
+          ./scripts/check-package.ps1

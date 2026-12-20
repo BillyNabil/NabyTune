@@ -1,7 +1,7 @@
 //! Tries the listening statistics and the PNG snapshot outside the app.
 //! `cargo run --example stats [-- path\to\listens.jsonl]` prints every period's summary
-//! (of a made-up log in the temp folder, unless a log is given) and saves a piece of the
-//! screen as a PNG. `cargo test --example stats` runs the statistics' tests.
+//! (of a made-up log in the temp folder, unless a log is given) and saves a synthetic
+//! card as a PNG. `cargo test --example stats` runs the statistics' tests.
 
 #[path = "../src/stats.rs"]
 #[allow(dead_code)]
@@ -86,22 +86,13 @@ fn demo_log(now: u64) -> anyhow::Result<std::path::PathBuf> {
     Ok(path)
 }
 
-/// Saves a piece of the desktop as a PNG and checks it isn't all black.
+/// Exercises the exporter with generated pixels only.
 fn snapshot_check() -> anyhow::Result<()> {
-    use windows_sys::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetDesktopWindow, GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
-    unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
-    let desktop = unsafe { GetDesktopWindow() } as isize;
-    let (w, h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
     let path = snapshot::unique_name(&std::env::temp_dir(), "NabyTune snapshot test");
-    // The bottom-left corner of the main screen: the taskbar and some of what is above it.
-    snapshot::save_window_region(desktop, 0, h - 300, 600, 300, &path)?;
-    let saved = image::open(&path)?.to_rgba8();
-    let lit = saved.pixels().filter(|p| p.0[0] > 16 || p.0[1] > 16 || p.0[2] > 16).count();
-    let share = lit as f64 * 100.0 / (saved.width() * saved.height()) as f64;
-    println!("\nsnapshot {}x{} of a {w}x{h} screen -> {} ({share:.0}% not black)", saved.width(), saved.height(), path.display());
-    anyhow::ensure!(lit > 0, "the snapshot is all black");
-    println!("pictures folder: {}", snapshot::pictures_dir().display());
+    let fixture = image::RgbaImage::from_fn(480,600,|x,y| image::Rgba([x as u8,y as u8,30,255]));
+    snapshot::save_card(&fixture, &path)?;
+    anyhow::ensure!(image::image_dimensions(&path)? == (960,1200), "wrong export size");
+    println!("Exported {}", path.display());
     Ok(())
 }
 

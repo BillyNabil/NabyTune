@@ -12,7 +12,9 @@
 //! first addon that has the same recording (title, artist, version and length agreeing);
 //! anything else plays from YouTube as before.
 
-use std::time::Duration;
+use std::io::Read;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context as _, Result};
 use reqwest::blocking::Client;
@@ -22,6 +24,25 @@ use serde_json::Value;
 use crate::lyrics::{clean, same_artist};
 
 const AGENT: &str = "NabyTune/0.1 (lossless addon client)";
+
+const MAX_DOCUMENT: usize = 2 << 20;
+const MAX_AUDIO: usize = 192 << 20;
+const MAX_PARTS: usize = 4096;
+const MAX_URI: usize = 8192;
+
+/// Limits are cumulative across segments and also apply to chunked HTTP bodies.
+fn append_limited(mut reader: impl Read, bytes: &mut Vec<u8>, limit: usize, cancel: &AtomicBool) -> Result<()> {
+    let mut part = [0; 32 * 1024];
+    loop {
+        anyhow::ensure!(!cancel.load(Ordering::Acquire), "playback cancelled");
+        let n = reader.read(&mut part)?;
+        if n == 0 {
+            return Ok(());
+        }
+        anyhow::ensure!(n <= limit.saturating_sub(bytes.len()), "addon response too large");
+        bytes.extend_from_slice(&part[..n]);
+    }
+}
 
 /// The quality asked of an addon.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -71,11 +92,13 @@ pub struct AddonTrack {
     pub title: String,
     pub artist: String,
     pub duration: Option<f64>,
+    #[allow(dead_code)] // Provider claims are for diagnostics in examples/addon.rs.
     pub quality: String,
 }
 
 /// What a stream request answers.
 #[derive(Clone, Debug, Default)]
+#[allow(dead_code)] // Only the example displays the provider's claimed format.
 pub struct AddonStream {
     pub url: String,
     /// "hls", "dash", or empty for a plain file.
@@ -87,6 +110,7 @@ pub struct AddonStream {
 
 impl AddonStream {
     /// A short label for the player: "FLAC 24-bit/96 kHz", "FLAC", "ALAC 16-bit/44.1 kHz".
+    #[allow(dead_code)] // examples/addon.rs
     pub fn label(&self) -> String {
         let codec = if self.codec.is_empty() { "Lossless".to_string() } else { self.codec.to_uppercase() };
         match (self.bit_depth, self.sample_rate) {
@@ -131,7 +155,9 @@ fn get_json(http: &Client, url: Url) -> Result<Value> {
     if response.status().as_u16() == 404 {
         bail!("not found");
     }
-    Ok(response.error_for_status()?.json()?)
+    let mut bytes = Vec::new();
+    append_limited(response.error_for_status()?, &mut bytes, MAX_DOCUMENT, &AtomicBool::new(false))?;
+    Ok(serde_json::from_slice(&bytes)?)
 }
 
 /// Reads the addon at `raw` (as pasted): its manifest, or why it isn't one.
@@ -259,7 +285,15 @@ impl Addon {
 
 /// The whole stream's bytes: the file, or every segment of an HLS or DASH rendition joined
 /// (initialisation first), which is one fragmented MP4 to the decoder.
+#[allow(dead_code)] // examples/addon.rs
 pub fn download(http: &Client, stream: &AddonStream) -> Result<Vec<u8>> {
+    download_cancellable(http, stream, &AtomicBool::new(false))
+}
+
+pub fn download_cancellable(http: &Client, stream: &AddonStream, cancel: &AtomicBool) -> Result<Vec<u8>> {
+    let started = Instant::now();
+    anyhow::ensure!(!cancel.load(Ordering::Acquire), "playback cancelled");
+    anyhow::ensure!(stream.url.len() <= MAX_URI, "addon URL too long");
     let base = Url::parse(&stream.url).context("the addon's stream URL is not a URL")?;
     let parts: Vec<Url> = match stream.transport.as_str() {
         "hls" => hls_parts(http, base)?,
@@ -271,8 +305,12 @@ pub fn download(http: &Client, stream: &AddonStream) -> Result<Vec<u8>> {
     };
     let mut bytes = Vec::new();
     for part in parts {
-        let response = http.get(part).header("user-agent", AGENT).timeout(Duration::from_secs(60)).send()?.error_for_status()?;
-        bytes.extend_from_slice(&response.bytes()?);
+        anyhow::ensure!(!cancel.load(Ordering::Acquire), "playback cancelled");
+        let remaining = Duration::from_secs(120).saturating_sub(started.elapsed());
+        anyhow::ensure!(!remaining.is_zero(), "addon download timed out");
+        let response = http.get(part).header("user-agent", AGENT).timeout(remaining.min(Duration::from_secs(60))).send()?.error_for_status()?;
+        anyhow::ensure!(response.content_length().is_none_or(|n| n <= (MAX_AUDIO - bytes.len()) as u64), "addon audio too large");
+        append_limited(response, &mut bytes, MAX_AUDIO, cancel)?;
     }
     if bytes.is_empty() {
         bail!("the addon's stream was empty");
@@ -281,7 +319,16 @@ pub fn download(http: &Client, stream: &AddonStream) -> Result<Vec<u8>> {
 }
 
 fn fetch_text(http: &Client, url: &Url) -> Result<String> {
-    Ok(http.get(url.clone()).header("user-agent", AGENT).timeout(Duration::from_secs(15)).send()?.error_for_status()?.text()?)
+    let response = http.get(url.clone()).header("user-agent", AGENT).timeout(Duration::from_secs(15)).send()?.error_for_status()?;
+    let mut bytes = Vec::new();
+    append_limited(response, &mut bytes, MAX_DOCUMENT, &AtomicBool::new(false))?;
+    Ok(String::from_utf8(bytes)?)
+}
+
+fn add_part(parts: &mut Vec<Url>, base: &Url, path: &str) -> Result<()> {
+    anyhow::ensure!(parts.len() < MAX_PARTS && base.as_str().len() <= MAX_URI && path.len() <= MAX_URI, "addon playlist too large");
+    parts.push(base.join(path)?);
+    Ok(())
 }
 
 /// An HLS playlist's files in order: the best variant's initialisation map, then segments.
@@ -318,10 +365,10 @@ fn hls_media_parts(playlist: &str, url: &Url) -> Result<Vec<Url>> {
     for line in playlist.lines().map(str::trim) {
         if let Some(attrs) = line.strip_prefix("#EXT-X-MAP:") {
             if let Some(uri) = attr(attrs, "URI") {
-                parts.push(url.join(&uri)?);
+                add_part(&mut parts, url, &uri)?;
             }
         } else if !line.is_empty() && !line.starts_with('#') {
-            parts.push(url.join(line)?);
+            add_part(&mut parts, url, line)?;
         }
     }
     if parts.is_empty() {
@@ -347,6 +394,7 @@ fn substitute(pattern: &str, name: &str, value: u64) -> String {
         let after = &rest[at + open.len()..];
         let Some(end) = after.find('$') else { break };
         let width = after[..end].strip_prefix("%0").and_then(|f| f.strip_suffix('d')).and_then(|w| w.parse::<usize>().ok()).unwrap_or(0);
+        let width = width.min(32);
         out.push_str(&format!("{value:0width$}"));
         rest = &after[end + 1..];
     }
@@ -420,13 +468,15 @@ fn dash_parts(mpd: &str, url: &Url) -> Result<Vec<Url>> {
     };
     let tag_end = template.find('>').unwrap_or(template.len());
     let tag = &template[..tag_end];
-    let fill = |pattern: &str, number: u64, time: u64| {
+    let fill = |pattern: &str, number: u64, time: u64| -> Result<String> {
+        anyhow::ensure!(pattern.len() <= MAX_URI && rep_id.len() <= 256 && bandwidth.len() <= 32, "DASH template too large");
         let named = pattern.replace("$RepresentationID$", &rep_id).replace("$Bandwidth$", &bandwidth);
-        substitute(&substitute(&named, "Number", number), "Time", time)
+        anyhow::ensure!(named.len() <= MAX_URI, "DASH URL too long");
+        Ok(substitute(&substitute(&named, "Number", number), "Time", time))
     };
     let mut parts = Vec::new();
     if let Some(init) = xml_attr(tag, "initialization") {
-        parts.push(base.join(&fill(&init, 0, 0))?);
+        add_part(&mut parts, &base, &fill(&init, 0, 0)?)?;
     }
     let media = xml_attr(tag, "media").context("the DASH template names no segments")?;
     let start: u64 = xml_attr(tag, "startNumber").and_then(|n| n.parse().ok()).unwrap_or(1);
@@ -445,10 +495,11 @@ fn dash_parts(mpd: &str, url: &Url) -> Result<Vec<Url>> {
             }
             let d: u64 = xml_attr(s_tag, "d").and_then(|d| d.parse().ok()).context("a DASH segment without a length")?;
             let r: i64 = xml_attr(s_tag, "r").and_then(|r| r.parse().ok()).unwrap_or(0);
+            anyhow::ensure!(r < (MAX_PARTS - parts.len()) as i64 && d > 0, "invalid DASH timeline");
             for _ in 0..=r.max(0) {
-                parts.push(base.join(&fill(&media, number, time))?);
-                number += 1;
-                time += d;
+                add_part(&mut parts, &base, &fill(&media, number, time)?)?;
+                number = number.checked_add(1).context("DASH segment number overflow")?;
+                time = time.checked_add(d).context("DASH timeline overflow")?;
             }
             rest = &rest[s + 1..];
         }
@@ -460,8 +511,10 @@ fn dash_parts(mpd: &str, url: &Url) -> Result<Vec<Url>> {
             .and_then(|i| iso_seconds(mpd[i + 27..].split('"').next()?))
             .context("the DASH manifest gives no length")?;
         let count = (total / (duration / timescale)).ceil() as u64;
+        anyhow::ensure!(count > 0 && count <= (MAX_PARTS - parts.len()) as u64, "invalid DASH segment count");
         for n in 0..count {
-            parts.push(base.join(&fill(&media, start + n, 0))?);
+            let number = start.checked_add(n).context("DASH segment number overflow")?;
+            add_part(&mut parts, &base, &fill(&media, number, 0)?)?;
         }
     }
     Ok(parts)
@@ -526,6 +579,22 @@ pub fn find(http: &Client, addon: &Addon, title: &str, artist: &str, seconds: Op
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn caps_segment_expansion_and_combined_payload() {
+        let cancel = AtomicBool::new(false);
+        let mut bytes = Vec::new();
+        append_limited(&b"123"[..], &mut bytes, 4, &cancel).unwrap();
+        assert!(append_limited(&b"45"[..], &mut bytes, 4, &cancel).is_err());
+        assert_eq!(bytes, b"123");
+        cancel.store(true, Ordering::Release);
+        assert!(append_limited(&b"4"[..], &mut bytes, 4, &cancel).is_err());
+        let base = Url::parse("https://example.invalid/m.mpd").unwrap();
+        assert!(hls_media_parts(&"a\n".repeat(MAX_PARTS + 1), &base).is_err());
+        let mpd = r#"<Representation><SegmentTemplate media="$Number$"><SegmentTimeline><S d="1" r="99999999"/></SegmentTimeline></SegmentTemplate></Representation>"#;
+        assert!(dash_parts(mpd, &base).is_err());
+        assert_eq!(substitute("$Number%099999999d$", "Number", 7).len(), 32);
+    }
 
     fn track(title: &str, artist: &str, duration: f64) -> AddonTrack {
         AddonTrack { id: "1".into(), title: title.into(), artist: artist.into(), duration: Some(duration), quality: "LOSSLESS".into() }

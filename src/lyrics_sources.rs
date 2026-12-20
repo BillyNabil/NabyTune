@@ -18,11 +18,21 @@ const TIMEOUT: Duration = Duration::from_secs(6);
 pub type Timed = (Vec<Line>, Option<Duration>);
 
 fn get(http: &reqwest::blocking::Client, url: &str, query: &[(&str, String)]) -> Option<String> {
-    let response = http.get(url).query(query).header("user-agent", AGENT).header("accept", "application/json").timeout(TIMEOUT).send().ok()?;
+    let response = http
+        .get(url)
+        .query(query)
+        .header("user-agent", AGENT)
+        .header("accept", "application/json")
+        .timeout(TIMEOUT)
+        .send()
+        .ok()?;
+    if response.status().is_success() || response.status().as_u16() == 404 {
+        crate::lyrics::response_received();
+    }
     if !response.status().is_success() {
         return None;
     }
-    response.text().ok()
+    crate::lyrics::read_response(response)
 }
 
 fn get_json(http: &reqwest::blocking::Client, url: &str, query: &[(&str, String)]) -> Option<Value> {
@@ -35,14 +45,19 @@ fn get_json(http: &reqwest::blocking::Client, url: &str, query: &[(&str, String)
 fn clock(text: &str) -> Option<Duration> {
     let t = text.trim();
     if let Some(ms) = t.strip_suffix("ms") {
-        return ms.trim().parse::<f64>().ok().map(|v| Duration::from_secs_f64(v / 1000.0));
+        return ms
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .and_then(|v| Duration::try_from_secs_f64(v / 1000.0).ok())
+            .filter(|v| v.as_secs() < 86400);
     }
     let t = t.strip_suffix('s').unwrap_or(t);
     let mut secs = 0.0;
     for part in t.split(':') {
         secs = secs * 60.0 + part.trim().parse::<f64>().ok()?;
     }
-    (secs >= 0.0).then(|| Duration::from_secs_f64(secs))
+    Duration::try_from_secs_f64(secs).ok().filter(|v| v.as_secs() < 86400)
 }
 
 /// A syllable as sources time it: its text, when it's sung, and whether a space follows.
@@ -72,7 +87,12 @@ pub(crate) fn words_from(syllables: &[Syllable]) -> Vec<Word> {
                 word.end = s.end;
                 word.gap = s.gap;
             }
-            _ => words.push(Word { text: s.text.trim().to_string(), at: s.at, end: s.end, gap: s.gap }),
+            _ => words.push(Word {
+                text: s.text.trim().to_string(),
+                at: s.at,
+                end: s.end,
+                gap: s.gap,
+            }),
         }
         open = !s.gap && !lone;
     }
@@ -104,7 +124,8 @@ fn english_language(node: roxmltree::Node<'_, '_>) -> bool {
 }
 
 fn translated_text(node: roxmltree::Node<'_, '_>) -> Option<String> {
-    let text: String = node.descendants()
+    let text: String = node
+        .descendants()
         .filter(|d| d.is_text() && !d.ancestors().any(|a| role(a) == Some("x-bg")))
         .filter_map(|d| d.text())
         .collect();
@@ -116,7 +137,13 @@ fn translated_text(node: roxmltree::Node<'_, '_>) -> Option<String> {
 /// spans part words. English translations stay alongside the original line. A `<p>` with
 /// no timed spans is a line-synced line.
 pub fn parse_ttml(text: &str) -> Vec<Line> {
-    let Ok(doc) = roxmltree::Document::parse_with_options(text, roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() }) else {
+    let Ok(doc) = roxmltree::Document::parse_with_options(
+        text,
+        roxmltree::ParsingOptions {
+            allow_dtd: false,
+            ..Default::default()
+        },
+    ) else {
         return Vec::new();
     };
     fn collect<'a>(node: roxmltree::Node<'a, 'a>, out: &mut Vec<Syllable>) {
@@ -138,42 +165,76 @@ pub fn parse_ttml(text: &str) -> Vec<Line> {
             }
             let timed = child.attribute("begin").is_some() && !child.children().any(|c| c.is_element() && c.attribute("begin").is_some());
             if timed {
-                let text: String = child.descendants().filter(|d| d.is_text() && !d.ancestors().any(|a| matches!(role(a), Some("x-translation" | "x-roman" | "x-bg")))).filter_map(|d| d.text()).collect();
-                let (Some(at), end) = (child.attribute("begin").and_then(clock), child.attribute("end").and_then(clock)) else { continue };
+                let text: String = child
+                    .descendants()
+                    .filter(|d| d.is_text() && !d.ancestors().any(|a| matches!(role(a), Some("x-translation" | "x-roman" | "x-bg"))))
+                    .filter_map(|d| d.text())
+                    .collect();
+                let (Some(at), end) = (child.attribute("begin").and_then(clock), child.attribute("end").and_then(clock)) else {
+                    continue;
+                };
                 let gap = text.ends_with(char::is_whitespace);
-                out.push(Syllable { text: text.trim_end().to_string(), at, end: end.unwrap_or(at + Duration::from_millis(300)), gap });
+                out.push(Syllable {
+                    text: text.trim_end().to_string(),
+                    at,
+                    end: end.unwrap_or_else(|| at.saturating_add(Duration::from_millis(300))),
+                    gap,
+                });
             } else {
                 collect(child, out);
             }
         }
     }
     let in_head = |node: roxmltree::Node<'_, '_>| node.ancestors().any(|n| n.has_tag_name("head"));
-    let translations: std::collections::HashMap<_, _> = doc.descendants()
+    let translations: std::collections::HashMap<_, _> = doc
+        .descendants()
         .filter(|node| node.is_element() && node.tag_name().name() == "translation" && english_language(*node) && in_head(*node))
         .flat_map(|node| node.children())
         .filter_map(|node| Some((node.attribute("for")?, translated_text(node)?)))
         .collect();
     let mut lines = Vec::new();
-    for p in doc.descendants().filter(|n| n.is_element() && n.tag_name().name() == "p" && !in_head(*n)) {
-        let english = p.descendants().find_map(|node| {
-            (role(node) == Some("x-translation") && english_language(node)
-                && !node.ancestors().any(|parent| role(parent) == Some("x-bg")))
-                .then(|| translated_text(node)).flatten()
-        }).or_else(|| p.attributes().find(|a| a.name() == "key").and_then(|a| translations.get(a.value()).cloned()));
+    for p in doc
+        .descendants()
+        .filter(|n| n.is_element() && n.tag_name().name() == "p" && !in_head(*n))
+    {
+        let english = p
+            .descendants()
+            .find_map(|node| {
+                (role(node) == Some("x-translation")
+                    && english_language(node)
+                    && !node.ancestors().any(|parent| role(parent) == Some("x-bg")))
+                .then(|| translated_text(node))
+                .flatten()
+            })
+            .or_else(|| {
+                p.attributes()
+                    .find(|a| a.name() == "key")
+                    .and_then(|a| translations.get(a.value()).cloned())
+            });
         let begin = p.attribute("begin").and_then(clock);
         let mut syllables = Vec::new();
         collect(p, &mut syllables);
-        if syllables.is_empty() {
-            let text: String = p.descendants().filter(|d| d.is_text() && !d.ancestors().any(|a| matches!(role(a), Some("x-translation" | "x-roman" | "x-bg")))).filter_map(|d| d.text()).collect();
-            let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-            if let Some(at) = begin {
-                lines.push(Line { at, text, words: Vec::new(), english });
-            }
+        // A mixed TTML line can have untimed words before or between
+        // spans. Prefer its full text if the timed spans omit any of it.
+        let full: String = p
+            .descendants()
+            .filter(|d| d.is_text() && !d.ancestors().any(|a| matches!(role(a), Some("x-translation" | "x-roman" | "x-bg"))))
+            .filter_map(|d| d.text())
+            .collect();
+        let Some(at) = begin.into_iter().chain(syllables.first().map(|s| s.at)).min() else {
             continue;
+        };
+        let mut words = words_from(&syllables);
+        let mut text = text_of(&words);
+        if !text
+            .chars()
+            .filter(|ch| !ch.is_whitespace())
+            .eq(full.chars().filter(|ch| !ch.is_whitespace()))
+        {
+            text = full.split_whitespace().collect::<Vec<_>>().join(" ");
+            words.clear();
         }
-        let words = words_from(&syllables);
-        let at = begin.map_or(syllables[0].at, |b| b.min(syllables[0].at));
-        lines.push(Line { at, text: text_of(&words), words, english });
+        lines.push(Line { at, text, words, english });
     }
     lines.sort_by_key(|l| l.at);
     lines
@@ -193,7 +254,9 @@ pub fn parse_qrc(text: &str) -> Vec<Line> {
         let mut text_so_far = String::new();
         let mut rest = body;
         while let Some(open) = rest.find('(') {
-            let Some(close) = rest[open..].find(')').map(|c| open + c) else { break };
+            let Some(close) = rest[open..].find(')').map(|c| open + c) else {
+                break;
+            };
             let stamp = &rest[open + 1..close];
             let mut nums = stamp.split(',').map(|n| n.trim().parse::<u64>());
             match (nums.next(), nums.next()) {
@@ -205,7 +268,7 @@ pub fn parse_qrc(text: &str) -> Vec<Line> {
                             gap: word.ends_with(' '),
                             text: word.trim().to_string(),
                             at: Duration::from_millis(at),
-                            end: Duration::from_millis(at + len),
+                            end: Duration::from_millis(at.saturating_add(len)),
                         });
                     } else if let Some(last) = syllables.last_mut() {
                         last.gap = true;
@@ -221,7 +284,12 @@ pub fn parse_qrc(text: &str) -> Vec<Line> {
         if text.is_empty() {
             continue;
         }
-        lines.push(Line { at: Duration::from_millis(start), text, words, english: None });
+        lines.push(Line {
+            at: Duration::from_millis(start),
+            text,
+            words,
+            english: None,
+        });
     }
     lines
 }
@@ -229,45 +297,12 @@ pub fn parse_qrc(text: &str) -> Vec<Line> {
 /// Enhanced LRC: `[mm:ss.xx]<mm:ss.xx>word <mm:ss.xx>word …`. A word ends where the next
 /// begins; a line's last word where the next line does (or 800 ms on, at the end).
 pub fn parse_enhanced_lrc(text: &str) -> Vec<Line> {
-    let mut lines: Vec<(Duration, Vec<(Duration, String)>)> = Vec::new();
-    for raw in text.lines() {
-        let raw = raw.trim();
-        let Some(rest) = raw.strip_prefix('[') else { continue };
-        let Some((stamp, body)) = rest.split_once(']') else { continue };
-        let Some(at) = clock(stamp) else { continue };
-        let mut words = Vec::new();
-        for piece in body.split('<').skip(1) {
-            let Some((stamp, word)) = piece.split_once('>') else { continue };
-            if let Some(wat) = clock(stamp) {
-                words.push((wat, word.to_string()));
-            }
-        }
-        lines.push((at, words));
+    let lines = parse_lrc(text);
+    if lines.iter().any(|l| !l.words.is_empty()) {
+        lines
+    } else {
+        vec![]
     }
-    if !lines.iter().any(|(_, w)| !w.is_empty()) {
-        return Vec::new();
-    }
-    let starts: Vec<Duration> = lines.iter().map(|(at, _)| *at).collect();
-    lines
-        .into_iter()
-        .enumerate()
-        .map(|(i, (at, stamped))| {
-            let next_line = starts.get(i + 1).copied();
-            let syllables: Vec<Syllable> = stamped
-                .iter()
-                .enumerate()
-                .filter(|(_, (_, w))| !w.trim().is_empty())
-                .map(|(j, (wat, w))| Syllable {
-                    text: w.trim().to_string(),
-                    at: *wat,
-                    end: stamped.get(j + 1).map(|(n, _)| *n).or(next_line).unwrap_or(*wat + Duration::from_millis(800)),
-                    gap: w.ends_with(' '),
-                })
-                .collect();
-            let words = words_from(&syllables);
-            Line { at, text: text_of(&words), words, english: None }
-        })
-        .collect()
 }
 
 /// A provider's answer, whatever it's wrapped in: JSON objects are unwrapped (refusing one
@@ -288,10 +323,26 @@ pub fn parse_any(raw: &str) -> Vec<Line> {
                 if map.get("isError").and_then(Value::as_bool) == Some(true) || map.get("ok").and_then(Value::as_bool) == Some(false) {
                     return None;
                 }
-                if map.get("error").is_some_and(|e| !(e.is_null() || e == &Value::Bool(false) || e.as_str() == Some(""))) {
+                if map
+                    .get("error")
+                    .is_some_and(|e| !(e.is_null() || e == &Value::Bool(false) || e.as_str() == Some("")))
+                {
                     return None;
                 }
-                for key in ["ttml", "ttmlContent", "lyrics", "lrc", "content", "text", "syncedLyrics", "lines", "lyric", "data", "result", "response"] {
+                for key in [
+                    "ttml",
+                    "ttmlContent",
+                    "lyrics",
+                    "lrc",
+                    "content",
+                    "text",
+                    "syncedLyrics",
+                    "lines",
+                    "lyric",
+                    "data",
+                    "result",
+                    "response",
+                ] {
                     if let Some(found) = map.get(key).and_then(unwrap) {
                         return Some(found);
                     }
@@ -331,63 +382,24 @@ pub fn parse_any(raw: &str) -> Vec<Line> {
 
 // ---- Providers ----------------------------------------------------------------------------
 
-/// Letters and digits only, lower case, accents dropped where they're plain Latin ones.
-fn fold(s: &str) -> String {
-    s.to_lowercase().chars().map(|c| if c.is_alphanumeric() { c } else { ' ' }).collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-/// A title's core: no brackets, nothing after " - ".
-fn core_title(title: &str) -> String {
-    let mut out = String::new();
-    let mut depth = 0i32;
-    for c in title.chars() {
-        match c {
-            '(' | '[' | '（' | '【' => depth += 1,
-            ')' | ']' | '）' | '】' => depth = (depth - 1).max(0),
-            _ if depth == 0 => out.push(c),
-            _ => {}
-        }
-    }
-    fold(out.split(" - ").next().unwrap_or(""))
-}
-
-/// The version words a title carries (Live, Remix, Acoustic…): two recordings must agree.
-fn version_words(title: &str) -> Vec<&'static str> {
-    const WORDS: [&str; 21] = [
-        "live", "remix", "remixed", "mix", "acoustic", "unplugged", "instrumental", "karaoke", "cappella", "acapella", "demo", "edit", "version", "cover",
-        "sped", "slowed", "reverb", "nightcore", "lofi", "orchestral", "extended",
-    ];
-    let folded = fold(title);
-    let words: Vec<&str> = folded.split_whitespace().collect();
-    WORDS.iter().copied().filter(|w| words.contains(w)).collect()
-}
-
-/// Two credits share an artist (split on commas, "&", "and", "x", "feat").
-fn shared_artist(a: &str, b: &str) -> bool {
-    let names = |s: &str| -> Vec<String> {
-        let folded = format!(" {} ", fold(s));
-        let mut parts = vec![folded];
-        for sep in [" and ", " x ", " with ", " feat ", " ft "] {
-            parts = parts.iter().flat_map(|p| p.split(sep).map(str::to_string).collect::<Vec<_>>()).collect();
-        }
-        parts.into_iter().map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect()
-    };
-    let (a, b) = (names(&a.replace([',', '&', ';', '/'], " and ")), names(&b.replace([',', '&', ';', '/'], " and ")));
-    a.iter().any(|x| b.iter().any(|y| x == y || x.contains(y.as_str()) || y.contains(x.as_str())))
-}
-
 /// lrc.red: Apple's word-timed TTML, found by search (title, artist, its ISRC and length).
 pub fn lrc_red(http: &reqwest::blocking::Client, title: &str, artist: &str, secs: u64) -> Option<Timed> {
     let hits = get_json(http, "https://lrc.red/search.json", &[("q", format!("{title} {artist}"))])?;
-    let wanted_title = core_title(title);
-    let wanted_versions = version_words(title);
     let mut best: Option<(f64, String, f64)> = None;
     for hit in hits["hits"].as_array()? {
-        let (Some(t), Some(a), Some(isrc), Some(d)) = (hit["title"].as_str(), hit["artist"].as_str(), hit["isrc"].as_str(), hit["duration"].as_f64()) else { continue };
+        let (Some(t), Some(a), Some(isrc), Some(d)) = (
+            hit["title"].as_str(),
+            hit["artist"].as_str(),
+            hit["isrc"].as_str(),
+            hit["duration"].as_f64(),
+        ) else {
+            continue;
+        };
         let isrc = isrc.to_uppercase();
-        let valid = isrc.len() == 12 && isrc.chars().take(2).all(|c| c.is_ascii_uppercase()) && isrc.chars().skip(5).all(|c| c.is_ascii_digit());
-        let off = (d - secs as f64).abs();
-        if !valid || off > 3.0 || core_title(t) != wanted_title || version_words(t) != wanted_versions || !shared_artist(a, artist) {
+        let valid =
+            isrc.len() == 12 && isrc.chars().take(2).all(|c| c.is_ascii_uppercase()) && isrc.chars().skip(5).all(|c| c.is_ascii_digit());
+        let off = if secs == 0 { 0.0 } else { (d - secs as f64).abs() };
+        if !valid || off > 3.0 || !crate::lyrics::matching::same_title(t, title) || !crate::lyrics::same_artist(a, artist) {
             continue;
         }
         if best.as_ref().is_none_or(|(o, _, _)| off < *o) {
@@ -397,34 +409,78 @@ pub fn lrc_red(http: &reqwest::blocking::Client, title: &str, artist: &str, secs
     let (_, isrc, length) = best?;
     let ttml = get(http, &format!("https://lrc.red/s/{isrc}.ttml"), &[])?;
     let lines = parse_ttml(&ttml);
-    (!lines.is_empty()).then(|| (lines, Some(Duration::from_secs_f64(length))))
+    (!lines.is_empty()).then(|| (lines, Duration::try_from_secs_f64(length).ok()))
 }
 
 /// BiniLyrics: its index of lrc.red's documents, by title, artist and length.
 pub fn bini_lyrics(http: &reqwest::blocking::Client, title: &str, artist: &str, secs: u64) -> Option<Timed> {
-    let found = get_json(http, "https://lyrics-api.binimum.org/", &[("track", title.into()), ("artist", artist.into()), ("duration", secs.to_string())])?;
-    let hit = &found["results"][0];
-    let url = hit["lyricsUrl"].as_str()?;
-    let lines = parse_ttml(&get(http, url, &[])?);
-    (!lines.is_empty()).then(|| (lines, hit["duration"].as_f64().filter(|d| *d > 0.0).map(Duration::from_secs_f64)))
+    let found = get_json(
+        http,
+        "https://lyrics-api.binimum.org/",
+        &[("track", title.into()), ("artist", artist.into()), ("duration", secs.to_string())],
+    )?;
+    let (url, length) = found["results"]
+        .as_array()?
+        .iter()
+        .filter_map(|hit| {
+            if !crate::lyrics::metadata_matches(hit, title, artist) {
+                return None;
+            }
+            let length = hit["duration"]
+                .as_f64()
+                .filter(|d| *d > 0.0)
+                .and_then(|d| Duration::try_from_secs_f64(d).ok());
+            if !crate::lyrics::matching::length_ok(secs, length) {
+                return None;
+            }
+            let url = reqwest::Url::parse(hit["lyricsUrl"].as_str()?).ok()?;
+            if url.scheme() != "https"
+                || !matches!(
+                    url.host_str(),
+                    Some("lrc.red" | "lyrics-api.binimum.org" | "lyrics.binimum.org" | "binimum.org")
+                )
+            {
+                return None;
+            }
+            Some((url, length))
+        })
+        .min_by_key(|(_, len)| len.map_or(u64::MAX, |l| l.as_secs().abs_diff(secs)))?;
+    let lines = parse_ttml(&get(http, url.as_str(), &[])?);
+    (!lines.is_empty()).then_some((lines, length))
 }
 
 /// BetterLyrics: Apple's TTML inside JSON (`/getLyrics`), or QQ Music's karaoke lines
 /// (`/qq/getLyrics`, "Portato").
 pub fn better_lyrics(http: &reqwest::blocking::Client, title: &str, artist: &str, secs: u64, qq: bool) -> Option<Timed> {
-    let url = if qq { "https://lyrics-api.boidu.dev/qq/getLyrics" } else { "https://lyrics-api.boidu.dev/getLyrics" };
+    let url = if qq {
+        "https://lyrics-api.boidu.dev/qq/getLyrics"
+    } else {
+        "https://lyrics-api.boidu.dev/getLyrics"
+    };
     let raw = get(http, url, &[("s", title.into()), ("a", artist.into()), ("d", secs.to_string())])?;
+    if let Ok(data) = serde_json::from_str::<Value>(&raw) {
+        if !crate::lyrics::metadata_matches(&data["metadata"], title, artist) {
+            return None;
+        }
+    }
     let lines = parse_any(&raw);
     (!lines.is_empty()).then_some((lines, None))
 }
 
 /// Unison: community-voted lyrics, TTML or (enhanced) LRC.
 pub fn unison(http: &reqwest::blocking::Client, title: &str, artist: &str, secs: u64) -> Option<Timed> {
-    let found = get_json(http, "https://unison.boidu.dev/lyrics", &[("song", title.into()), ("artist", artist.into()), ("duration", secs.to_string())])?;
+    let found = get_json(
+        http,
+        "https://unison.boidu.dev/lyrics",
+        &[("song", title.into()), ("artist", artist.into()), ("duration", secs.to_string())],
+    )?;
     if found["success"].as_bool() != Some(true) {
         return None;
     }
     let data = &found["data"];
+    if !crate::lyrics::metadata_matches(data, title, artist) {
+        return None;
+    }
     let text = data["lyrics"].as_str()?;
     if data["syncType"].as_str() == Some("plain") {
         return None;
@@ -433,7 +489,11 @@ pub fn unison(http: &reqwest::blocking::Client, title: &str, artist: &str, secs:
         parse_ttml(text)
     } else {
         let enhanced = parse_enhanced_lrc(text);
-        if enhanced.is_empty() { parse_lrc(text) } else { enhanced }
+        if enhanced.is_empty() {
+            parse_lrc(text)
+        } else {
+            enhanced
+        }
     };
     (!lines.is_empty()).then_some((lines, None))
 }
@@ -444,7 +504,8 @@ mod tests {
 
     #[test]
     fn keeps_english_translation_outside_the_sung_text() {
-        let lines = parse_ttml(r#"<tt xmlns="http://www.w3.org/ns/ttml"
+        let lines = parse_ttml(
+            r#"<tt xmlns="http://www.w3.org/ns/ttml"
             xmlns:ttm="http://www.w3.org/ns/ttml#metadata"
             xmlns:itunes="http://music.apple.com/lyric-ttml-internal">
             <head><metadata><translations>
@@ -455,7 +516,8 @@ mod tests {
               <p begin="01.0"><span begin="01.0" end="02.0">夜<span ttm:role="x-translation" xml:lang="en">Night</span></span></p>
               <p begin="02.0" itunes:key="L2">行こう</p>
               <p begin="03.0">空<span ttm:role="x-translation" xml:lang="id">Langit</span></p>
-            </div></body></tt>"#);
+            </div></body></tt>"#,
+        );
         assert_eq!(lines.len(), 3);
         assert_eq!(lines[0].words[0].text, "夜");
         assert_eq!(lines[0].english.as_deref(), Some("Night"));
@@ -463,6 +525,15 @@ mod tests {
         assert_eq!(lines[1].english.as_deref(), Some("Let’s go"));
         assert_eq!(lines[2].text, "空");
         assert!(lines[2].english.is_none());
+    }
+
+    #[test]
+    fn mixed_ttml_retains_words_that_have_no_timestamps() {
+        let ttml = r#"<tt><body><p begin="00:01.5">On the <span begin="00:02">train</span> home</p></body></tt>"#;
+        let lines = parse_ttml(ttml);
+        assert_eq!(lines[0].text, "On the train home");
+        assert_eq!(lines[0].at, Duration::from_millis(1500));
+        assert!(lines[0].words.is_empty());
     }
 
     #[test]
@@ -496,14 +567,18 @@ mod tests {
         let lines = parse_enhanced_lrc(lrc);
         assert_eq!(lines[0].text, "Hello there");
         assert_eq!(lines[0].words[1].end, Duration::from_secs(14));
-        assert_eq!(parse_any(r#"{"ttml":"<tt><body><div><p begin=\"1\" end=\"2\">Hi</p></div></body></tt>"}"#)[0].text, "Hi");
+        assert_eq!(
+            parse_any(r#"{"ttml":"<tt><body><div><p begin=\"1\" end=\"2\">Hi</p></div></body></tt>"}"#)[0].text,
+            "Hi"
+        );
         assert!(parse_any(r#"{"error":"not found"}"#).is_empty());
     }
 
     #[test]
     fn matches_recordings() {
-        assert_eq!(core_title("Pretender (Official Video) - from X"), "pretender");
-        assert_eq!(version_words("Blinding Lights (Live)"), vec!["live"]);
+        use crate::lyrics::{matching::same_title, same_artist as shared_artist};
+        assert!(same_title("Pretender (Official Video) - from X", "Pretender"));
+        assert!(!same_title("Blinding Lights (Live)", "Blinding Lights"));
         assert!(shared_artist("Official HIGE DANdism", "Official Hige Dandism"));
         assert!(shared_artist("YOASOBI & Ayase", "YOASOBI"));
         assert!(!shared_artist("José González", "Rie Takahashi"));

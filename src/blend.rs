@@ -100,7 +100,7 @@ impl Taste {
                 "v": 1, "kind": "taste", "id": self.id, "name": clip(&self.name, 40),
                 "songs": self.songs.iter().take(songs).enumerate().map(|(i, s)| {
                     let mut v = json!([s.id, clip(&s.title, 48), clip(&s.artist, 40), s.weight]);
-                    if let (true, Some(t)) = (i < thumbs, &s.thumbnail) {
+                    if let Some(t) = s.thumbnail.as_ref().filter(|t| i < thumbs && crate::share::shared_cover(t)) {
                         v.as_array_mut().unwrap().push(json!(short_thumbnail(t)));
                     }
                     v
@@ -133,13 +133,13 @@ impl Taste {
             .as_array()?
             .iter()
             .filter_map(|s| {
-                let id = s[0].as_str().filter(|id| !id.is_empty() && !id.starts_with("file:"))?;
+                let id = crate::youtube::VideoId::parse(s[0].as_str()?)?.get();
                 Some(TasteSong {
                     id: id.to_string(),
                     title: s[1].as_str().unwrap_or("").to_string(),
                     artist: s[2].as_str().unwrap_or("").to_string(),
                     weight: s[3].as_u64().unwrap_or(1).min(10_000) as u32,
-                    thumbnail: s[4].as_str().map(long_thumbnail),
+                    thumbnail: s[4].as_str().map(long_thumbnail).filter(|url| crate::share::shared_cover(url)),
                 })
             })
             .take(SONGS)

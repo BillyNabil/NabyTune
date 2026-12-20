@@ -17,11 +17,22 @@ pub(crate) fn song_link(video_id: &str) -> String {
     format!("https://music.youtube.com/watch?v={video_id}")
 }
 
+/// A shared cover must come from a YouTube image host. A relay message
+/// cannot nominate a local file or an unrelated server as artwork.
+pub(crate) fn shared_cover(raw: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(raw) else { return false };
+    let Some(host) = url.host_str() else { return false };
+    url.scheme() == "https" && url.username().is_empty() && url.password().is_none() && url.port().is_none()
+        && ["googleusercontent.com", "ytimg.com", "ggpht.com"].iter().any(|suffix| {
+            host == *suffix || host.strip_suffix(suffix).is_some_and(|prefix| prefix.ends_with('.'))
+        })
+}
+
 /// The song in a link found in pasted text: a music.youtube.com or youtube.com watch link,
 /// a youtu.be one, or a bare id.
 pub(crate) fn video_id_in(text: &str) -> Option<String> {
     let text = text.trim();
-    let valid = |id: &str| id.len() == 11 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    let valid = |id: &str| crate::youtube::VideoId::parse(id).is_some();
     if valid(text) {
         return Some(text.to_string());
     }
@@ -48,8 +59,8 @@ impl NabyTune {
             return;
         }
         let links: Vec<_> = tracks.iter().filter_map(|track| {
-            let id = video_id_in(&track.video_id)?;
-            Some(format!("{} — {}\n{}", track.title, track.artist, song_link(&id)))
+            let id = crate::youtube::VideoId::parse(&track.video_id)?.get();
+            Some(format!("{} — {}\n{}", track.title, track.artist, song_link(id)))
         }).collect();
         if links.is_empty() {
             self.note(t("There are no shareable songs in this playlist"), cx);
@@ -97,8 +108,7 @@ impl NabyTune {
 
     /// The playing song's share button, beside its heart.
     pub(crate) fn share_button(&self, id: &'static str, size_px: f32, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
-        div()
-            .id(id)
+        crate::controls::icon_control(div().id(id), "share")
             .flex_none()
             .size(px(size_px + 12.0))
             .flex()
@@ -127,6 +137,15 @@ pub(crate) const SHARE: &str = "\u{E72D}";
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_known_online_artwork_is_shared() {
+        assert!(shared_cover("https://i.ytimg.com/vi/cover.jpg"));
+        assert!(shared_cover("https://lh3.googleusercontent.com/xyz"));
+        for invalid in ["https://other.test/", "https://fakeggpht.com/", "https://ytimg.com@other.test/", "file:///a.jpg"] {
+            assert!(!shared_cover(invalid));
+        }
+    }
 
     #[test]
     fn uses_shareable_playlist_ids() {

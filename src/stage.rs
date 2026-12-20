@@ -10,11 +10,7 @@ impl NabyTune {
             if self.full_screen && self.stage_closing.is_none() {
                 self.stage_closing = Some(Instant::now());
                 self.stage_close_drawn = false;
-                self.layout_menu = false;
-                self.stage_volume_open = false;
-                if self.look_menu == Some(LookAnchor::Stage) {
-                    self.look_menu = None;
-                }
+                self.player_menu = None;
             }
             return;
         }
@@ -25,6 +21,7 @@ impl NabyTune {
         self.stage_closing = None;
         if !self.full_screen {
             self.full_screen = true;
+            self.player_menu = None;
             // One lyric column at a time: its scroll and measurements are shared.
             self.lyric_motion.scroll = MotionState::default();
         }
@@ -35,243 +32,214 @@ impl NabyTune {
         self.full_screen && self.stage_closing.is_none()
     }
 
-    /// The full-screen player's controls, in one quiet column at the right edge, halfway
-    /// down: how it looks (layout, lyric style, romaji), then where else the song can go (the
-    /// mini player, lyrics on the desktop). Just symbols, lit when on; each names itself on
-    /// hover, and the menus open beside it.
-    pub(crate) fn stage_rail(&self, cx: &mut Context<Self>) -> AnyElement {
-        #[derive(Clone, Copy, PartialEq)]
-        enum State {
-            Idle,
-            Open,
-            On,
-        }
-        type Press = Box<dyn Fn(&gpui::ClickEvent, &mut Window, &mut App)>;
-        let button = |id: &'static str, hint: &'static str, glyph: AnyElement, state: State, pending: bool, press: Press| {
-            div()
-                .relative()
-                .group(id)
-                .child(
-                    div()
-                        .id(id)
-                        .size(px(34.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded_full()
-                        .cursor_pointer()
-                        .map(|d| match state {
-                            State::Idle => d.text_color(rgba(0xffffff8c)).hover(|s| s.bg(rgba(0xffffff14)).text_color(rgb(0xffffff))),
-                            State::Open => d.bg(rgba(0xffffff1f)).text_color(rgb(0xffffff)),
-                            State::On => d.bg(rgba(accent_wash(0x26))).text_color(rgb(accent())).hover(|s| s.bg(rgba(accent_wash(0x3d)))),
-                        })
-                        .when(pending, |d| d.opacity(0.5))
-                        .child(glyph)
-                        .on_click(press),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .top(px(7.0))
-                        .right(px(44.0))
-                        .px(px(8.0))
-                        .py(px(3.0))
-                        .rounded(px(6.0))
-                        .bg(rgba(GLASS))
-                        .text_size(px(11.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .whitespace_nowrap()
-                        .text_color(rgb(0xffffff))
-                        .opacity(0.0)
-                        .when(state != State::Open, |d| d.group_hover(id, |s| s.opacity(1.0)))
-                        .child(t(hint)),
-                )
+    pub(crate) fn dismiss_player_menu(&mut self) {
+        self.dismissed_menu = self.player_menu.take().map(|which| (which, Instant::now()));
+    }
+
+    pub(crate) fn toggle_menu(&mut self, which: PlayerMenu, cx: &mut Context<Self>) {
+        // A mouse-down on the active icon already dismissed its popup. Other
+        // buttons should react immediately, even when switching very quickly.
+        let dismissed = self
+            .dismissed_menu
+            .take()
+            .is_some_and(|(old, at)| old == which && at.elapsed() < Duration::from_millis(250));
+        self.player_menu = (!dismissed && self.player_menu != Some(which)).then_some(which);
+        cx.notify();
+    }
+
+    fn stage_controls(&self, height: f32, cx: &mut Context<Self>) -> AnyElement {
+        let button = |id: &'static str, kind: PlayerMenu, glyph: &'static str, label: &'static str, cx: &mut Context<Self>| {
+            let active = self.player_menu == Some(kind);
+            controls::icon_control(div().id(id), label)
+                .aria_selected(active)
+                .size(px(38.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .cursor_pointer()
+                .text_color(rgba(0xffffffce))
+                .hover(|d| d.bg(rgba(0xffffff1c)).text_color(rgb(0xffffff)))
+                .when(active, |d| d.bg(rgba(0xffffff30)).text_color(rgb(0xffffff)))
+                .child(icon(glyph, 16.))
+                .on_click(cx.listener(move |app, _, _, cx| app.toggle_menu(kind, cx)))
         };
-        let state = |open: bool| if open { State::Open } else { State::Idle };
-        let toggled = |on: bool| if on { State::On } else { State::Idle };
-        let glyph = |code: &'static str, size: f32| div().font_family(ICONS).text_size(px(size)).child(code).into_any_element();
-        // Between groups: a dot, not a rule.
-        let dot = || div().my(px(3.0)).size(px(3.0)).rounded_full().bg(rgba(0xffffff33));
-
-        let layout = button(
-            "rail-layout",
-            "Layout & background",
-            glyph("\u{F0E2}", 14.0),
-            state(self.layout_menu),
-            false,
-            Box::new(cx.listener(|this, _, _, cx| {
-                // The mouse-down that closed the menu is this click's own: leave it closed.
-                if this.layout_menu_closed.elapsed() > Duration::from_millis(300) {
-                    this.layout_menu = !this.layout_menu;
-                }
-                cx.notify();
-            })),
-        );
-        let look_open = self.look_menu == Some(LookAnchor::Stage);
-        let look = button(
-            "rail-look",
-            "Lyric style",
-            glyph("\u{E8D2}", 14.0),
-            state(look_open),
-            false,
-            Box::new(cx.listener(|this, _, _, cx| {
-                if this.look_menu_closed.elapsed() > Duration::from_millis(300) {
-                    this.look_menu = if this.look_menu == Some(LookAnchor::Stage) { None } else { Some(LookAnchor::Stage) };
-                }
-                cx.notify();
-            })),
-        );
-        let mut rail = div().flex().flex_col().items_center().gap(px(6.0)).child(self.stage_volume(cx)).child(dot()).child(layout).child(look);
-
-        if matches!(self.lyrics, Lyrics::Ready(_)) {
-            let romaji = button(
-                "rail-romaji",
-                "Lyric language",
-                div().font_family(DISPLAY).text_size(px(15.0)).font_weight(FontWeight::SEMIBOLD).child(self.lyric_language.short_label()).into_any_element(),
-                toggled(self.lyric_language != crate::lyrics_view::LyricLanguage::Original),
-                self.lyric_language.wants_latin() && self.extras.romaji_pending,
-                Box::new(cx.listener(|this, _, _, cx| this.cycle_lyric_language(cx))),
-            );
-            rail = rail.child(romaji);
-        }
-        let mini = button(
-            "rail-mini",
-            "Mini player",
-            glyph("\u{E8A7}", 14.0),
-            toggled(self.mini.is_some()),
-            false,
-            Box::new(cx.listener(|this, _, _, cx| this.open_mini_player(cx))),
-        );
-        let desk = button(
-            "rail-desk",
-            match self.desk_lyrics.is_some() {
-                true => "Hide lyrics on the desktop",
-                false => "Lyrics on the desktop",
-            },
-            glyph("\u{E7F4}", 14.0),
-            toggled(self.desk_lyrics.is_some()),
-            false,
-            Box::new(cx.listener(|this, _, _, cx| this.toggle_desktop_lyrics(cx))),
-        );
-        rail = rail.child(dot()).child(mini).child(desk);
-
-        // A menu sits left of the rail, centred on the window's height.
-        let beside = |card: AnyElement| deferred(div().absolute().top_0().bottom_0().right(px(52.0)).flex().items_center().child(card)).with_priority(1);
+        let popup = match self.player_menu {
+            Some(PlayerMenu::Volume) => Some(self.stage_volume(cx)),
+            Some(PlayerMenu::View) => Some(self.layout_menu_card(cx).into_any_element()),
+            Some(PlayerMenu::Language) => Some(self.language_popover(cx)),
+            Some(PlayerMenu::Lyrics) => Some(self.look_menu_card(cx).into_any_element()),
+            _ => None,
+        };
+        let half = height * 0.5;
         div()
             .absolute()
-            .top(px(52.0))
-            .bottom_0()
-            .right(px(RAIL_EDGE))
+            .top(px(half - 90.))
+            .right(px(14.))
+            .w(px(38.))
+            .h(px(180.))
             .flex()
             .flex_col()
-            .justify_center()
+            .items_center()
+            .justify_between()
             .child(
-                div().relative().child(rail).when_some(self.lyric_language_note(), |d, note| {
-                    d.child(
+                button("s-volume", PlayerMenu::Volume, volume_glyph(self.muted, self.volume), "Volume", cx)
+                    .on_scroll_wheel(cx.listener(|app, e: &gpui::ScrollWheelEvent, _, cx| app.volume_wheel(e, cx))),
+            )
+            .child(button("stage-layout", PlayerMenu::View, "\u{F0E2}", "View", cx))
+            .child(div().h(px(1.)).w(px(16.)).bg(rgba(0xffffff40)))
+            .child(button("stage-language", PlayerMenu::Language, "\u{E775}", "Lyric language", cx))
+            .child(button("stage-lyrics", PlayerMenu::Lyrics, "\u{E8D2}", "Lyric style and timing", cx))
+            .when_some(popup, |d, content| {
+                let offset = match self.player_menu {
+                    Some(PlayerMenu::Volume) => -71.,
+                    Some(PlayerMenu::Language) => half - 70.,
+                    _ => 0.,
+                };
+                d.child(
+                    deferred(
                         div()
                             .absolute()
-                            .top(relative(1.0))
-                            .right_0()
-                            .pt_2()
-                            .w(px(130.0))
-                            .text_right()
-                            .text_size(px(10.0))
-                            .line_height(px(13.0))
-                            .text_color(rgba(SECONDARY))
-                            .child(note),
+                            .right(px(50.))
+                            .top(px(90. - half + offset))
+                            .h(px(height))
+                            .flex()
+                            .flex_col()
+                            .when(self.player_menu != Some(PlayerMenu::Language), |d| d.justify_center())
+                            .child(content),
                     )
-                }),
-            )
-            .when(self.layout_menu, |d| d.child(beside(self.layout_menu_card(cx).into_any_element())))
-            .when(look_open, |d| d.child(beside(self.look_menu_card(cx).into_any_element())))
+                    .with_priority(2),
+                )
+            })
             .into_any_element()
     }
 
-    /// The full-screen player's volume, at the head of the rail: a speaker like the rail's other
-    /// symbols (the wheel over it nudges the volume); a click slides the slider out to its
-    /// left, with the level and a mute switch.
-    pub(crate) fn stage_volume(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let open = self.stage_volume_open;
-        let wheel = |this: &mut Self, event: &gpui::ScrollWheelEvent, cx: &mut Context<Self>| {
-            let dy = f32::from(event.delta.pixel_delta(px(20.0)).y);
-            if dy != 0.0 {
-                this.set_volume(this.volume + if dy > 0.0 { 0.05 } else { -0.05 });
-                cx.notify();
-            }
-        };
-        let button = div()
-            .id("s-volume")
-            .size(px(34.0))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded_full()
-            .cursor_pointer()
-            .font_family(ICONS)
-            .text_size(px(14.0))
-            .map(|d| match open {
-                true => d.bg(rgba(0xffffff1f)).text_color(rgb(0xffffff)),
-                false => d.text_color(rgba(0xffffff8c)).hover(|s| s.bg(rgba(0xffffff14)).text_color(rgb(0xffffff))),
-            })
-            .child(volume_glyph(self.muted, self.volume))
-            .on_click(cx.listener(|this, _, _, cx| {
-                // The mouse-down that closed it is this click's own: leave it closed.
-                if this.stage_volume_closed.elapsed() > Duration::from_millis(300) {
-                    this.stage_volume_open = !this.stage_volume_open;
-                }
+    fn language_popover(&self, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .id("language-menu")
+            .max_h(px(302.))
+            .overflow_y_scroll()
+            .w(px(238.))
+            .p(px(6.))
+            .rounded(px(12.))
+            .bg(rgb(0x222225))
+            .border_1()
+            .border_color(rgba(STROKE))
+            .shadow_lg()
+            .occlude()
+            .on_mouse_down_out(cx.listener(|app, _, _, cx| {
+                app.dismiss_player_menu();
                 cx.notify();
             }))
-            .on_scroll_wheel(cx.listener(move |this, event: &gpui::ScrollWheelEvent, _, cx| wheel(this, event, cx)));
-        let level = if self.muted { 0 } else { (self.volume * 100.0).round() as u32 };
-        let pop = open.then(|| {
-            deferred(
-                div().absolute().right(px(44.0)).top(px(-5.0)).child(
-                        div()
-                            .id("stage-volume-pop")
-                            .h(px(44.0))
-                            .pl(px(6.0))
-                            .pr(px(14.0))
-                            .flex()
-                            .items_center()
-                            .gap(px(10.0))
-                            .rounded_full()
-                            .bg(rgba(GLASS))
-                            .backdrop_blur(px(24.0))
-                            .border_1()
-                            .border_color(rgba(STROKE))
-                            .shadow_lg()
-                            .occlude()
-                            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                                this.stage_volume_open = false;
-                                this.stage_volume_closed = Instant::now();
-                                cx.notify();
-                            }))
-                            .on_scroll_wheel(cx.listener(move |this, event: &gpui::ScrollWheelEvent, _, cx| wheel(this, event, cx)))
-                            .child(action("s-mute", volume_glyph(self.muted, self.volume), self.muted).on_click(cx.listener(|this, _, _, cx| {
-                                this.muted = !this.muted;
-                                this.audio.mute(this.muted);
-                                cx.notify();
-                            })))
-                            .child(self.volume_slider(true, cx))
-                            .child(div().w(px(28.0)).text_size(px(12.0)).text_color(rgba(SECONDARY)).child(format!("{level}")))
-                            // Slides out of the rail as it fades in.
-                            .with_animation("stage-volume-in", gpui::Animation::new(Duration::from_millis(220)).with_easing(gpui::ease_out_quint()), |d, k| {
-                                d.opacity(k).mr(px(-10.0 * (1.0 - k)))
-                            }),
-                ),
+            .child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_size(px(12.))
+                    .text_color(rgba(SECONDARY))
+                    .child(t("Lyric language")),
             )
-            .with_priority(1)
-        });
-        div().relative().child(button).children(pop)
+            .children(lyrics_view::LyricLanguage::ALL.into_iter().enumerate().map(|(id, mode)| {
+                let active = self.lyric_language == mode;
+                controls::control(div().id(("stage-lang", id)), mode.label())
+                    .aria_selected(active)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .h(px(37.))
+                    .px_3()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .text_size(px(14.))
+                    .when(active, |d| d.bg(rgba(SUBTLE_STRONG)).font_weight(FontWeight::SEMIBOLD))
+                    .hover(|d| d.bg(rgba(0xffffff19)))
+                    .child(mode.label())
+                    .when(active, |d| d.child(icon("\u{E73E}", 14.)))
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        app.player_menu = None;
+                        app.set_lyric_language(mode, cx);
+                    }))
+            }))
+            .when_some(self.lyric_language_note(), |d, note| {
+                d.child(div().px_3().py_2().text_size(px(12.)).text_color(rgba(SECONDARY)).child(note))
+            })
+            .into_any_element()
     }
 
-    // ---- Full-screen player ------------------------------------------------------------
+    fn volume_wheel(&mut self, event: &gpui::ScrollWheelEvent, cx: &mut Context<Self>) {
+        let dy = f32::from(event.delta.pixel_delta(px(20.)).y);
+        if dy != 0. {
+            self.set_volume(self.volume + if dy > 0. { 0.05 } else { -0.05 });
+            cx.notify();
+        }
+    }
+
+    fn stage_volume(&self, cx: &mut Context<Self>) -> AnyElement {
+        let level = if self.muted { 0 } else { (self.volume * 100.0).round() as u32 };
+        div()
+            .id("stage-volume-pop")
+            .h(px(44.0))
+            .w(px(184.))
+            .pl(px(6.0))
+            .pr(px(14.0))
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .rounded_full()
+            .bg(rgba(GLASS))
+            .backdrop_blur(px(24.0))
+            .border_1()
+            .border_color(rgba(STROKE))
+            .shadow_lg()
+            .occlude()
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.dismiss_player_menu();
+                cx.notify();
+            }))
+            .on_scroll_wheel(cx.listener(|this, event: &gpui::ScrollWheelEvent, _, cx| this.volume_wheel(event, cx)))
+            .child(
+                action("s-mute", volume_glyph(self.muted, self.volume), self.muted).on_click(cx.listener(|this, _, _, cx| {
+                    this.muted = !this.muted;
+                    this.audio.mute(this.muted);
+                    cx.notify();
+                })),
+            )
+            .child(self.volume_slider(true, cx))
+            .child(
+                div()
+                    .w(px(28.0))
+                    .text_size(px(12.0))
+                    .text_color(rgba(SECONDARY))
+                    .child(format!("{level}")),
+            )
+            .into_any_element()
+    }
+
+    pub(crate) fn fluid_running(&self) -> bool {
+        self.stage_open()
+            && self.stage_backdrop == StageBackdrop::Fluid
+            && self.stage_layout != StageLayout::Bleed
+            && self.stage_art.is_some()
+            && self.playing
+            && !self.loading
+            && !self.reduced_motion
+    }
 
     /// The full-screen player's background, as chosen (the full-bleed layout always shows
     /// the cover itself).
-    pub(crate) fn stage_backdrop(&self, layout: StageLayout) -> AnyElement {
-        let fill = |image: Arc<RenderImage>| div().absolute().inset_0().child(img(image).object_fit(ObjectFit::Cover).size_full());
-        let mode = if layout == StageLayout::Bleed { StageBackdrop::Cover } else { self.stage_backdrop };
+    pub(crate) fn stage_backdrop(&mut self, layout: StageLayout, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let fill = |image: Arc<RenderImage>| {
+            div()
+                .absolute()
+                .inset_0()
+                .child(img(image).object_fit(ObjectFit::Cover).size_full())
+        };
+        let mode = if layout == StageLayout::Bleed {
+            StageBackdrop::Cover
+        } else {
+            self.stage_backdrop
+        };
         let mut back = div().absolute().inset_0().bg(rgb(0x0b0b0b));
         match mode {
             StageBackdrop::Ambient => {
@@ -290,8 +258,13 @@ impl NabyTune {
                 back = back.child(div().absolute().inset_0().bg(rgba(0x0000_0033)));
             }
             StageBackdrop::Cover => {
-                if let Some(cover) = self.cover_large.clone() {
-                    back = back.child(fill(cover).when(!self.cover_sharp, |d| d.blur(px(28.0))));
+                let image = if self.cover_sharp {
+                    self.cover_large.clone()
+                } else {
+                    self.stage_art.as_ref().map(|art| art.soft.clone()).or_else(|| self.ambient.clone())
+                };
+                if let Some(cover) = image {
+                    back = back.child(fill(cover));
                 }
                 // Darker towards the bottom and the left, where the text sits.
                 back = back
@@ -307,23 +280,48 @@ impl NabyTune {
                         gpui::linear_color_stop(gpui::hsla(0.0, 0.0, 0.0, 0.0), 0.6),
                     )));
             }
-            StageBackdrop::Gradient => {
-                let [a, b] = self.stage_art.as_ref().map_or([0x202020, 0x0b0b0b], |art| art.colors);
-                back = back.bg(gpui::linear_gradient(135.0, gpui::linear_color_stop(rgb(a), 0.0), gpui::linear_color_stop(rgb(b), 1.0)));
-            }
             StageBackdrop::Dark => {}
+            StageBackdrop::Fluid => {
+                if let Some(art) = &self.stage_art {
+                    let moving = self.fluid_running() && controls::is_visible(self.hwnd);
+                    if let Some(old) = self.fluid.update(&art.soft, moving, Instant::now()) {
+                        cx.drop_image(old, Some(window));
+                    }
+                    if let Some(image) = self.fluid.image() {
+                        back = back.child(fill(image));
+                    }
+                }
+            }
         }
         back.into_any_element()
     }
 
     /// Cover, title and artist, seek line and transport, stacked to `width`.
-    pub(crate) fn stage_info(&mut self, track: &Track, cover: Option<gpui_ce_motion::Frame>, width: f32, centred: bool, cx: &mut Context<Self>) -> gpui::Div {
+    pub(crate) fn stage_info(
+        &mut self,
+        track: &Track,
+        cover: Option<gpui_ce_motion::Frame>,
+        width: f32,
+        centred: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
         let transport = self.transport(true, cx);
         let seek = self.seek_line("stage-seek", self.stage_seek.clone(), (width - 96.0).max(160.0), cx);
         let title_size = (width * 0.07).clamp(22.0, 32.0);
-        let mut column = div().w(px(width)).flex_none().flex().flex_col().gap_4().when(centred, |d| d.items_center());
+        let mut column = div()
+            .w(px(width))
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .when(centred, |d| d.items_center());
         if let Some(frame) = cover {
-            column = column.child(frame.apply(self.cover_art(self.cover_large.clone(), width, (width * 0.035).max(10.0)).shadow_lg()));
+            column = column.child(
+                frame.apply(
+                    self.cover_art(self.cover_large.clone(), width, (width * 0.035).max(10.0))
+                        .shadow_lg(),
+                ),
+            );
         }
         column
             .child(
@@ -340,10 +338,23 @@ impl NabyTune {
                             .items_center()
                             .gap_3()
                             .when(centred, |d| d.justify_center())
-                            .child(div().min_w_0().font_family(DISPLAY).text_size(px(title_size)).font_weight(FontWeight::BOLD).truncate().child(track.title.clone()))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .font_family(DISPLAY)
+                                    .text_size(px(title_size))
+                                    .font_weight(FontWeight::BOLD)
+                                    .truncate()
+                                    .child(track.title.clone()),
+                            )
                             .child(self.heart_button("stage-heart", (title_size * 0.55).clamp(14.0, 18.0), cx)),
                     )
-                    .child(div().max_w_full().flex().when(centred, |d| d.justify_center()).child(self.artist_link("stage-artist", track, title_size * 0.6, cx).text_color(rgba(0xffffffb3)))),
+                    .child(
+                        div().max_w_full().flex().when(centred, |d| d.justify_center()).child(
+                            self.artist_link("stage-artist", track, title_size * 0.6, cx)
+                                .text_color(rgba(0xffffffb3)),
+                        ),
+                    ),
             )
             .child(seek)
             .child(div().w_full().flex().justify_center().child(transport))
@@ -352,7 +363,8 @@ impl NabyTune {
     /// The whole window for the song, in the chosen layout over the chosen background.
     /// Every size follows the window, so a maximised window fills out rather than leaving
     /// a small player in one corner.
-    pub(crate) fn stage(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// The second value tells the root when the stage fully covers the page.
+    pub(crate) fn stage(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<(AnyElement, bool)> {
         if !self.full_screen {
             return None;
         }
@@ -363,7 +375,7 @@ impl NabyTune {
             self.stage_closing = Some(Instant::now());
         }
         let leaving = match self.stage_closing {
-            Some(at) if at.elapsed() >= CLOSE => {
+            Some(at) if self.reduced_motion || at.elapsed() >= CLOSE => {
                 self.stage_closing = None;
                 self.full_screen = false;
                 self.lyric_motion.scroll = MotionState::default();
@@ -384,14 +396,22 @@ impl NabyTune {
         };
         let enter = self.stage_motion.frame(
             Motion::new(Target::default().y(0.0).opacity(1.0))
-                .initial(Target::default().y(28.0).opacity(0.0))
+                .initial(if self.reduced_motion {
+                    Target::default().y(0.).opacity(1.)
+                } else {
+                    Target::default().y(28.0).opacity(0.0)
+                })
                 .transition(Transition::Spring(self.spring)),
             window,
             cx,
         );
         let cover_frame = self.stage_cover_motion.frame(
             Motion::new(Target::default().y(0.0).opacity(1.0))
-                .initial(Target::default().y(18.0).opacity(0.0))
+                .initial(if self.reduced_motion {
+                    Target::default().y(0.).opacity(1.)
+                } else {
+                    Target::default().y(18.0).opacity(0.0)
+                })
                 .transition(Transition::Spring(self.spring)),
             window,
             cx,
@@ -399,9 +419,9 @@ impl NabyTune {
         let viewport = window.viewport_size();
         let (vw, vh) = (f32::from(viewport.width), f32::from(viewport.height));
         let area = (vh - 52.0 - 40.0).max(240.0);
-        let rail = self.stage_rail(cx);
+        let rail = self.stage_controls(vh, cx);
         let layout = self.stage_layout;
-        let backdrop = self.stage_backdrop(layout);
+        let backdrop = self.stage_backdrop(layout, window, cx);
 
         let caption = |id: &'static str, glyph: &'static str, area: WindowControlArea, close: bool| {
             div()
@@ -444,7 +464,14 @@ impl NabyTune {
                             .items_baseline()
                             .text_size(px(15.0))
                             .child(div().font_family(DISPLAY).font_weight(FontWeight::SEMIBOLD).child("Naby"))
-                            .child(div().font_family("Georgia").italic().text_size(px(16.0)).text_color(rgba(0xffffffd9)).child("Tune")),
+                            .child(
+                                div()
+                                    .font_family("Georgia")
+                                    .italic()
+                                    .text_size(px(16.0))
+                                    .text_color(rgba(0xffffffd9))
+                                    .child("Tune"),
+                            ),
                     ),
             );
         let top = div()
@@ -458,7 +485,13 @@ impl NabyTune {
                 this.set_full_screen(false);
                 cx.notify();
             })))
-            .child(div().id("stage-drag").flex_1().h_full().window_control_area(WindowControlArea::Drag))
+            .child(
+                div()
+                    .id("stage-drag")
+                    .flex_1()
+                    .h_full()
+                    .window_control_area(WindowControlArea::Drag),
+            )
             .child(
                 div()
                     .flex()
@@ -477,14 +510,22 @@ impl NabyTune {
             blur_step: 1.3,
             blur_max: 4.5,
         };
-        let subtitle = LyricStyle { text: 19.0, line_height: 26.0, gap: 0.0, pad: 0.0, anchor: 0.5, blur_step: 0.0, blur_max: 0.0 };
+        let subtitle = LyricStyle {
+            text: 19.0,
+            line_height: 26.0,
+            gap: 0.0,
+            pad: 0.0,
+            anchor: 0.5,
+            blur_step: 0.0,
+            blur_max: 0.0,
+        };
 
         let body: AnyElement = match layout {
             // Cover and controls beside the lyrics, the pair centred as one group.
             StageLayout::Side => {
                 let size = (area * 0.62).min(vw * 0.3).clamp(240.0, 640.0);
                 let gap = (vw * 0.05).clamp(40.0, 110.0);
-                let room = ((vw - 64.0 - 64.0 - RAIL_ROOM).min(1500.0) - size - gap).max(200.0);
+                let room = ((vw - 128.0).min(1500.0) - size - gap).max(200.0);
                 // The lyrics get a column of their own width, sized from the window and the
                 // cover, never from the song: the group (cover, gap, column) then sits in the
                 // same place for every song, whether its lines are short or long, and the
@@ -497,7 +538,7 @@ impl NabyTune {
                     .flex()
                     .justify_center()
                     .pl(px(64.0))
-                    .pr(px(64.0 + RAIL_ROOM - 40.0))
+                    .pr(px(64.0))
                     .pb(px(40.0))
                     .child(
                         div()
@@ -512,10 +553,18 @@ impl NabyTune {
             }
             // Everything on one axis: the cover, the title, the sung line as a subtitle, controls.
             StageLayout::Center => {
-                let size = (area * 0.5).min(vw * 0.4).clamp(220.0, 600.0);
+                let size = (area * 0.5).min(vw * 0.4).min(area - 304.).clamp(180.0, 600.0);
                 let cover = cover_frame.apply(self.cover_art(self.cover_large.clone(), size, (size * 0.035).max(10.0)).shadow_lg());
                 // The subtitle reads from across the room: a size up from the card's.
-                let line = self.subtitle_line(&LyricStyle { text: 24.0, line_height: 32.0, ..subtitle }, window, cx);
+                let line = self.subtitle_line(
+                    &LyricStyle {
+                        text: 24.0,
+                        line_height: 32.0,
+                        ..subtitle
+                    },
+                    window,
+                    cx,
+                );
                 let info = self.stage_info(&track, None, size.max(360.0), true, cx);
                 div()
                     .size_full()
@@ -523,10 +572,10 @@ impl NabyTune {
                     .flex_col()
                     .items_center()
                     .justify_center()
-                    .gap_4()
-                    .pb(px(40.0))
+                    .gap_2()
+                    .pb(px(22.0))
                     .child(cover)
-                    .child(div().w(px((vw * 0.7).min(1000.0))).h(px(116.0)).child(line))
+                    .child(div().w(px((vw * 0.7).min(1000.0))).h(px(104.0)).overflow_hidden().child(line))
                     .child(info)
                     .into_any_element()
             }
@@ -535,14 +584,18 @@ impl NabyTune {
                 let title = (vh * 0.065).clamp(34.0, 76.0);
                 let seek = self.seek_line("stage-seek", self.stage_seek.clone(), (vw * 0.28).clamp(260.0, 520.0), cx);
                 let transport = self.transport(true, cx);
-                let lyrics_width = vw * 0.42 - RAIL_ROOM * 0.5;
-                let lyrics = self.lyric_column(&lyric_style((vh * 0.032).min(lyrics_width * 0.06).clamp(20.0, 40.0), 0.45), window, cx);
+                let lyrics_width = vw * 0.42;
+                let lyrics = self.lyric_column(
+                    &lyric_style((vh * 0.032).min(lyrics_width * 0.06).clamp(20.0, 40.0), 0.45),
+                    window,
+                    cx,
+                );
                 div()
                     .size_full()
                     .flex()
                     .gap(px(64.0))
                     .pl(px(64.0))
-                    .pr(px(RAIL_ROOM + 12.0))
+                    .pr(px(60.0))
                     .pb(px(48.0))
                     .child(
                         div()
@@ -563,9 +616,17 @@ impl NabyTune {
                                     .text_size(px(title))
                                     .line_height(px(title * 1.08))
                                     .font_weight(FontWeight::BLACK)
+                                    .line_clamp(6)
                                     .child(track.title.clone()),
                             )
-                            .child(div().text_center().text_size(px(title * 0.36)).text_color(rgba(0xffffffcc)).child(track.artist.clone()))
+                            .child(
+                                div()
+                                    .text_center()
+                                    .text_size(px(title * 0.36))
+                                    .line_clamp(2)
+                                    .text_color(rgba(0xffffffcc))
+                                    .child(track.artist.clone()),
+                            )
                             .child(div().pt_3().child(seek))
                             .child(transport),
                     )
@@ -574,8 +635,12 @@ impl NabyTune {
             }
             // The words are the show: lyrics large across the middle, the song small below.
             StageLayout::Lyrics => {
-                let lyrics_width = (vw * 0.74).min(1150.0).min(vw - 2.0 * RAIL_ROOM - 24.0);
-                let lyrics = self.lyric_column(&lyric_style((vh * 0.054).min(lyrics_width * 0.06).clamp(24.0, 66.0), 0.45), window, cx);
+                let lyrics_width = (vw * 0.74).min(1150.0).min(vw - 96.0);
+                let lyrics = self.lyric_column(
+                    &lyric_style((vh * 0.054).min(lyrics_width * 0.06).clamp(24.0, 66.0), 0.45),
+                    window,
+                    cx,
+                );
                 let seek = self.seek_line("stage-seek", self.stage_seek.clone(), (vw * 0.26).clamp(240.0, 480.0), cx);
                 let transport = self.transport(true, cx);
                 div()
@@ -609,8 +674,20 @@ impl NabyTune {
                                             .min_w_0()
                                             .flex()
                                             .flex_col()
-                                            .child(div().text_size(px(15.0)).font_weight(FontWeight::SEMIBOLD).truncate().child(track.title.clone()))
-                                            .child(div().text_size(px(13.0)).text_color(rgba(SECONDARY)).truncate().child(track.artist.clone())),
+                                            .child(
+                                                div()
+                                                    .text_size(px(15.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .truncate()
+                                                    .child(track.title.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(13.0))
+                                                    .text_color(rgba(SECONDARY))
+                                                    .truncate()
+                                                    .child(track.artist.clone()),
+                                            ),
                                     ),
                             )
                             .child(div().flex().flex_col().items_center().gap_1().child(transport).child(seek))
@@ -618,41 +695,168 @@ impl NabyTune {
                     )
                     .into_any_element()
             }
-            // A glass card floating in the middle: cover, the sung line, controls.
             StageLayout::Card => {
-                let size = (area * 0.5).min(vw * 0.3).clamp(300.0, 420.0);
-                let cover = cover_frame.apply(self.cover_art(self.cover_large.clone(), size, 14.0).shadow_md());
-                let line = self.subtitle_line(&LyricStyle { text: 16.0, ..subtitle }, window, cx);
-                let info = self.stage_info(&track, None, size, true, cx);
+                let inks = sleeve::Inks::from_cover(self.cover.as_deref());
+                let side = (vw * 0.42).min(area * 0.80).clamp(356., 552.);
+                let margin = (side * 0.085).max(24.);
+                let width = side - 2. * margin;
+                let cover = cover_frame.apply(self.cover_art(self.cover_large.clone(), side, 0.));
+                let info = self.stage_info(&track, None, width, false, cx);
+                let line = self.subtitle_line(
+                    &LyricStyle {
+                        text: (side * 0.048).clamp(17., 24.),
+                        ..subtitle
+                    },
+                    window,
+                    cx,
+                );
+                let panel = div()
+                    .size(px(side))
+                    .flex_none()
+                    .px(px(margin))
+                    .py(px(margin * 0.85))
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .bg(rgb(inks.matte))
+                    .child(info)
+                    .child(div().w_full().h(px(1.)).mt(px(margin * 0.62)).bg(rgba((inks.accent << 8) | 0x40)))
+                    .child(
+                        div()
+                            .w_full()
+                            .mt(px(margin * 0.36))
+                            .h(px(side * 0.25))
+                            .overflow_hidden()
+                            .child(line),
+                    );
                 div()
                     .size_full()
                     .flex()
                     .items_center()
                     .justify_center()
-                    .pb(px(40.0))
+                    .pb(px(16.))
                     .child(
                         div()
-                            .p(px(24.0))
                             .flex()
-                            .flex_col()
                             .items_center()
-                            .gap_3()
-                            .rounded(px(28.0))
-                            .bg(rgba(0x1414_1466))
-                            .backdrop_blur(px(40.0))
-                            .border_1()
-                            .border_color(rgba(0xffffff1a))
+                            .rounded(px(9.))
+                            .overflow_hidden()
                             .shadow_lg()
                             .child(cover)
-                            .child(div().w(px(size)).h(px(76.0)).child(line))
+                            .child(panel),
+                    )
+                    .into_any_element()
+            }
+            StageLayout::Vinyl => {
+                let side = (area * 0.69).min(vw * 0.32).clamp(236., 520.);
+                let disc = record_sleeve(
+                    side,
+                    self.cover_large.clone(),
+                    self.stage_art.as_ref().map_or(0xc0674b, |a| a.colors[0]),
+                );
+                let info = self.stage_info(&track, None, (vw * 0.34).clamp(322., 480.), false, cx);
+                let words = self.subtitle_line(
+                    &LyricStyle {
+                        text: (vh * 0.03).clamp(18., 36.),
+                        ..subtitle
+                    },
+                    window,
+                    cx,
+                );
+                div()
+                    .size_full()
+                    .pb(px(30.))
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .items_center()
+                    .gap_5()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px((vw * 0.055).min(96.)))
+                            .child(cover_frame.apply(disc))
                             .child(info),
                     )
+                    .child(
+                        div()
+                            .w(px((vw * 0.78).min(960.)))
+                            .h(px((area * 0.22).min(158.)))
+                            .overflow_hidden()
+                            .child(words),
+                    )
+                    .into_any_element()
+            }
+            StageLayout::Panorama => {
+                let side = (area * 0.72).min(vw * 0.31).min(area - 188.).clamp(214., 600.);
+                let width = (vw * 0.50).min(890.);
+                let words = self.lyric_column(&lyric_style((vh * 0.044).min(width * 0.064).clamp(22., 52.), 0.45), window, cx);
+                let info = self.stage_info(&track, Some(cover_frame), side, true, cx);
+                div()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px((vw * 0.06).min(120.)))
+                    .pb(px(24.))
+                    .child(div().flex_none().h_full().w(px(width)).py_4().child(words))
+                    .child(info)
+                    .into_any_element()
+            }
+            StageLayout::Cinema => {
+                let word_style = lyric_style((vh * 0.062).clamp(28., 74.), 0.5);
+                let words = if self.lyrics_synced {
+                    self.subtitle_line(&word_style, window, cx)
+                } else {
+                    self.lyric_column(&lyric_style(24., 0.5), window, cx)
+                };
+                let seek = self.seek_line("stage-seek", self.stage_seek.clone(), (vw * 0.52).min(760.), cx);
+                let controls = self.transport(true, cx);
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .py(px(32.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .max_w(px(vw * 0.76))
+                            .child(self.cover_art(self.cover.clone(), 48., 6.))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_size(px(16.))
+                                            .child(track.title.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_color(rgba(SECONDARY))
+                                            .text_size(px(14.))
+                                            .child(track.artist.clone()),
+                                    ),
+                            )
+                            .child(self.heart_button("stage-heart", 16., cx)),
+                    )
+                    .child(div().flex_1().min_h_0().w(px((vw * 0.78).min(1280.))).child(words))
+                    .child(div().flex().flex_col().items_center().gap_3().child(seek).child(controls))
                     .into_any_element()
             }
         };
 
         let drop = leaving.map_or(0.0, |k| k * vh * 0.75);
-        Some(
+        let covers_page = leaving.is_none() && !enter.is_animating();
+        Some((
             div()
                 .absolute()
                 .left_0()
@@ -669,88 +873,268 @@ impl NabyTune {
                             .flex()
                             .flex_col()
                             .child(backdrop)
-                            .children(self.visualizer(window))
                             .child(top)
                             .child(div().flex_1().min_h_0().child(body))
                             .child(rail),
                     ),
                 )
                 .into_any_element(),
-        )
+            covers_page,
+        ))
     }
 
-    pub(crate) fn layout_menu_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let header = |text: &'static str| {
-            div().px(px(10.0)).pt(px(6.0)).pb(px(4.0)).text_size(px(11.0)).font_weight(FontWeight::SEMIBOLD).text_color(rgba(TERTIARY)).child(text)
-        };
-        let item = |id: (&'static str, usize), name: &'static str, selected: bool| {
+    fn layout_menu_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let header = |name: &'static str| {
             div()
-                .id(id)
-                .h(px(32.0))
-                .px(px(10.0))
+                .pt_1()
+                .pb_1()
+                .text_color(rgba(SECONDARY))
+                .text_size(px(12.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(t(name))
+        };
+        let choice = |id: (&'static str, usize), label: &'static str, selected: bool| {
+            controls::control(div().id(id), label)
                 .flex()
                 .items_center()
-                .justify_between()
-                .rounded(px(8.0))
+                .gap_1()
+                .rounded_md()
+                .border_1()
+                .border_color(rgba(0xffffff0d))
+                .bg(rgba(SUBTLE))
                 .cursor_pointer()
-                .text_size(px(13.0))
-                .text_color(if selected { rgb(0xffffff) } else { rgba(0xffffffcc) })
-                .when(selected, |d| d.bg(rgba(SUBTLE)).font_weight(FontWeight::SEMIBOLD))
-                .hover(|s| s.bg(rgba(SUBTLE)))
-                .child(name)
-                .child(div().size(px(6.0)).rounded_full().when(selected, |d| d.bg(rgb(accent()))))
+                .text_size(px(12.))
+                .text_color(rgba(0xffffffd9))
+                .hover(|s| s.bg(rgba(SUBTLE_STRONG)))
+                .when(selected, |d| {
+                    d.border_color(rgb(accent())).bg(rgba(0xffffff1c)).text_color(rgb(0xffffff))
+                })
         };
-        let mut card = div()
-            .id("layout-menu")
-            .w(px(220.0))
-            .p(px(6.0))
-            .flex()
-            .flex_col()
-            .gap(px(1.0))
-            .rounded(px(12.0))
-            .bg(rgba(GLASS))
-            .backdrop_blur(px(24.0))
-            .border_1()
-            .border_color(rgba(STROKE))
-            .shadow_lg()
-            .occlude()
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                this.layout_menu = false;
-                this.layout_menu_closed = Instant::now();
-                cx.notify();
-            }))
-            .child(header(t("LAYOUT")));
+        let mut layouts = div().flex().flex_wrap().gap(px(6.));
         for (n, layout) in StageLayout::ALL.into_iter().enumerate() {
-            card = card.child(item(("layout", n), layout.name(), layout == self.stage_layout).on_click(cx.listener(move |this, _, _, cx| {
-                this.stage_layout = layout;
-                settings::set("stage_layout", layout.key());
-                // A new column measures itself afresh.
-                this.lyric_motion.scroll = MotionState::default();
-                this.stage_cover_motion = MotionState::default();
-                cx.notify();
-            })));
+            layouts = layouts.child(
+                choice(("layout", n), layout.name(), self.stage_layout == layout)
+                    .w(px(91.))
+                    .h(px(58.))
+                    .justify_center()
+                    .flex_col()
+                    .child(layout_preview(layout))
+                    .child(layout.name())
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        app.stage_layout = layout;
+                        settings::set("stage_layout", layout.key());
+                        app.lyric_motion = LyricMotion::new(match &app.lyrics {
+                            Lyrics::Ready(lines) => lines.len(),
+                            _ => 0,
+                        });
+                        app.stage_cover_motion = MotionState::default();
+                        cx.notify();
+                    })),
+            );
         }
         let fixed = self.stage_layout == StageLayout::Bleed;
-        card = card.child(div().my(px(4.0)).mx(px(6.0)).h(px(1.0)).bg(rgba(STROKE))).child(header(t("BACKGROUND")));
-        let mut backgrounds = div().flex().flex_col().gap(px(1.0)).when(fixed, |d| d.opacity(0.4));
-        for (n, mode) in StageBackdrop::ALL.into_iter().enumerate() {
-            backgrounds = backgrounds.child(item(("backdrop", n), mode.name(), mode == self.stage_backdrop).on_click(cx.listener(move |this, _, _, cx| {
-                this.stage_backdrop = mode;
-                settings::set("stage_backdrop", mode.key());
-                cx.notify();
-            })));
+        let mut backgrounds = div().flex().flex_wrap().gap(px(6.));
+        let inks = sleeve::Inks::from_cover(self.cover.as_deref());
+        for (n, theme) in StageBackdrop::ALL.into_iter().enumerate() {
+            let (a, b, angle) = match theme {
+                StageBackdrop::Cover => (inks.paper, inks.ink, 90.),
+                StageBackdrop::Ambient => (inks.spot, inks.matte, 150.),
+                StageBackdrop::Fluid => (inks.accent, inks.spot, 45.),
+                StageBackdrop::Dark => (0x151515, 0, 135.),
+                StageBackdrop::SoftCover => (inks.spot, inks.ink, 70.),
+            };
+            let swatch = div()
+                .flex_none()
+                .size(px(17.))
+                .rounded_full()
+                .border_1()
+                .border_color(rgba(0xffffff22))
+                .bg(stage_gradient(a, b, angle));
+            backgrounds = backgrounds.child(
+                choice(("backdrop", n), theme.name(), theme == self.stage_backdrop)
+                    .h(px(34.))
+                    .w(px(123.))
+                    .px_2()
+                    .gap_2()
+                    .child(swatch)
+                    .child(div().truncate().child(theme.name()))
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        app.stage_backdrop = theme;
+                        settings::set("stage_backdrop", theme.key());
+                        cx.notify();
+                    })),
+            );
         }
-        let mut card = card.child(backgrounds).when(fixed, |d| {
-            d.child(div().px(px(10.0)).py(px(4.0)).text_size(px(11.0)).text_color(rgba(TERTIARY)).child(t("Full cover always uses the cover")))
-        });
-        card = card.child(div().my(px(4.0)).mx(px(6.0)).h(px(1.0)).bg(rgba(STROKE))).child(header(t("MOVES WITH THE MUSIC")));
-        for (n, visual) in visualizer::Visual::ALL.into_iter().enumerate() {
-            card = card.child(item(("visual", n), visual.name(), visual == self.visual).on_click(cx.listener(move |this, _, _, cx| {
-                this.visual = visual;
-                settings::set("visualizer", visual.key());
+        let desk = if self.desk_lyrics.is_some() {
+            t("Hide desktop lyrics")
+        } else {
+            t("Desktop lyrics")
+        };
+        div()
+            .id("layout-menu")
+            .w(px(412.))
+            .max_h(px(500.))
+            .overflow_y_scroll()
+            .p(px(13.))
+            .rounded(px(14.))
+            .bg(rgb(0x222225))
+            .border_1()
+            .border_color(rgba(0xffffff22))
+            .shadow_lg()
+            .occlude()
+            .on_mouse_down_out(cx.listener(|app, _, _, cx| {
+                app.dismiss_player_menu();
                 cx.notify();
-            })));
-        }
-        card
+            }))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(header("Layout"))
+                    .child(layouts)
+                    .child(header("Background"))
+                    .child(if fixed {
+                        div()
+                            .py_2()
+                            .text_color(rgba(SECONDARY))
+                            .text_size(px(13.))
+                            .child(t("Full cover always uses the cover"))
+                    } else {
+                        backgrounds
+                    })
+                    .child(div().my_2().h(px(1.)).bg(rgba(0xffffff15)))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(
+                                choice(("view-window", 0), t("Mini player"), self.mini.is_some())
+                                    .flex_1()
+                                    .h(px(36.))
+                                    .gap_2()
+                                    .justify_center()
+                                    .child(icon("\u{E8A7}", 14.))
+                                    .child(t("Mini player"))
+                                    .on_click(cx.listener(|app, _, _, cx| {
+                                        app.player_menu = None;
+                                        app.open_mini_player(cx);
+                                    })),
+                            )
+                            .child(
+                                choice(("view-window", 1), desk, self.desk_lyrics.is_some())
+                                    .flex_1()
+                                    .h(px(36.))
+                                    .gap_2()
+                                    .justify_center()
+                                    .child(icon("\u{E7F4}", 14.))
+                                    .child(desk)
+                                    .on_click(cx.listener(|app, _, _, cx| {
+                                        app.player_menu = None;
+                                        app.toggle_desktop_lyrics(cx);
+                                    })),
+                            ),
+                    ),
+            )
+    }
+}
+
+fn stage_gradient(a: u32, b: u32, angle: f32) -> gpui::Background {
+    gpui::linear_gradient(angle, gpui::linear_color_stop(rgb(a), 0.), gpui::linear_color_stop(rgb(b), 1.))
+}
+
+/// A miniature diagram for each arrangement. Keep the labels readable at
+/// native DPI and avoid loading duplicate artwork just to show the menu.
+fn layout_preview(layout: StageLayout) -> gpui::Div {
+    let tile = |s: f32| div().size(px(s)).rounded(px(2.)).bg(rgba(0xffffffcc));
+    let lines = || {
+        div().flex().flex_col().gap(px(3.)).children(
+            [17., 12., 16.]
+                .into_iter()
+                .map(|width| div().w(px(width)).h(px(2.)).rounded_full().bg(rgba(0xffffff99))),
+        )
+    };
+    let item = div()
+        .flex()
+        .gap(px(4.))
+        .items_center()
+        .justify_center()
+        .w(px(48.))
+        .h(px(25.))
+        .rounded(px(3.));
+    match layout {
+        StageLayout::Side => item.child(tile(17.)).child(lines()),
+        StageLayout::Panorama => item.child(lines()).child(tile(17.)),
+        StageLayout::Bleed => item.bg(rgba(0xffffff40)).child(lines()),
+        StageLayout::Lyrics => item.child(lines()),
+        StageLayout::Vinyl => item.child(tile(17.)).child(tile(17.).rounded_full()),
+        StageLayout::Card => item.bg(rgba(0xffffff29)).child(tile(21.)).child(lines()),
+        StageLayout::Center => item
+            .flex_col()
+            .child(tile(13.))
+            .child(div().w(px(22.)).h(px(2.)).bg(rgba(0xffffffbb))),
+        StageLayout::Cinema => item
+            .flex_col()
+            .child(div().w(px(38.)).h(px(4.)).bg(rgba(0xffffffcc)))
+            .child(div().w(px(18.)).h(px(1.)).bg(rgba(0xffffffaa))),
+    }
+}
+
+fn record_sleeve(side: f32, art: Option<Arc<RenderImage>>, label: u32) -> gpui::Div {
+    let disc = side * 0.975;
+    let mut record = div()
+        .absolute()
+        .right_0()
+        .top(px((side - disc) * 0.5))
+        .size(px(disc))
+        .rounded_full()
+        .bg(stage_gradient(0x303039, 0x07070a, 125.))
+        .shadow_lg();
+    for i in 0..23 {
+        let inset = disc * (0.03 + i as f32 * 0.013);
+        record = record.child(
+            div()
+                .absolute()
+                .top(px(inset))
+                .left(px(inset))
+                .size(px(disc - inset * 2.))
+                .rounded_full()
+                .border_1()
+                .border_color(rgba(if i % 5 == 0 { 0xffffff26 } else { 0xffffff0e })),
+        );
+    }
+    let label = div()
+        .absolute()
+        .top(px(disc * 0.345))
+        .left(px(disc * 0.345))
+        .size(px(disc * 0.31))
+        .rounded_full()
+        .bg(rgb(label))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(div().size(px(10.)).rounded_full().bg(rgb(0x171617)));
+    div()
+        .relative()
+        .h(px(side))
+        .w(px(side * 1.44))
+        .child(record.child(label))
+        .child(artwork(art, side, 4.).bg(rgb(0x252529)).shadow_lg())
+}
+
+#[test]
+fn stage_theme_keys_round_trip() {
+    for design in StageLayout::ALL {
+        assert!(StageLayout::from_key(design.key()) == Some(design));
+    }
+    assert_eq!(
+        StageBackdrop::ALL.map(StageBackdrop::key),
+        ["ambient", "soft", "cover", "dark", "fluid"]
+    );
+    for old in ["gradient", "twilight", "pacific", "ember", "graphite"] {
+        assert!(StageBackdrop::from_key(old).is_none());
+    }
+    for wall in StageBackdrop::ALL {
+        assert!(StageBackdrop::from_key(wall.key()) == Some(wall));
     }
 }

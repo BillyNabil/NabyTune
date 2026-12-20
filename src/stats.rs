@@ -200,19 +200,34 @@ pub fn hidden_path() -> Option<PathBuf> {
 }
 
 impl Hidden {
-    /// The hidden songs and artists in `path`; nothing hidden if it's missing or unreadable.
-    pub fn load(path: &Path) -> Hidden {
-        let Some(v) = std::fs::read(path).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else { return Hidden::default() };
-        let text = |v: &Value, k: &str| v[k].as_str().unwrap_or_default().to_string();
-        let songs = v["songs"]
-            .as_array()
-            .map(|a| a.iter().filter(|s| s["id"].as_str().is_some_and(|id| !id.is_empty())).map(|s| HiddenSong { id: text(s, "id"), title: text(s, "title"), artist: text(s, "artist") }).collect())
-            .unwrap_or_default();
-        let artists = v["artists"].as_array().map(|a| a.iter().filter_map(Value::as_str).filter(|s| !s.trim().is_empty()).map(str::to_string).collect()).unwrap_or_default();
-        Hidden { songs, artists }
+    /// Missing is a new profile. A damaged privacy list cannot establish
+    /// what may be displayed in Stats or shared in a Blend.
+    pub fn load(path: &Path) -> anyhow::Result<Hidden> {
+        let text = match std::fs::read_to_string(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Hidden::default()),
+            other => other?,
+        };
+        let v: Value = serde_json::from_str(text.trim_start_matches('\u{feff}'))?;
+        let rows = v["songs"].as_array().ok_or_else(|| anyhow::anyhow!("missing hidden songs"))?;
+        let names = v["artists"].as_array().ok_or_else(|| anyhow::anyhow!("missing hidden artists"))?;
+        let mut hidden = Hidden::default();
+        for song in rows {
+            let id = song["id"].as_str().filter(|s| !s.trim().is_empty()).ok_or_else(|| anyhow::anyhow!("invalid hidden song"))?;
+            hidden.songs.push(HiddenSong {
+                id: id.to_string(),
+                title: song["title"].as_str().unwrap_or_default().to_string(),
+                artist: song["artist"].as_str().unwrap_or_default().to_string(),
+            });
+        }
+        for name in names {
+            let artist = name.as_str().filter(|s| !s.trim().is_empty()).ok_or_else(|| anyhow::anyhow!("invalid hidden artist"))?;
+            hidden.artists.push(artist.to_string());
+        }
+        Ok(hidden)
     }
 
     pub fn save(&self, path: &Path) -> anyhow::Result<()> {
+        Self::load(path)?;
         let songs: Vec<Value> = self.songs.iter().map(|s| json!({ "id": s.id, "title": s.title, "artist": s.artist })).collect();
         replace_file(path, &serde_json::to_string_pretty(&json!({ "songs": songs, "artists": self.artists }))?)
     }
@@ -572,8 +587,8 @@ pub fn split_artists(line: &str) -> Vec<String> {
             let start = from + i;
             let end = start + name.len();
             // Whole names only: "malcolm x" mustn't match inside "malcolm xavier".
-            let before = lower[..start].chars().next_back().map_or(true, |c| !c.is_alphanumeric());
-            let after = lower[end..].chars().next().map_or(true, |c| !c.is_alphanumeric());
+            let before = lower[..start].chars().next_back().is_none_or(|c| !c.is_alphanumeric());
+            let after = lower[end..].chars().next().is_none_or(|c| !c.is_alphanumeric());
             if before && after {
                 kept.push((start, end));
             }
@@ -702,7 +717,7 @@ impl Summary {
 fn favourite(values: &[f32]) -> Option<usize> {
     let mut best: Option<usize> = None;
     for (i, &v) in values.iter().enumerate() {
-        if v > 0.0 && best.map_or(true, |b| v > values[b]) {
+        if v > 0.0 && best.is_none_or( |b| v > values[b]) {
             best = Some(i);
         }
     }
@@ -1269,20 +1284,24 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("nabytune-stats-hidden-{}", std::process::id()));
         let path = dir.join("stats_hidden.json");
         let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(Hidden::load(&path), Hidden::default());
+        assert_eq!(Hidden::load(&path).unwrap(), Hidden::default());
         let mut hidden = Hidden::default();
         hidden.hide_song("vid1", "Hati-Hati di Jalan \"live\" \u{1F3B5}", "Tulus");
         hidden.hide_artist("Earth, Wind & Fire");
         hidden.save(&path).unwrap();
-        assert_eq!(Hidden::load(&path), hidden);
+        assert_eq!(Hidden::load(&path).unwrap(), hidden);
         // Saving again replaces it; nothing is left beside it.
         hidden.show_song("vid1");
         hidden.save(&path).unwrap();
-        assert_eq!(Hidden::load(&path), hidden);
+        assert_eq!(Hidden::load(&path).unwrap(), hidden);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
-        // A file that doesn't read hides nothing.
-        std::fs::write(&path, b"{not json").unwrap();
-        assert_eq!(Hidden::load(&path), Hidden::default());
+        for bad in ["{not json", "{}", r#"{"songs":[{}],"artists":[]}"#, r#"{"songs":[],"artists":[null]}"#] {
+            std::fs::write(&path, bad).unwrap();
+            assert!(Hidden::load(&path).is_err());
+            assert!(hidden.save(&path).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), bad);
+        }
+        assert!(Hidden::load(&dir).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

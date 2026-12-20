@@ -21,12 +21,8 @@ enum Strip {
 /// A choice in a segmented control was picked.
 type Pick<T> = fn(&mut NabyTune, T, &mut Window, &mut Context<NabyTune>);
 
-/// The lyric sources, as Settings › Lyrics › Preferred source offers them ("" is the best).
 /// Settings › Playback › Crossfade: (seconds, label).
 const CROSSFADES: [(u32, &str); 6] = [(0, "Off"), (2, "2 s"), (4, "4 s"), (6, "6 s"), (8, "8 s"), (12, "12 s")];
-
-const SOURCES: [(&str, &str); 5] =
-    [("", "Best available"), ("LyricsPlus", "LyricsPlus"), ("LRCLIB", "LRCLIB"), ("KuGou", "KuGou"), ("YouTube Music", "YouTube Music")];
 
 const SLEEP_CHOICES: [(Sleep, &str); 7] = [
     (Sleep::Off, "Off"),
@@ -58,12 +54,12 @@ fn link_button(id: &'static str, label: &'static str, url: &'static str, cx: &mu
         .gap_2()
         .rounded(px(6.0))
         .cursor_pointer()
-        .text_size(px(13.0))
+        .text_size(crate::controls::text(13.0))
         .border_1()
         .border_color(rgba(STROKE))
         .bg(rgba(SUBTLE_STRONG))
         .hover(|s| s.bg(rgba(0xffffff26)))
-        .child(div().font_family(ICONS).text_size(px(12.0)).child("\u{E8A7}"))
+        .child(div().font_family(ICONS).text_size(crate::controls::text(12.0)).child("\u{E8A7}"))
         .child(t(label))
         .on_click(cx.listener(move |_, _, _, cx| cx.open_url(url)))
 }
@@ -80,7 +76,7 @@ pub(crate) fn support_buttons(cx: &mut Context<NabyTune>) -> gpui::Div {
             .gap_2()
             .rounded_full()
             .cursor_pointer()
-            .text_size(px(13.0))
+            .text_size(crate::controls::text(13.0))
             .font_weight(FontWeight::SEMIBOLD)
             .map(|d| {
                 if primary {
@@ -89,7 +85,7 @@ pub(crate) fn support_buttons(cx: &mut Context<NabyTune>) -> gpui::Div {
                     d.bg(rgba(SUBTLE_STRONG)).border_1().border_color(rgba(STROKE)).hover(|s| s.bg(rgba(0xffffff26)))
                 }
             })
-            .child(div().font_family(ICONS).text_size(px(12.0)).child("\u{E8A7}"))
+            .child(div().font_family(ICONS).text_size(crate::controls::text(12.0)).child("\u{E8A7}"))
             .child(label)
             .on_click(cx.listener(move |_, _, _, cx| cx.open_url(url)))
     };
@@ -105,7 +101,7 @@ fn section(title: &'static str, rows: Vec<AnyElement>) -> gpui::Div {
         }
         card = card.child(row);
     }
-    div().flex().flex_col().gap_2().child(div().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).child(t(title))).child(card)
+    div().flex().flex_col().gap_2().child(div().text_size(crate::controls::text(14.0)).font_weight(FontWeight::SEMIBOLD).child(t(title))).child(card)
 }
 
 /// One setting: its name (translated here) and a line about it on the left, its control on the right.
@@ -124,8 +120,8 @@ fn row(title: &'static str, hint: impl Into<SharedString>, control: impl IntoEle
                 .flex()
                 .flex_col()
                 .gap(px(2.0))
-                .child(div().text_size(px(14.0)).child(t(title)))
-                .child(div().text_size(px(12.0)).text_color(rgba(SECONDARY)).child(hint.into())),
+                .child(div().text_size(crate::controls::text(14.0)).child(t(title)))
+                .child(div().text_size(crate::controls::text(12.0)).text_color(rgba(SECONDARY)).child(hint.into())),
         )
         .child(control)
         .into_any_element()
@@ -133,8 +129,8 @@ fn row(title: &'static str, hint: impl Into<SharedString>, control: impl IntoEle
 
 /// An on/off switch, Windows 11's shape in NabyTune's accent.
 pub(crate) fn switch(id: &'static str, on: bool) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
+    crate::controls::control(div().id(id), id.replace(['-', '_'], " ")).role(gpui::Role::Switch)
+        .aria_toggled(if on { gpui::Toggled::True } else { gpui::Toggled::False })
         .flex_none()
         .w(px(40.0))
         .h(px(20.0))
@@ -148,22 +144,68 @@ pub(crate) fn switch(id: &'static str, on: bool) -> gpui::Stateful<gpui::Div> {
 }
 
 impl NabyTune {
+    pub(crate) fn show_settings_group(&mut self, group: usize, cx: &mut Context<Self>) {
+        self.settings_query.clear();
+        self.settings_filter.update(cx, |field,cx| field.clear_text(cx));
+        self.settings_group = group;
+        self.settings_motion.clear();
+        cx.notify();
+    }
+
     pub(crate) fn settings_page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let sections = vec![
-            self.support_section(cx),
-            self.account_section(cx),
-            self.appearance_section(cx),
-            self.playback_section(cx),
-            self.lossless_section(cx),
-            self.lyrics_section(window, cx),
-            self.integrations_section(cx),
-            self.shortcuts_section(),
-            self.about_section(cx),
-        ];
+        let groups = ["All", "Home", "Playback", "Lyrics", "Privacy", "Appearance", "Help", "Account", "Audio", "Library", "Integrations", "Updates"];
+        let tabs = self.segmented("settings-group", groups.iter().enumerate().map(|(i, label)| (i, t(label).into())).collect(),
+            self.settings_group, |app, group, _, cx| app.show_settings_group(group, cx), cx);
+        let group = self.settings_group;
+        let query = &self.settings_query;
+        let show = |n: usize, terms: &[&'static str]| {
+            if query.is_empty() { return group == 0 || group == n; }
+            terms.iter().copied().chain([groups[n]]).any(|term| term.to_lowercase().contains(query) || t(term).to_lowercase().contains(query))
+        };
+        let mut sections = Vec::new();
+        if show(1, &["Refresh Home","Recommended for you","Played lately","Show mixes first","Your playlists"]) { sections.push(self.home_preferences(cx)); }
+        if show(7, &["Sign in","Likes","YouTube Music","Sync now"]) { sections.push(self.account_section(cx)); }
+        if show(4, &["Discord","Blend","Local music on Discord","Online lyrics for local files","Listening history"]) { sections.push(self.privacy_preferences(cx)); }
+        if show(9, &["On this PC","Folders","Artwork cache","Stats"]) {
+            sections.push(section("Library", vec![
+                row("On this PC", t("Manage local folders, playlists and backups"),
+                    crate::library_page::button("library-manage", "\u{E8B7}", t("Library"), false)
+                    .on_click(cx.listener(|app,_,_,cx| { app.open_playlist = None; app.go_to(crate::Tab::Library); cx.notify(); }))),
+                row("Artwork cache", format!("{:.1} MiB", self.art_bytes as f64 / 1048576.0),
+                    crate::library_page::button("cache-clear","\u{E74D}",t("Clear cache"),false)
+                    .on_click(cx.listener(|app,_,_,cx| {
+                        app.art.clear();
+                        app.art_order.clear();
+                        app.art_failed.clear();
+                        app.art_bytes = 0;
+                        app.extras_cache.clear();
+                        app.note(t("Memory cache cleared"),cx);
+                    }))),
+                row("Stats", t("Hide songs or clear listening history"), crate::library_page::button("stats-data", "\u{E9D9}", t("Stats"), false)
+                    .on_click(cx.listener(|app,_,_,cx| app.open_stats(cx)))),
+            ]));
+        }
+        if show(10, &["Windows","Tray","Discord","Listen along relay","Mini player","Desktop lyrics"]) { sections.push(self.integrations_section(cx)); }
+        if show(5, &["Accent","Language","Reduce motion","Accessibility","Text size","Increase contrast","Material"]) {
+            sections.push(self.appearance_section(cx));
+            sections.push(self.accessibility_preferences(cx));
+        }
+        if show(2, &["Autoplay","Crossfade","Equalizer","Sleep timer","Volume","Normalize"]) { sections.push(self.playback_section(cx)); }
+        if show(8, &["Quality","Lossless","Addon","Audio"]) { sections.push(self.lossless_section(cx)); }
+        if show(3, &["LRC","Lyric language","Lyric size","Lyric font","Alignment","Blur other lines","Karaoke","Timing","Romaji"]) { sections.push(self.lyrics_section(window, cx)); }
+        if show(6, &["Shortcuts","Support","Keyboard shortcuts"]) {
+            sections.push(self.shortcuts_section());
+            sections.push(self.support_section(cx));
+        }
+        if show(11, &["About","Version","Check for updates"]) { sections.push(self.about_section(cx)); }
         if self.settings_motion.len() < sections.len() {
             self.settings_motion.resize_with(sections.len(), MotionState::default);
         }
-        let mut column = div().w_full().max_w(px(880.0)).flex().flex_col().gap_6().child(Self::heading(t("Settings"), 30.0));
+        let mut column = div().w_full().max_w(px(880.0)).flex().flex_col().gap_6().child(Self::heading(t("Settings"), 30.0))
+            .child(self.settings_filter.clone())
+            .child(tabs.justify_start())
+            .when(sections.is_empty(), |d| d.child(t("No settings found")))
+            .when(settings::save_failed(), |d| d.child(div().text_color(rgb(0xffbd82)).child(t("Settings could not be saved. Check folder access and free space."))));
         for (i, section) in sections.into_iter().enumerate() {
             let rise = self.rise(i);
             let frame = self.settings_motion[i].frame(rise, window, cx);
@@ -171,7 +213,7 @@ impl NabyTune {
         }
         // A readable column in the middle of the page, however wide the window.
         div()
-            .id("settings")
+            .id(("settings", self.settings_group))
             .size_full()
             .overflow_y_scroll()
             .px(px(32.0))
@@ -182,6 +224,67 @@ impl NabyTune {
             .items_center()
             .child(column)
             .into_any_element()
+    }
+
+    fn preference(&self, key: &'static str, label: &'static str, hint: &'static str, default: bool, cx: &mut Context<Self>) -> AnyElement {
+        let on = settings::get(key).map_or(default, |v| v == "1");
+        row(label, t(hint), switch(key, on).aria_label(t(label)).on_click(cx.listener(move |app, _, _, cx| {
+            settings::set(key, if on { "0" } else { "1" });
+            match key {
+                "keep_history" => {
+                    if on { app.listen_flush(); }
+                    else if app.playback_active() {
+                        app.listen_start();
+                        let heard = app.audio.status().progress;
+                        if let Some(l) = app.listening.as_mut() { l.reset(heard); }
+                    }
+                }
+                "share_name" | "blend_likes" => app.discard_blend_preview(),
+                "local_presence" => app.local_presence = !on,
+                "local_lyrics" => {
+                    app.local_lyrics = !on;
+                    if app.current().is_some_and(|tr| crate::local::is_local(&tr.video_id)) {
+                        app.retry_lyrics(cx);
+                    }
+                }
+                "reduce_motion" => app.reduced_motion = !on,
+                "high_contrast" => app.high_contrast = !on,
+                "home_picks" if !on => app.recommend(false, cx),
+                _ => {}
+            }
+            cx.notify();
+        })))
+    }
+
+    fn home_preferences(&self, cx: &mut Context<Self>) -> gpui::Div {
+        section("Home", vec![
+            self.preference("home_mixes_first", "Show mixes first", "Place Song Mixes above your recent songs and picks", true, cx),
+            self.preference("home_resume", "Jump back in", "Albums and playlists opened in this session", true, cx),
+            self.preference("home_playlists", "Your playlists", "Shortcuts to playlists in your library", true, cx),
+            self.preference("home_picks_first", "Picks before history", "Put recommendations above Played lately", true, cx),
+            self.preference("home_recent", "Played lately", "Keep your listening history on Home", true, cx),
+            self.preference("home_picks", "Recommended for you", "Find more music based on your recent online songs", true, cx),
+        ])
+    }
+
+    fn privacy_preferences(&self, cx: &mut Context<Self>) -> gpui::Div {
+        section("Privacy", vec![
+            self.preference("keep_history", "Listening history", "Save new plays in Stats and Played lately", true, cx),
+            self.preference("local_presence", "Local music on Discord", "Share local song titles and artists when Discord is enabled", false, cx),
+            self.preference("local_lyrics", "Online lyrics for local files", "Send title, artist and duration to lyric providers if there is no matching LRC or TTML", false, cx),
+            self.preference("share_name", "Share my first name", "Use your account name in new sessions and Blends", false, cx),
+            self.preference("blend_likes", "Include likes in Blend", "Songs hidden in Stats and local files always stay private", true, cx),
+        ])
+    }
+
+    fn accessibility_preferences(&self, cx: &mut Context<Self>) -> gpui::Div {
+        section("Accessibility", vec![
+            row("Text size", t("Adjust text in menus, lists and settings"),
+                self.segmented("text-scale", [90,100,110,120].into_iter().map(|n| (n, format!("{n}%").into())).collect(),
+                    crate::controls::scale(), |_, n, _, _| { crate::controls::set_scale(n); settings::set("text_scale", &n.to_string()); }, cx)),
+            self.preference("reduce_motion", "Reduce motion", "Reduce transitions and pause Fluid", false, cx),
+            self.preference("high_contrast", "Increase contrast", "Use a solid background without cover glow", false, cx),
+        ])
     }
 
     /// Any colour: a strip of every hue, and under it one from dark to light, each to click
@@ -273,15 +376,14 @@ impl NabyTune {
         for (n, (value, label)) in options.into_iter().enumerate() {
             let on = value == selected;
             group = group.child(
-                div()
-                    .id((id, n))
+                crate::controls::control(div().id((id, n)), label.clone()).aria_selected(on)
                     .h(px(28.0))
                     .px(px(12.0))
                     .flex()
                     .items_center()
                     .rounded(px(6.0))
                     .cursor_pointer()
-                    .text_size(px(13.0))
+                    .text_size(crate::controls::text(13.0))
                     .map(|d| {
                         if on {
                             d.bg(rgba(SUBTLE_STRONG)).text_color(rgb(0xffffff)).font_weight(FontWeight::SEMIBOLD).border_b_2().border_color(rgb(accent()))
@@ -322,10 +424,10 @@ impl NabyTune {
                     .flex()
                     .flex_col()
                     .gap(px(3.0))
-                    .child(div().text_size(px(15.0)).font_weight(FontWeight::SEMIBOLD).child(t("Support NabyTune")))
+                    .child(div().text_size(crate::controls::text(15.0)).font_weight(FontWeight::SEMIBOLD).child(t("Support NabyTune")))
                     .child(
                         div()
-                            .text_size(px(12.0))
+                            .text_size(crate::controls::text(12.0))
                             .text_color(rgba(SECONDARY))
                             .child(t("Free, no ads, made by one developer. If it's part of your day, a coffee helps keep it going.")),
                     ),
@@ -345,7 +447,7 @@ impl NabyTune {
                 .items_center()
                 .rounded_full()
                 .cursor_pointer()
-                .text_size(px(13.0))
+                .text_size(crate::controls::text(13.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .map(|d| {
                     if primary {
@@ -377,8 +479,8 @@ impl NabyTune {
                             .flex()
                             .flex_col()
                             .gap(px(2.0))
-                            .child(div().text_size(px(15.0)).font_weight(FontWeight::SEMIBOLD).child(account.name.clone()))
-                            .child(div().text_size(px(12.0)).text_color(rgba(SECONDARY)).child(hint)),
+                            .child(div().text_size(crate::controls::text(15.0)).font_weight(FontWeight::SEMIBOLD).child(account.name.clone()))
+                            .child(div().text_size(crate::controls::text(12.0)).text_color(rgba(SECONDARY)).child(hint)),
                     )
                     .child(pill("sign-out", "Sign out", false).on_click(cx.listener(|this, _, _, cx| this.sign_out(cx))))
                     .into_any_element()
@@ -416,17 +518,27 @@ impl NabyTune {
                     settings::set("sync_likes", if this.sync_likes { "1" } else { "0" });
                     if this.sync_likes {
                         this.load_account_likes(cx);
+                    } else {
+                        this.library.cancel_likes_read();
                     }
                     cx.notify();
                 })),
             ));
-            if self.sync_likes {
+            if self.sync_likes && !self.library.recovery_needed {
                 let unsynced = self.library.unsynced_likes().len();
                 let waiting = self.library.pending_ratings.len();
                 let (hint, control): (SharedString, AnyElement) = match self.like_progress {
                     Some((done, total)) => (
                         tf("Sending likes to YouTube Music… {} of {}", &[&done, &total]).into(),
-                        div().text_size(px(12.0)).text_color(rgba(TERTIARY)).child(t("Syncing")).into_any_element(),
+                        div().text_size(crate::controls::text(12.0)).text_color(rgba(TERTIARY)).child(t("Syncing")).into_any_element(),
+                    ),
+                    None if self.likes_error => (
+                        t("Likes could not be verified. Your saved songs were kept.").into(),
+                        pill("likes-retry", "Try again", false).on_click(cx.listener(|this, _, _, cx| {
+                            this.likes_error = false;
+                            this.load_account_likes(cx);
+                            cx.notify();
+                        })).into_any_element(),
                     ),
                     None if unsynced + waiting > 0 => (
                         tf("{} liked songs here aren't on YouTube Music yet", &[&(unsynced + waiting)]).into(),
@@ -450,6 +562,7 @@ impl NabyTune {
         let tiers = vec![(crate::addon::Tier::Lossless, SharedString::from("CD · 16-bit")), (crate::addon::Tier::HiRes, SharedString::from("Hi-Res · 24-bit"))];
         let playing: SharedString = match (&self.lossless_from, self.index.is_some()) {
             (Some(name), _) => tf("Now playing {} from {}", &[&self.quality, name]).into(),
+            _ if self.current().is_some_and(|tr| crate::local::is_local(&tr.video_id)) => self.quality.clone(),
             (None, true) if !self.quality.is_empty() => tf("Now playing {} from YouTube", &[&self.quality]).into(),
             _ => t("Songs an addon has play lossless; the rest stay on YouTube").into(),
         };
@@ -459,6 +572,7 @@ impl NabyTune {
                 playing,
                 switch("lossless", self.lossless).on_click(cx.listener(|this, _, _, cx| {
                     this.lossless = !this.lossless;
+                    this.invalidate_prefetch(cx);
                     settings::set("lossless", if this.lossless { "1" } else { "0" });
                     cx.notify();
                 })),
@@ -470,8 +584,9 @@ impl NabyTune {
                     "tier",
                     tiers,
                     self.tier,
-                    |this, tier, _, _| {
+                    |this, tier, _, cx| {
                         this.tier = tier;
+                    this.invalidate_prefetch(cx);
                         settings::set("lossless_tier", tier.key());
                     },
                     cx,
@@ -498,7 +613,7 @@ impl NabyTune {
                     .flex()
                     .items_center()
                     .gap_4()
-                    .child(div().font_family(ICONS).text_size(px(16.0)).text_color(if found.is_some() { rgb(accent()) } else { rgba(TERTIARY) }).child("\u{E8D6}"))
+                    .child(div().font_family(ICONS).text_size(crate::controls::text(16.0)).text_color(if found.is_some() { rgb(accent()) } else { rgba(TERTIARY) }).child("\u{E8D6}"))
                     .child(
                         div()
                             .flex_1()
@@ -506,8 +621,8 @@ impl NabyTune {
                             .flex()
                             .flex_col()
                             .gap(px(2.0))
-                            .child(div().text_size(px(14.0)).truncate().child(title))
-                            .child(div().text_size(px(12.0)).text_color(rgba(SECONDARY)).truncate().child(hint)),
+                            .child(div().text_size(crate::controls::text(14.0)).truncate().child(title))
+                            .child(div().text_size(crate::controls::text(12.0)).text_color(rgba(SECONDARY)).truncate().child(hint)),
                     )
                     .child(
                         div()
@@ -519,12 +634,13 @@ impl NabyTune {
                             .rounded(px(6.0))
                             .cursor_pointer()
                             .font_family(ICONS)
-                            .text_size(px(11.0))
+                            .text_size(crate::controls::text(11.0))
                             .text_color(rgba(SECONDARY))
                             .hover(|s| s.bg(rgba(SUBTLE_STRONG)).text_color(rgb(0xffffff)))
                             .child("\u{E711}")
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.remove_addon(&remove);
+                            this.invalidate_prefetch(cx);
                                 cx.notify();
                             })),
                     )
@@ -553,7 +669,7 @@ impl NabyTune {
                         .items_center()
                         .rounded(px(6.0))
                         .cursor_pointer()
-                        .text_size(px(13.0))
+                        .text_size(crate::controls::text(13.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .bg(rgb(accent()))
                         .text_color(rgb(on_accent()))
@@ -593,7 +709,7 @@ impl NabyTune {
                     .border_2()
                     .border_color(if on { rgb(0xffffff) } else { rgba(0x0000_0000) })
                     .hover(|s| s.border_color(rgba(0xffffff80)))
-                    .when(key == "system", |d| d.child(div().font_family(ICONS).text_size(px(11.0)).text_color(rgba(0x000000aa)).child("\u{E7F4}")))
+                    .when(key == "system", |d| d.child(div().font_family(ICONS).text_size(crate::controls::text(11.0)).text_color(rgba(0x000000aa)).child("\u{E7F4}")))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.pick_accent(&key);
                         cx.notify();
@@ -698,6 +814,7 @@ impl NabyTune {
                     t("When the queue's last song starts, songs like it line up after it"),
                     switch("autoplay", self.autoplay).on_click(cx.listener(|this, _, _, cx| {
                         this.autoplay = !this.autoplay;
+                    this.autoplay_changed(cx);
                         settings::set("autoplay", if this.autoplay { "1" } else { "0" });
                         cx.notify();
                     })),
@@ -799,9 +916,10 @@ impl NabyTune {
             Look::Center => (20.0, 0.32),
             _ => (21.0, 0.3),
         };
+        let base = base * self.lyric_style.scale();
         let height = 210.0;
-        let spacing = base * 2.3 + if matches!(self.lyric_language, LyricLanguage::LatinBelow | LyricLanguage::English) { 14.0 } else { 0.0 };
-        let centred = matches!(look, Look::Center | Look::Single);
+        let spacing = base * self.lyric_style.spacing() * 2.3 + if matches!(self.lyric_language, LyricLanguage::LatinBelow | LyricLanguage::English) { 14.0 } else { 0.0 };
+        let centred = self.lyric_style.centered(matches!(look, Look::Center | Look::Single));
         let mut stage = div()
             .relative()
             .w_full()
@@ -858,7 +976,7 @@ impl NabyTune {
                 .flex_col()
                 .when(centred, |l| l.items_center().text_center())
                 .opacity(opacity)
-                .font_family(crate::DISPLAY)
+                .font_family(self.lyric_style.font())
                 .font_weight(if look == Look::Minimal { FontWeight::MEDIUM } else { FontWeight::BOLD })
                 .text_size(px(size))
                 .line_height(px(size * 1.3))
@@ -876,8 +994,10 @@ impl NabyTune {
     fn lyrics_section(&self, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
         use crate::lyrics_view::LyricLanguage;
         let looks = Look::ALL.iter().map(|l| (*l, SharedString::from(l.name()))).collect();
-        let sources = SOURCES.iter().map(|(key, label)| (*key, SharedString::from(t(label)))).collect();
-        let preferred = SOURCES.iter().map(|(key, _)| *key).find(|key| *key == self.preferred_source).unwrap_or("");
+        let sources = std::iter::once(("", SharedString::from(t("Best available"))))
+            .chain(crate::lyrics::SOURCES.into_iter().map(|name| (name, SharedString::from(name))))
+            .collect();
+        let preferred = crate::lyrics::SOURCES.into_iter().find(|key| *key == self.preferred_source).unwrap_or("");
         let picked = settings::count_prefixed("lyrics_source.");
         let reset_hint: SharedString = match picked {
             0 => t("No song has a source picked by hand").into(),
@@ -887,6 +1007,18 @@ impl NabyTune {
             "Lyrics",
             vec![
                 self.lyric_preview(window),
+                row("Lyric size", t("Scale the lyric panel and full-screen lyrics"),
+                    self.segmented("lyric-scale", [80,100,115,130].into_iter().map(|n| (n, format!("{n}%").into())).collect(),
+                        self.lyric_style.size, |app,n,_,_| { app.lyric_style.size = n; settings::set("lyric_scale",&n.to_string()); },cx)),
+                row("Line spacing", t("Space between lyric lines"),
+                    self.segmented("lyric-spacing", [60,100,125,150].into_iter().map(|n| (n, format!("{n}%").into())).collect(),
+                        self.lyric_style.gap, |app,n,_,_| { app.lyric_style.gap = n; settings::set("lyric_spacing",&n.to_string()); },cx)),
+                row("Lyric font", t("Choose a typeface for the lyrics"),
+                    self.segmented("lyric-font", vec![(0,t("Default").into()),(1,"Georgia".into()),(2,"Bahnschrift".into())],
+                        self.lyric_style.family, |app,n,_,_| { app.lyric_style.family = n; settings::set("lyric_font",&n.to_string()); },cx)),
+                row("Alignment", t("Position of scrolling lyrics"),
+                    self.segmented("lyric-align", vec![(0,t("Default").into()),(1,t("Left").into()),(2,t("Center").into())],
+                        self.lyric_style.alignment, |app,n,_,_| { app.lyric_style.alignment = n; settings::set("lyric_align",&n.to_string()); },cx)),
                 row(
                     "Lyric language",
                     t("Show lyrics in Latin letters, alongside the original, or with English translation when available"),
@@ -928,14 +1060,16 @@ impl NabyTune {
                         "source",
                         sources,
                         preferred,
-                        |this, source, _, _| {
+                        |this, source, _, cx| {
                             this.preferred_source = source.to_string();
                             settings::set("lyrics_preferred", source);
+                            this.apply_lyric_preference(cx);
                         },
                         cx,
-                    ),
+                    ).max_w(px(480.)),
                 ),
                 self.timing_row(cx),
+                self.sync_editor(cx),
                 row(
                     "Sources picked per song",
                     reset_hint,
@@ -946,15 +1080,16 @@ impl NabyTune {
                         .flex()
                         .items_center()
                         .rounded(px(6.0))
-                        .text_size(px(13.0))
+                        .text_size(crate::controls::text(13.0))
                         .border_1()
                         .border_color(rgba(STROKE))
                         .bg(rgba(SUBTLE_STRONG))
                         .map(|d| if picked == 0 { d.opacity(0.4) } else { d.cursor_pointer().hover(|s| s.bg(rgba(0xffffff26))) })
                         .child(t("Reset"))
-                        .on_click(cx.listener(move |_, _, _, cx| {
+                        .on_click(cx.listener(move |app, _, _, cx| {
                             if picked > 0 {
                                 settings::remove_prefixed("lyrics_source.");
+                                app.apply_lyric_preference(cx);
                                 cx.notify();
                             }
                         })),
@@ -982,7 +1117,7 @@ impl NabyTune {
                     .items_center()
                     .rounded_full()
                     .cursor_pointer()
-                    .text_size(px(12.0))
+                    .text_size(crate::controls::text(12.0))
                     .border_1()
                     .map(|d| if picked { d.bg(rgb(accent())).text_color(rgb(on_accent())).border_color(rgb(accent())) } else { d.border_color(rgba(STROKE)).hover(|s| s.bg(rgba(SUBTLE_STRONG))) })
                     .child(t(name))
@@ -1060,8 +1195,8 @@ impl NabyTune {
                     .flex()
                     .flex_col()
                     .items_center()
-                    .child(div().text_size(px(11.0)).text_color(rgba(SECONDARY)).child(name))
-                    .child(div().text_size(px(10.0)).text_color(rgba(TERTIARY)).child(format!("{:+.1}", gains[i]))),
+                    .child(div().text_size(crate::controls::text(11.0)).text_color(rgba(SECONDARY)).child(name))
+                    .child(div().text_size(crate::controls::text(10.0)).text_color(rgba(TERTIARY)).child(format!("{:+.1}", gains[i]))),
             );
         }
         div()
@@ -1071,7 +1206,7 @@ impl NabyTune {
             .items_center()
             .gap(px(32.0))
             .child(div().flex().flex_col().gap(px(8.0)).child(bands).child(labels))
-            .child(div().flex_1().flex().flex_col().gap(px(10.0)).child(div().text_size(px(12.0)).text_color(rgba(SECONDARY)).child(t("Presets"))).child(presets))
+            .child(div().flex_1().flex().flex_col().gap(px(10.0)).child(div().text_size(crate::controls::text(12.0)).text_color(rgba(SECONDARY)).child(t("Presets"))).child(presets))
             .into_any_element()
     }
 
@@ -1092,7 +1227,7 @@ impl NabyTune {
                 .flex()
                 .items_center()
                 .rounded(px(6.0))
-                .text_size(px(12.0))
+                .text_size(crate::controls::text(12.0))
                 .border_1()
                 .border_color(rgba(STROKE))
                 .bg(rgba(SUBTLE_STRONG))
@@ -1100,8 +1235,7 @@ impl NabyTune {
                 .child(t(label))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if by == 0 {
-                        let back = -this.lyric_offset;
-                        this.nudge_lyrics(back);
+                        this.reset_correction();
                     } else {
                         this.nudge_lyrics(by);
                     }
@@ -1115,9 +1249,9 @@ impl NabyTune {
                 .flex()
                 .items_center()
                 .gap(px(6.0))
-                .child(step("timing-earlier", "Earlier", -250))
-                .child(div().w(px(64.0)).text_center().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).child(format!("{:+.2} s", offset as f32 / 1000.0)))
-                .child(step("timing-later", "Later", 250))
+                .child(step("timing-earlier", "Earlier", -100))
+                .child(div().w(px(64.0)).text_center().text_size(crate::controls::text(13.0)).font_weight(FontWeight::SEMIBOLD).child(format!("{:+.2} s", offset as f32 / 1000.0)))
+                .child(step("timing-later", "Later", 100))
                 .child(step("timing-reset", "Reset", 0)),
         )
     }
@@ -1164,12 +1298,12 @@ impl NabyTune {
                         .gap_2()
                         .rounded(px(6.0))
                         .cursor_pointer()
-                        .text_size(px(13.0))
+                        .text_size(crate::controls::text(13.0))
                         .border_1()
                         .border_color(rgba(STROKE))
                         .bg(rgba(SUBTLE_STRONG))
                         .hover(|s| s.bg(rgba(0xffffff26)))
-                        .child(div().font_family(ICONS).text_size(px(12.0)).child("\u{E8A7}"))
+                        .child(div().font_family(ICONS).text_size(crate::controls::text(12.0)).child("\u{E8A7}"))
                         .child(t("Open"))
                         .on_click(cx.listener(|this, _, _, cx| this.open_mini_player(cx))),
                 ),
@@ -1275,9 +1409,9 @@ impl NabyTune {
                             .flex_none()
                             .min_w(px(96.0))
                             .flex()
-                            .child(div().px(px(8.0)).py(px(2.0)).rounded(px(5.0)).border_1().border_color(rgba(STROKE)).bg(rgba(SUBTLE_STRONG)).text_size(px(12.0)).font_weight(FontWeight::SEMIBOLD).child(t(keys))),
+                            .child(div().px(px(8.0)).py(px(2.0)).rounded(px(5.0)).border_1().border_color(rgba(STROKE)).bg(rgba(SUBTLE_STRONG)).text_size(crate::controls::text(12.0)).font_weight(FontWeight::SEMIBOLD).child(t(keys))),
                     )
-                    .child(div().text_size(px(13.0)).text_color(rgba(SECONDARY)).truncate().child(t(what))),
+                    .child(div().text_size(crate::controls::text(13.0)).text_color(rgba(SECONDARY)).truncate().child(t(what))),
             );
         }
         section("Keyboard shortcuts", vec![grid.into_any_element()])
@@ -1292,7 +1426,7 @@ impl NabyTune {
                 row(
                     "NabyTune",
                     tf("Version {} · native build (GPUI, Rust audio engine)", &[&env!("CARGO_PKG_VERSION")]),
-                    div().text_size(px(12.0)).text_color(rgba(TERTIARY)).child(t("YouTube Music, your way")),
+                    div().text_size(crate::controls::text(12.0)).text_color(rgba(TERTIARY)).child(t("YouTube Music, your way")),
                 ),
                 row("Updates", update_hint, update_control),
                 // GPL v3 asks for these to show in the app: where it comes from, the licence,
@@ -1319,12 +1453,12 @@ impl NabyTune {
                         .gap_2()
                         .rounded(px(6.0))
                         .cursor_pointer()
-                        .text_size(px(13.0))
+                        .text_size(crate::controls::text(13.0))
                         .border_1()
                         .border_color(rgba(STROKE))
                         .bg(rgba(SUBTLE_STRONG))
                         .hover(|s| s.bg(rgba(0xffffff26)))
-                        .child(div().font_family(ICONS).text_size(px(12.0)).child("\u{E838}"))
+                        .child(div().font_family(ICONS).text_size(crate::controls::text(12.0)).child("\u{E838}"))
                         .child(t("Open folder"))
                         .on_click(cx.listener(move |_, _, _, _| {
                             if let Some(folder) = &folder {

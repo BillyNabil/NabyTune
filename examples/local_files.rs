@@ -47,7 +47,7 @@ fn main() -> anyhow::Result<()> {
     let temp = TempDir::new("demo");
     let music = make_library(&temp.0)?;
     let index = temp.0.join("index").join("local-index.json");
-    let (tracks, stats) = local_files::scan_with_stats(&[music.clone()], &index);
+    let (tracks, stats) = local_files::scan_with_stats(std::slice::from_ref(&music), &index);
     println!("first scan: {stats:?}");
     for t in &tracks {
         println!(
@@ -297,7 +297,7 @@ mod tests {
         #[cfg(windows)]
         assert!(music.join("Album").join("loop").join("Album").join("loop").exists(), "the junction loops");
 
-        let (tracks, stats) = local_files::scan_with_stats(&[music.clone()], &index);
+        let (tracks, stats) = local_files::scan_with_stats(std::slice::from_ref(&music), &index);
         assert_eq!(stats, ScanStats { found: 6, read: 6, reused: 0, failed: 1 }, "{tracks:#?}");
         assert_eq!(tracks.len(), 5);
         assert!(index.exists());
@@ -331,7 +331,7 @@ mod tests {
         assert!((flac.duration_secs - 1.0).abs() < 0.01, "{}", flac.duration_secs);
 
         // Second scan: everything from the index, the same songs.
-        let (again, stats) = local_files::scan_with_stats(&[music.clone()], &index);
+        let (again, stats) = local_files::scan_with_stats(std::slice::from_ref(&music), &index);
         assert_eq!(stats, ScanStats { found: 6, read: 0, reused: 6, failed: 1 });
         assert_eq!(again, tracks);
 
@@ -340,14 +340,14 @@ mod tests {
         tag.set_title("Renamed".into());
         tag.set_artist("Info Artist".into());
         tag.save_to_path(&info.path, WriteOptions::default()).unwrap();
-        let (third, stats) = local_files::scan_with_stats(&[music.clone()], &index);
+        let (third, stats) = local_files::scan_with_stats(std::slice::from_ref(&music), &index);
         assert_eq!(stats.read, 1, "{stats:?}");
         assert_eq!(stats.reused, 5);
         assert!(third.iter().any(|t| t.title == "Renamed"));
 
         // A damaged or foreign index is ignored, not trusted.
         std::fs::write(&index, "{ not json").unwrap();
-        let (fourth, stats) = local_files::scan_with_stats(&[music.clone()], &index);
+        let (fourth, stats) = local_files::scan_with_stats(std::slice::from_ref(&music), &index);
         assert_eq!((stats.read, fourth.len()), (6, 5));
 
         // The same folder picked twice, or a folder and its subfolder, gives each song once.
