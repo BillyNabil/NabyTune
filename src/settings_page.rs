@@ -207,7 +207,8 @@ impl NabyTune {
                     crate::library_page::button("lyrics-cache-clear","\u{E74D}",if self.cache_busy { t("Loading…") } else { t("Clear lyrics cache") },false)
                         .on_click(cx.listener(|app,_,_,cx|app.refresh_lyrics_cache(true,cx)))),
                 row("Stats", t("Hide songs or clear listening history"),
-                    .on_click(cx.listener(|app,_,_,cx| app.open_stats(cx)))),
+                    crate::library_page::button("stats-data", "\u{E9D9}", t("Stats"), false)
+                        .on_click(cx.listener(|app,_,_,cx| app.open_stats(cx)))),
             ]));
         }
         if show(10, &["Windows","Tray","Discord","Listen along relay","Mini player","Desktop lyrics"]) { sections.push(self.integrations_section(cx)); }

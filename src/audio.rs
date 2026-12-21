@@ -225,8 +225,7 @@ impl Source for Joined {
 }
 
 fn start(
-    generation: u64,
-    bridge: &Bridge,
+    (generation, bridge): (u64, &Bridge),
     output: &Output,
     input: &mut Input,
     eq_params: &Arc<eq::Params>,
@@ -449,7 +448,7 @@ impl Audio {
                             match output
                                 .as_ref()
                                 .ok_or(Fault::Output)
-                                .and_then(|out| start(generation, &transitions, out, &mut input, &eq_params, level, !play, at))
+                                .and_then(|out| start((generation, &transitions), out, &mut input, &eq_params, level, !play, at))
                             {
                                 Ok((s, playback)) => {
                                     sink = Some(s);
@@ -666,7 +665,7 @@ impl Audio {
                         }
                         let level = if muted { 0.0 } else { volume };
                         let generation = shared.lock().unwrap().generation;
-                        let result = start(generation, &transitions, out, input, &eq_params, level, paused, at);
+                        let result = start((generation, &transitions), out, input, &eq_params, level, paused, at);
                         let mut status = shared.lock().unwrap();
                         match result {
                             Ok((s, playback)) => {
