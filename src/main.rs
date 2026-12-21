@@ -481,7 +481,7 @@ const CARD_FETCH: u32 = 264;
 const CARD_KEEP: u32 = 256;
 
 /// Probe and prime audio on a worker. Artwork is requested independently.
-fn fetch_loaded(youtube: &youtube::YouTube, request: &LoadRequest) -> anyhow::Result<Loaded> {
+fn fetch_loaded(youtube: &Arc<youtube::YouTube>, request: &LoadRequest) -> anyhow::Result<Loaded> {
     let cancelled = || request.cancel.load(std::sync::atomic::Ordering::Acquire);
     let length = |seconds: Option<f64>| seconds.and_then(|s| Duration::try_from_secs_f64(s).ok()).unwrap_or_default();
     anyhow::ensure!(!cancelled(), "load cancelled");
@@ -533,7 +533,23 @@ fn fetch_loaded(youtube: &youtube::YouTube, request: &LoadRequest) -> anyhow::Re
     let quality = if alternate { tf("{} · another upload", &[&stream.quality()]) } else { stream.quality() };
     let length = if stream.length.is_zero() { length(request.seconds) } else { stream.length };
     let cancel = request.cancel.clone();
-    let input = audio::Input::prepare(cancel.clone(), move || streaming::open(&http, &stream, &cancel)).map_err(anyhow::Error::msg)?;
+    // Signed URLs can expire during a pause. On a decoder restart resolve
+    // exactly the stream that was playing, including a chosen alternate upload.
+    let id = stream.video_id.clone();
+    let first = std::sync::Mutex::new(Some(stream));
+    let provider = youtube.clone();
+    let input = audio::Input::prepare(cancel.clone(), move || {
+        use std::sync::atomic::Ordering;
+        if cancel.load(Ordering::Acquire) {
+            return Err("load cancelled".into());
+        }
+        let original = first.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let stream = match original {
+            Some(stream) => stream,
+            None => provider.resolve(&id).map_err(|_| "could not renew audio stream")?,
+        };
+        streaming::open(&http, &stream, &cancel)
+    }).map_err(anyhow::Error::msg)?;
     Ok(Loaded { length: input.duration.unwrap_or(length), input, volume, quality: quality.into(), lossless_from: None })
 }
 

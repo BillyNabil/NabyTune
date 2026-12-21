@@ -1,6 +1,7 @@
 //! A seekable window onto encoded audio. All reads run on the load or decode
 //! worker. The output callback only consumes PCM from the bounded ring.
 
+use std::collections::VecDeque;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -12,12 +13,14 @@ use crate::youtube::Stream;
 
 /// About eight seconds at 128 kbps. A skip wastes at most one in-flight window.
 const WINDOW: u64 = 128 * 1024;
+// One MiB per input. A short rewind should not require contacting the host
+// again, especially while the decoder is already reading the next window.
+const KEEP: usize = 8;
 
 struct Window<F> {
     length: u64,
     at: u64,
-    start: u64,
-    bytes: Vec<u8>,
+    blocks: VecDeque<(u64, Vec<u8>)>,
     fetch: F,
     seekable: Arc<AtomicBool>,
     cancel: Arc<AtomicBool>,
@@ -28,8 +31,7 @@ impl<F> Window<F> {
         Self {
             length,
             at: 0,
-            start: 0,
-            bytes: Vec::new(),
+            blocks: VecDeque::new(),
             fetch,
             seekable: Arc::new(AtomicBool::new(false)),
             cancel,
@@ -45,19 +47,29 @@ impl<F: Fn(u64, u64) -> io::Result<Vec<u8>>> Read for Window<F> {
         if self.cancel.load(Ordering::Acquire) {
             return Err(io::Error::other("playback cancelled"));
         }
-        if self.at < self.start || self.at - self.start >= self.bytes.len() as u64 {
-            let start = self.at / WINDOW * WINDOW;
-            let count = WINDOW.min(self.length - start);
-            let bytes = (self.fetch)(start, start + count - 1)?;
-            if bytes.len() as u64 != count {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "incorrect audio range length"));
+        let start = self.at / WINDOW * WINDOW;
+        match self.blocks.iter().position(|(at, _)| *at == start) {
+            Some(0) => {}
+            Some(i) => {
+                let block = self.blocks.remove(i).unwrap();
+                self.blocks.push_front(block);
             }
-            self.start = start;
-            self.bytes = bytes;
+            None => {
+                let count = WINDOW.min(self.length - start);
+                let bytes = (self.fetch)(start, start + count - 1)?;
+                if bytes.len() as u64 != count {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "incorrect audio range length"));
+                }
+                if self.blocks.len() == KEEP {
+                    self.blocks.pop_back();
+                }
+                self.blocks.push_front((start, bytes));
+            }
         }
-        let offset = (self.at - self.start) as usize;
-        let n = target.len().min(self.bytes.len() - offset);
-        target[..n].copy_from_slice(&self.bytes[offset..offset + n]);
+        let bytes = &self.blocks[0].1;
+        let offset = (self.at - start) as usize;
+        let n = target.len().min(bytes.len() - offset);
+        target[..n].copy_from_slice(&bytes[offset..offset + n]);
         self.at += n as u64;
         Ok(n)
     }
@@ -103,22 +115,26 @@ pub fn open(http: &reqwest::blocking::Client, stream: &Stream, cancel: &Arc<Atom
     let window = Window::new(item.content_length, stop.clone(), move |start, end| {
         item.range(&client, start, end, &stop).map_err(io::Error::other)
     });
-    match probe(window) {
-        Ok(source) => Ok(source),
-        Err(e) if cancel.load(Ordering::Acquire) => Err(e),
+    let mut source = match probe(window) {
+        Ok(source) => source,
+        Err(e) if cancel.load(Ordering::Acquire) => return Err(e),
         Err(_) => {
             // Missing early metadata, or a host that ignored byte ranges.
             let bytes = stream.download(http, cancel).map_err(|e| e.to_string())?;
-            AudioSource::new(bytes)
+            AudioSource::new(bytes)?
         }
-    }
+    };
+    source.set_stream_duration(stream.length);
+    Ok(source)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::prefetch::Decode;
     use rodio::Source;
     use std::sync::atomic::AtomicUsize;
+    use std::time::Duration;
 
     #[test]
     fn reads_only_the_requested_window_and_rejects_bad_ranges() {
@@ -139,6 +155,9 @@ mod tests {
         assert_eq!(source.read(&mut data).unwrap(), 0);
         assert!(source.seek(SeekFrom::End(i64::MIN)).is_err());
         source.seek(SeekFrom::Start(0)).unwrap();
+        source.read_exact(&mut data).unwrap();
+        assert_eq!(data, [0; 8]);
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
         cancel.store(true, Ordering::Release);
         assert!(source.read(&mut data).is_err());
         assert_eq!(calls.load(Ordering::Relaxed), 2);
@@ -149,12 +168,89 @@ mod tests {
     }
 
     #[test]
-    fn decoder_starts_before_the_end_and_seeks_in_both_directions() {
-        // 30 seconds of synthetic mono PCM, generated one range at a time.
-        let length = 30_u32 * 44_100 * 2;
+    fn recent_ranges_are_reused_but_old_ranges_are_evicted() {
+        let calls = AtomicUsize::new(0);
+        let mut window = Window::new((KEEP + 1) as u64 * WINDOW, Arc::default(), |_, _| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Ok(vec![0; WINDOW as usize])
+        });
+        for block in (0..KEEP).chain([0, KEEP, 0, 1]) {
+            window.seek(SeekFrom::Start(block as u64 * WINDOW)).unwrap();
+            window.read_exact(&mut [0]).unwrap();
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), KEEP + 2);
+        assert_eq!(window.blocks.len(), KEEP);
+    }
+
+    fn wav_header(length: u32) -> Vec<u8> {
         let mut wav = b"RIFF____WAVEfmt \x10\0\0\0\x01\0\x01\0\x44\xac\0\0\x88\x58\x01\0\x02\0\x10\0data____".to_vec();
         wav[4..8].copy_from_slice(&(length + 36).to_le_bytes());
         wav[40..44].copy_from_slice(&length.to_le_bytes());
+        wav
+    }
+
+    fn expired_stream() -> AudioSource {
+        let length = 4 * 44100 * 2;
+        let header = wav_header(length);
+        probe(Window::new(u64::from(length) + 44, Arc::default(), move |start, _| {
+            if start != 0 {
+                return Err(io::Error::other("stream expired"));
+            }
+            let mut bytes = header.clone();
+            bytes.resize(WINDOW as usize, 0);
+            Ok(bytes)
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn unreadable_range_reopens_once_and_lands_on_the_requested_pcm_frame() {
+        let opens = Arc::new(AtomicUsize::new(0));
+        let attempts = opens.clone();
+        let mut audio = expired_stream();
+        let mut bytes = wav_header(4 * 44100 * 2);
+        bytes.resize(44 + 4 * 44100 * 2, 0);
+        let marker = 44 + 3 * 44100 * 2;
+        bytes[marker..marker + 2].copy_from_slice(&16384_i16.to_le_bytes());
+        audio.reopen = Some(Arc::new(move || {
+            attempts.fetch_add(1, Ordering::Relaxed);
+            AudioSource::new(bytes.clone())
+        }));
+        audio.seek_to(Duration::from_secs(3), &|| false).unwrap();
+        assert_eq!(audio.next(), Some(0.5));
+        assert_eq!(audio.next(), Some(0.0));
+        audio.seek_to(Duration::from_secs(1), &|| false).unwrap();
+        assert_eq!(audio.next(), Some(0.0));
+        audio.seek_to(Duration::from_secs(3), &|| false).unwrap();
+        assert_eq!(audio.next(), Some(0.5));
+        assert_eq!(opens.load(Ordering::Relaxed), 1);
+        assert_eq!(audio.failure(), None);
+    }
+
+    #[test]
+    fn recovery_stops_on_cancel_and_never_loops_on_permanent_failure() {
+        let opens = Arc::new(AtomicUsize::new(0));
+        let attempts = opens.clone();
+        let mut audio = expired_stream();
+        audio.reopen = Some(Arc::new(move || {
+            attempts.fetch_add(1, Ordering::Relaxed);
+            Err("stream unavailable".into())
+        }));
+        assert_eq!(audio.seek_to(Duration::from_secs(3), &|| false), Err("stream unavailable".into()));
+        assert_eq!(opens.load(Ordering::Relaxed), 1);
+
+        let mut audio = expired_stream();
+        audio.reopen = Some(Arc::new(|| Ok(expired_stream())));
+        let checks = AtomicUsize::new(0);
+        let cancelled = || checks.fetch_add(1, Ordering::Relaxed) >= 3;
+        assert_eq!(audio.seek_to(Duration::from_secs(3), &cancelled), Err("superseded seek".into()));
+    }
+
+    #[test]
+    fn decoder_starts_before_the_end_and_seeks_in_both_directions() {
+        // 30 seconds of synthetic mono PCM, generated one range at a time.
+        let length = 30_u32 * 44_100 * 2;
+        let wav = wav_header(length);
         let calls = Arc::new(AtomicUsize::new(0));
         let reads = calls.clone();
         let window = Window::new(length as u64 + 44, Arc::default(), move |start, end| {
@@ -173,5 +269,9 @@ mod tests {
             assert_eq!(decoder.next(), Some(0.0));
         }
         assert!(calls.load(Ordering::Relaxed) <= 4);
+        decoder.set_stream_duration(Duration::from_millis(30_420));
+        assert_eq!(decoder.total_duration(), Some(Duration::from_secs(30)));
+        decoder.set_stream_duration(Duration::from_secs(120));
+        assert_eq!(decoder.total_duration(), Some(Duration::from_secs(120)));
     }
 }

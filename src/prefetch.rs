@@ -27,8 +27,9 @@ pub trait Decode: Send + 'static {
     fn failure(&self) -> Option<String> {
         None
     }
-    /// Goes to `to` in the track.
-    fn seek_to(&mut self, to: Duration) -> Result<(), String>;
+    /// Runs on the decoder worker. Long recovery paths stop at the next packet
+    /// when the listener changes tracks or picks a different position.
+    fn seek_to(&mut self, to: Duration, cancelled: &dyn Fn() -> bool) -> Result<(), String>;
 }
 
 /// Leave room for a slow byte range without delaying the first sample.
@@ -121,6 +122,7 @@ impl Playhead {
         let mut request = self.shared.seek.lock().unwrap_or_else(|e| e.into_inner());
         let id = self.shared.requested.fetch_add(1, Ordering::AcqRel) + 1;
         self.shared.buffering.store(true, Ordering::Release);
+        *self.shared.failure.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *request = Some(SeekRequest { id, to });
         self.thread.unpark();
         id
@@ -362,10 +364,18 @@ fn decode(shared: Arc<Shared>, mut decoder: impl Decode) {
         }
         let request = shared.seek.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(SeekRequest { id, to }) = request {
-            let result = decoder.seek_to(to);
+            let cancelled = || shared.stop.load(Ordering::Acquire) || shared.requested.load(Ordering::Acquire) != id;
+            let result = decoder.seek_to(to, &cancelled);
+            #[cfg(windows)]
+            if result.is_err() && !cancelled() {
+                log(format!("seek at {} ms: failed after recovery", to.as_millis()));
+            }
             pending.clear();
             pending_at = 0;
-            if id != shared.requested.load(Ordering::Acquire) {
+            // Serialize publication with Playhead::seek, never the decoding itself.
+            // An obsolete error must not stop a newer seek that is still pending.
+            let _requests = shared.seek.lock().unwrap_or_else(|e| e.into_inner());
+            if cancelled() {
                 continue;
             }
             *shared.failure.lock().unwrap_or_else(|e| e.into_inner()) = result.is_err().then_some(Failure::Seek);
@@ -379,6 +389,12 @@ fn decode(shared: Arc<Shared>, mut decoder: impl Decode) {
             pending.clear();
             pending_at = 0;
             if !shared.finished.load(Ordering::Acquire) && !decoder.read_into(&mut pending) {
+                // A range read from the previous position can fail while a
+                // new seek is queued. Give that request a chance to recover.
+                let requests = shared.seek.lock().unwrap_or_else(|e| e.into_inner());
+                if requests.is_some() {
+                    continue;
+                }
                 if decoder.failure().is_some() {
                     *shared.failure.lock().unwrap_or_else(|e| e.into_inner()) = Some(Failure::Decode);
                 }
@@ -409,7 +425,7 @@ fn decode(shared: Arc<Shared>, mut decoder: impl Decode) {
 /// To the audio engine's log (%TEMP%\nabytune-proto.log); kept here so the examples that
 /// decode without the engine still build.
 #[cfg(windows)]
-fn log(line: String) {
+pub(crate) fn log(line: String) {
     use std::io::Write as _;
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(std::env::temp_dir().join("nabytune-proto.log")) {
         let _ = writeln!(f, "{:?} {line}", std::time::SystemTime::now());
@@ -497,7 +513,7 @@ mod tests {
             self.at = end;
             true
         }
-        fn seek_to(&mut self, to: Duration) -> Result<(), String> {
+        fn seek_to(&mut self, to: Duration, _: &dyn Fn() -> bool) -> Result<(), String> {
             // 1000 samples a second, one channel.
             self.at = (to.as_millis() as usize).min(self.len);
             Ok(())
@@ -577,7 +593,7 @@ mod tests {
                 out.extend((1..=200).map(|n| n as f32));
                 true
             }
-            fn seek_to(&mut self, _: Duration) -> Result<(), String> {
+            fn seek_to(&mut self, _: Duration, _: &dyn Fn() -> bool) -> Result<(), String> {
                 Ok(())
             }
         }
@@ -614,7 +630,7 @@ mod tests {
                 out.resize(n, 1.0);
                 true
             }
-            fn seek_to(&mut self, _: Duration) -> Result<(), String> { Ok(()) }
+            fn seek_to(&mut self, _: Duration, _: &dyn Fn() -> bool) -> Result<(), String> { Ok(()) }
         }
         let (tx, rx) = std::sync::mpsc::channel();
         tx.send(200).unwrap();
@@ -662,6 +678,47 @@ mod tests {
             }
         }
         assert_eq!(head.progress(), Duration::from_millis(2));
+    }
+
+    #[test]
+    fn a_late_failed_seek_cannot_interrupt_its_replacement() {
+        use std::sync::mpsc::{channel, Receiver, Sender};
+
+        struct Delayed(Counting, Sender<()>, Receiver<()>);
+        impl Decode for Delayed {
+            fn read_into(&mut self, out: &mut Vec<f32>) -> bool {
+                self.0.read_into(out)
+            }
+
+            fn seek_to(&mut self, to: Duration, cancelled: &dyn Fn() -> bool) -> Result<(), String> {
+                if to == Duration::from_secs(40) {
+                    self.1.send(()).unwrap();
+                    self.2.recv_timeout(Duration::from_secs(2)).unwrap();
+                    assert!(cancelled());
+                    return Err("old request failed".into());
+                }
+                self.0.seek_to(to, cancelled)
+            }
+        }
+
+        let (entered, waiting) = channel();
+        let (resume, wait) = channel();
+        let mut source = Prefetched::new(Delayed(counting(100_000), entered, wait), 1, 1000, None);
+        let head = source.playhead();
+        head.seek(Duration::from_secs(40));
+        waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+        head.seek(Duration::from_secs(3));
+        resume.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            assert!(Instant::now() < deadline);
+            assert_eq!(head.failure(), None);
+            match source.next() {
+                Some(0.0) => std::thread::yield_now(),
+                sample => { assert_eq!(sample, Some(3000.0)); break; }
+            }
+        }
+        assert_eq!(head.progress(), Duration::from_millis(1));
     }
 
     #[test]

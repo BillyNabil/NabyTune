@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use rodio::cpal::traits::HostTrait;
 use rodio::{Device, DeviceTrait, OutputStream, OutputStreamHandle, Sink, Source};
 
-use crate::decoder::AudioSource;
+use crate::decoder::{AudioSource, Opener};
 use crate::prefetch::{Failure, Playhead, Prefetched};
 use crate::eq;
 
@@ -121,11 +121,11 @@ fn same_device(a: &Device, b: &Device) -> bool {
 }
 
 /// Probe and prime on a background worker before sending the source to the
-/// engine. Only a device handover needs to re-open it. Dropping the last playing
-/// input (including a fade-out) also cancels any remaining range reads.
+/// engine. Device changes and failed seeks can re-open this same recording.
+/// Dropping the input (including a fade-out) cancels remaining range reads.
 pub struct Input {
     primed: Option<Prefetched>,
-    reopen: Arc<dyn Fn() -> Result<AudioSource, String> + Send + Sync>,
+    reopen: Opener,
     cancel: Arc<AtomicBool>,
     pub duration: Option<Duration>,
     pub quality: String,
@@ -133,9 +133,10 @@ pub struct Input {
 
 impl Input {
     pub fn prepare(cancel: Arc<AtomicBool>, reopen: impl Fn() -> Result<AudioSource, String> + Send + Sync + 'static) -> Result<Self, String> {
-        let (primed, quality) = Self::prime(&reopen)?;
+        let reopen: Opener = Arc::new(reopen);
+        let (primed, quality) = Self::prime(reopen.clone())?;
         let duration = primed.total_duration();
-        Ok(Self { primed: Some(primed), reopen: Arc::new(reopen), cancel, duration, quality })
+        Ok(Self { primed: Some(primed), reopen, cancel, duration, quality })
     }
 
     // The receiver belongs only to this load. Reset or Load drops it and
@@ -144,15 +145,14 @@ impl Input {
         let (tx, rx) = channel();
         let open = self.reopen.clone();
         let _ = std::thread::Builder::new().name("nabytune-reopen".into()).spawn(move || {
-            let result = Input::prime(open.as_ref()).map(|(source, _)| source).map_err(|_| Fault::Decode);
+            let result = Input::prime(open).map(|(source, _)| source).map_err(|_| Fault::Decode);
             let _ = tx.send(result);
         });
         rx
     }
 
-    fn prime(open: &dyn Fn() -> Result<AudioSource, String>) -> Result<(Prefetched, String), String> {
-        // A malformed container must not take down a worker or the output engine.
-        let decoder = std::panic::catch_unwind(std::panic::AssertUnwindSafe(open)).map_err(|_| "decoder probe failed")??;
+    fn prime(open: Opener) -> Result<(Prefetched, String), String> {
+        let decoder = AudioSource::from_opener(open)?;
         let (channels, rate, duration) = (decoder.channels(), decoder.sample_rate(), decoder.total_duration());
         let quality = decoder.quality.clone();
         Ok((Prefetched::try_new(decoder, channels, rate, duration)?, quality))
@@ -549,7 +549,7 @@ mod tests {
     impl Decode for Fails {
         fn read_into(&mut self, _: &mut Vec<f32>) -> bool { false }
         fn failure(&self) -> Option<String> { self.0.then(|| "invalid packet".into()) }
-        fn seek_to(&mut self, _: Duration) -> Result<(), String> { Err("invalid seek".into()) }
+        fn seek_to(&mut self, _: Duration, _: &dyn Fn() -> bool) -> Result<(), String> { Err("invalid seek".into()) }
     }
 
     #[test]
@@ -578,6 +578,37 @@ mod tests {
         drop(pending);
         drop(input);
         assert!(finished.recv_timeout(Duration::from_secs(2)).unwrap());
+    }
+
+    #[test]
+    fn fragmented_aac_resumes_seeks_past_eof_and_plays_again() {
+        // Synthetic silence, generated with ffmpeg -f lavfi -i anullsrc=r=44100:cl=mono:d=18.1
+        // -c:a aac -b:a 32k -movflags +dash -frag_duration 2000000 -f mp4 silent-dash.m4a
+        let mut input = Input::prepare(Arc::default(), || {
+            AudioSource::new(include_bytes!("../tests/fixtures/silent-dash.m4a").to_vec())
+        }).unwrap();
+        let mut source = input.primed.take().unwrap();
+        let head = source.playhead();
+        assert_eq!(source.total_duration(), None);
+        // Session restore seeks before the output consumes a single sample.
+        for ms in [12_000, 250, 15_400, 6100, 17_000] {
+            source.try_seek(Duration::from_millis(ms)).unwrap();
+            assert!(source.next().is_some());
+            assert_eq!(head.failure(), None);
+        }
+        assert!(head.progress() < Duration::from_millis(1));
+        source.try_seek(Duration::from_secs(19)).unwrap();
+        assert_eq!(source.next(), None);
+        assert_eq!(head.failure(), None);
+        source.try_seek(Duration::from_secs(1)).unwrap();
+        assert!(source.next().is_some());
+        assert_eq!(head.failure(), None);
+
+        // A new output device re-primes the same input at the current position.
+        let mut reopened = input.reprime().recv_timeout(Duration::from_secs(3)).unwrap().unwrap();
+        reopened.try_seek(Duration::from_secs(12)).unwrap();
+        assert!(reopened.next().is_some());
+        assert_eq!(reopened.playhead().failure(), None);
     }
 
     #[test]

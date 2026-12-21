@@ -419,6 +419,7 @@ pub fn is_artist(card: &Card) -> bool {
 /// One audio stream of one track.
 #[derive(Clone)]
 pub struct Stream {
+    pub video_id: String,
     pub url: String,
     pub content_length: u64,
     pub bitrate: Option<u64>,
@@ -714,12 +715,13 @@ impl YouTube {
             .context("no AAC audio stream with a plain URL")?;
         let content_length = format["contentLength"].as_str().and_then(|s| s.parse().ok()).context("no contentLength")?;
         anyhow::ensure!(content_length > 0 && content_length <= i64::MAX as u64, "invalid stream length");
-        let length = player["videoDetails"]["lengthSeconds"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let length = stream_duration(format, &player);
         Ok(Stream {
+            video_id: video_id.to_owned(),
             url: format["url"].as_str().unwrap().to_string(),
             content_length,
             bitrate: format["averageBitrate"].as_u64().or_else(|| format["bitrate"].as_u64()).filter(|n| *n > 0),
-            length: Duration::from_secs(length),
+            length,
             loudness_db: player["playerConfig"]["audioConfig"]["loudnessDb"].as_f64().unwrap_or(0.0) as f32,
             user_agent: client.user_agent,
         })
@@ -1363,6 +1365,15 @@ impl YouTube {
     }
 }
 
+// The video duration is rounded to seconds and may include a longer video
+// track. Prefer the actual audio rendition's timing when available.
+fn stream_duration(format: &Value, player: &Value) -> Duration {
+    let number = |v: &Value| v.as_u64().or_else(|| v.as_str()?.parse().ok()).filter(|&n| n != 0);
+    number(&format["approxDurationMs"]).map(Duration::from_millis)
+        .or_else(|| number(&player["videoDetails"]["lengthSeconds"]).map(Duration::from_secs))
+        .unwrap_or_default()
+}
+
 impl Stream {
     pub fn quality(&self) -> String {
         match self.bitrate {
@@ -1509,6 +1520,19 @@ fn likes_are_complete(pages: &[Value], count: usize) -> bool {
 #[cfg(test)]
 mod safety_tests {
     use super::*;
+
+    #[test]
+    fn prefers_audio_milliseconds_to_rounded_video_length() {
+        let video = json!({"videoDetails": {"lengthSeconds": "19"}});
+        for value in [json!(18120), json!("18120")] {
+            assert_eq!(stream_duration(&json!({"approxDurationMs": value}), &video), Duration::from_millis(18120));
+        }
+        for value in [json!(""), json!(0), json!(null), json!("-1")] {
+            assert_eq!(stream_duration(&json!({"approxDurationMs": value}), &video), Duration::from_secs(19));
+        }
+        assert_eq!(stream_duration(&Value::Null, &Value::Null), Duration::ZERO);
+    }
+
     #[test]
     fn ids_are_strict_before_network_calls() {
         for bad in ["", "file:C:/a.mp3", "file:a.flac", "aaaaaaaaaa/", "123", "https://youtu.be/abc"] {
