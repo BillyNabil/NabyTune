@@ -25,8 +25,7 @@ pub struct Playlist {
     pub name: String,
     pub tracks: Vec<Saved>,
 }
-
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Library {
     pub recovery_needed: bool,
     pub save_failed: bool,
@@ -81,23 +80,35 @@ fn write_json(path: &std::path::Path, v: &Value) -> std::io::Result<()> {
 }
 
 impl Session {
-    pub fn load() -> Option<Self> {
-        let text = std::fs::read_to_string(session_path()?).ok()?;
+    fn parse(text: &str) -> Option<Self> {
         Self::from_json(&serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?)
     }
-
-    pub fn save(&self) {
-        if let Some(path) = session_path() {
-            if let Err(e) = write_json(&path, &self.to_json()) {
-                crate::audio::log(format!("Session save failed: {e}"));
+    pub fn load() -> Option<Self> {
+        let path = session_path()?;
+        [path.clone(), path.with_extension("json.bak")]
+            .into_iter()
+            .find_map(|p| std::fs::read_to_string(p).ok().and_then(|s| Self::parse(&s)))
+    }
+    pub fn save(self) {
+        nabytune::writer::disk().push(nabytune::writer::SESSION, move || {
+            let path = session_path().ok_or(std::io::ErrorKind::NotFound)?;
+            match std::fs::read_to_string(&path) {
+                Ok(text) if Self::parse(&text).is_some() => {
+                    atomic_write(&path.with_extension("json.bak"), text.as_bytes())?;
+                }
+                Ok(_) => {} // Keep the known-good backup intact.
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData) => {}
+                Err(e) => return Err(e),
             }
-        }
+            write_json(&path, &self.to_json())
+        });
     }
 
     fn to_json(&self) -> Value {
         json!({
             "queue": self.queue.iter().map(Saved::to_json).collect::<Vec<_>>(),
             "index": self.index,
+            "activeId": self.queue.get(self.index).map(|s| &s.video_id),
             "positionMs": self.position_ms,
             "shuffle": self.shuffle,
             "repeat": self.repeat,
@@ -105,9 +116,14 @@ impl Session {
     }
 
     fn from_json(v: &Value) -> Option<Self> {
-        let queue: Vec<Saved> = v["queue"].as_array()?.iter().filter_map(Saved::from_json).collect();
-        let index = v["index"].as_u64()? as usize;
-        (index < queue.len()).then(|| Self {
+        let selected = usize::try_from(v["index"].as_u64()?).ok()?;
+        let (queue, index) = nabytune::transport::restore_index(v["queue"].as_array()?.iter().map(Saved::from_json), selected)?;
+        if let Some(id) = v["activeId"].as_str() {
+            if queue[index].video_id != id {
+                return None;
+            }
+        }
+        Some(Self {
             queue,
             index,
             position_ms: v["positionMs"].as_u64().unwrap_or(0),
@@ -206,6 +222,8 @@ impl Library {
     }
 
     pub fn restore(&mut self) -> std::io::Result<()> {
+        nabytune::writer::disk().flush();
+        let _ = nabytune::writer::disk().result(nabytune::writer::LIBRARY);
         self.restore_at(&path().ok_or(std::io::ErrorKind::NotFound)?)
     }
 
@@ -259,13 +277,23 @@ impl Library {
 
     pub fn save(&mut self) {
         if self.recovery_needed { return; }
-        let result = path().ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))
-            .and_then(|p| self.persist(&p));
+        let snapshot = self.clone();
+        nabytune::writer::disk().push(nabytune::writer::LIBRARY, move || {
+            let p = path().ok_or(std::io::ErrorKind::NotFound)?;
+            snapshot.persist(&p)
+        });
+    }
+    pub fn poll_save(&mut self) -> bool {
+        let Some(result) = nabytune::writer::disk().result(nabytune::writer::LIBRARY) else { return false };
+        let before = self.save_failed;
         self.save_failed = result.is_err();
-        if let Err(e) = result {
-            if e.kind() == std::io::ErrorKind::InvalidData { self.recovery_needed = true; }
-            crate::audio::log(format!("Library save failed: {e}"));
+        if let Err(kind) = result {
+            if kind == std::io::ErrorKind::InvalidData {
+                self.recovery_needed = true;
+            }
+            crate::audio::log(format!("Library save failed: {kind:?}"));
         }
+        self.save_failed != before || self.recovery_needed
     }
 
     fn to_json(&self) -> Value {
@@ -470,6 +498,27 @@ mod tests {
         assert!(lib.add(first, song("a")));
         assert!(!lib.add(first, song("a")));
         assert_eq!(lib.playlists[first].tracks.len(), 1);
+    }
+
+    #[test]
+    fn session_recovery_keeps_the_original_selection() {
+        let mut value = json!({"queue":[{},{"videoId":"B"},{"videoId":"C"}],"index":1,"positionMs":51000});
+        let loaded = Session::from_json(&value).unwrap();
+        assert_eq!(loaded.queue[loaded.index].video_id, "B");
+        assert_eq!(loaded.position_ms, 51000);
+        value["index"] = json!(0);
+        assert!(Session::from_json(&value).is_none());
+        value["index"] = json!(2);
+        value["activeId"] = json!("B");
+        assert!(Session::from_json(&value).is_none());
+        let original = Session {
+            queue: (0..1000).map(|n| song(&format!("song-{n}"))).collect(),
+            index: 500,
+            position_ms: 21000,
+            shuffle: true,
+            repeat: "off".into(),
+        };
+        assert_eq!(Session::from_json(&original.to_json()), Some(original));
     }
 
     #[test]

@@ -117,13 +117,14 @@ pub fn open(http: &reqwest::blocking::Client, stream: &Stream, cancel: &Arc<Atom
     });
     let mut source = match probe(window) {
         Ok(source) => source,
-        Err(e) if cancel.load(Ordering::Acquire) => return Err(e),
+        Err(e) if nabytune::loading::stopped() || cancel.load(Ordering::Acquire) => return Err(e),
         Err(_) => {
             // Missing early metadata, or a host that ignored byte ranges.
             let bytes = stream.download(http, cancel).map_err(|e| e.to_string())?;
             AudioSource::new(bytes)?
         }
     };
+    nabytune::loading::phase(nabytune::loading::DECODE);
     source.set_stream_duration(stream.length);
     Ok(source)
 }

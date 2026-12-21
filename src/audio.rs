@@ -65,6 +65,7 @@ pub struct Audio {
     commands: Sender<Command>,
     status: Arc<Mutex<Status>>,
     eq: Arc<eq::Params>,
+    bridge: Bridge,
 }
 
 /// A song fading out under the next: its sink, when the fade began, how long it takes, and
@@ -165,7 +166,67 @@ impl Drop for Input {
     }
 }
 
+/// One hand-off, tied to the current generation and the exact prepared
+/// Input. The old source is reclaimed on the engine thread, never dropped
+/// in the audio callback. No network, allocations or blocking waits at EOF.
+struct Handoff {
+    generation: u64,
+    token: Arc<AtomicBool>,
+    source: Prefetched,
+    crossed: Option<Playhead>,
+}
+type Bridge = Arc<Mutex<Option<Handoff>>>;
+struct Joined {
+    inner: Prefetched,
+    generation: u64,
+    bridge: Bridge,
+}
+impl Iterator for Joined {
+    type Item = f32;
+    fn next(&mut self) -> Option<f32> {
+        if let Some(sample) = self.inner.next() {
+            return Some(sample);
+        }
+        let mut guard = self.bridge.try_lock().ok()?;
+        let pending = guard.as_mut()?;
+        if pending.generation != self.generation
+            || pending.crossed.is_some()
+            || pending.token.load(Ordering::Acquire)
+            || !self.inner.can_join(true)
+            || !pending.source.can_join(false)
+            || self.inner.channels() != pending.source.channels()
+            || self.inner.sample_rate() != pending.source.sample_rate()
+        {
+            return None;
+        }
+        std::mem::swap(&mut self.inner, &mut pending.source);
+        pending.crossed = Some(self.inner.playhead());
+        self.generation = self.generation.wrapping_add(1);
+        drop(guard);
+        self.inner.next()
+    }
+}
+impl Source for Joined {
+    fn current_frame_len(&self) -> Option<usize> {
+        None
+    }
+    fn channels(&self) -> u16 {
+        self.inner.channels()
+    }
+    fn sample_rate(&self) -> u32 {
+        self.inner.sample_rate()
+    }
+    fn total_duration(&self) -> Option<Duration> {
+        self.inner.total_duration()
+    }
+    fn try_seek(&mut self, pos: Duration) -> Result<(), rodio::source::SeekError> {
+        self.inner.try_seek(pos)
+    }
+}
+
 fn start(
+    generation: u64,
+    bridge: &Bridge,
     output: &Output,
     input: &mut Input,
     eq_params: &Arc<eq::Params>,
@@ -183,6 +244,7 @@ fn start(
     if paused {
         s.pause();
     }
+    let source = Joined { inner: source, generation, bridge: bridge.clone() };
     s.append(eq::Equalized::new(source, eq_params.clone()));
     Ok((s, head))
 }
@@ -203,6 +265,50 @@ fn update_status(status: &mut Status, head: &Playhead, position: Duration, basel
     status.ready = !empty && status.error.is_none();
 }
 
+/// Roll back one failed seek to the last audible location. Keep the
+/// original checkpoint across a burst of requests and consume it before
+/// reopening, so a second failure cannot cause a reopen loop.
+#[derive(Default)]
+struct SeekRecovery {
+    checkpoint: Option<Duration>,
+}
+
+impl SeekRecovery {
+    fn loaded(at: Duration) -> Self {
+        Self { checkpoint: (!at.is_zero()).then_some(Duration::ZERO) }
+    }
+
+    fn requested(&mut self, position: Duration) {
+        self.checkpoint.get_or_insert(position);
+    }
+
+    fn observe(&mut self, status: &mut Status, offset: Duration, paused: bool) -> Option<(Duration, bool)> {
+        if status.ready && !status.buffering && status.position > offset {
+            self.checkpoint = None;
+        }
+        // EOF without a single sample, well before the advertised end,
+        // is not a successful seek. Keep real end-of-track behaviour.
+        if status.ended
+            && status.position == offset
+            && !offset.is_zero()
+            && status.duration.is_some_and(|d| d.saturating_sub(offset) > Duration::from_secs(2))
+        {
+            status.ended = false;
+            status.error = Some(Fault::Seek);
+        }
+        if status.error != Some(Fault::Seek) {
+            return None;
+        }
+        let at = self.checkpoint.take()?;
+        status.position = at;
+        status.error = None;
+        status.ended = false;
+        status.ready = false;
+        status.buffering = !paused;
+        Some((at, paused))
+    }
+}
+
 impl Audio {
     pub fn new() -> Self {
         let (commands, inbox) = channel::<Command>();
@@ -210,6 +316,8 @@ impl Audio {
         let shared = status.clone();
         let eq = eq::Params::new();
         let eq_params = eq.clone();
+        let bridge: Bridge = Arc::default();
+        let transitions = bridge.clone();
         std::thread::Builder::new()
             .name("nabytune-audio".into())
             .spawn(move || {
@@ -224,6 +332,7 @@ impl Audio {
                 let mut reopening = None;
                 let mut previous = Duration::ZERO;
                 let mut baseline = Duration::ZERO;
+                let mut recovery = SeekRecovery::default();
                 // With no device to play on: where the track was, and whether it was paused,
                 // to go on from there once one is back.
                 let mut held: Option<(Duration, bool)> = None;
@@ -250,11 +359,18 @@ impl Audio {
                     let wait = if fading.is_some() { 20 } else { 50 };
                     match inbox.recv_timeout(Duration::from_millis(wait)) {
                         Ok(Command::Reset(generation)) => {
+                            {
+                                let mut slot = transitions.lock().unwrap_or_else(|e| e.into_inner());
+                                if slot.as_ref().is_some_and(|p| p.generation < generation) {
+                                    slot.take();
+                                }
+                            }
                             if let Some(s) = sink.take() { s.stop(); }
                             if let Some(f) = fading.take() { f.sink.stop(); }
                             current = None;
                             head = None;
                             held = None;
+                            recovery = SeekRecovery::default();
                             reopening = None;
                             still = None;
                             fade_in = None;
@@ -262,6 +378,46 @@ impl Audio {
                         }
                         Ok(Command::Load { generation, mut input, volume: track_volume, play, fade, at }) => {
                             volume = track_volume;
+                            let joined = {
+                                let mut slot = transitions.lock().unwrap_or_else(|e| e.into_inner());
+                                if slot.as_ref().is_some_and(|p| {
+                                    p.generation.wrapping_add(1) == generation
+                                        && Arc::ptr_eq(&p.token, &input.cancel)
+                                        && p.crossed.is_some()
+                                }) {
+                                    slot.take().and_then(|p| p.crossed)
+                                } else {
+                                    None
+                                }
+                            };
+                            if let (Some(playback), Some(s)) = (joined, sink.as_ref()) {
+                                s.set_volume(if muted { 0.0 } else { volume });
+                                if play {
+                                    s.play();
+                                } else {
+                                    s.pause();
+                                }
+                                previous = Duration::ZERO;
+                                baseline = Duration::ZERO;
+                                offset = Duration::ZERO;
+                                recovery = SeekRecovery::default();
+                                held = None;
+                                reopening = None;
+                                still = None;
+                                let heard = playback.progress();
+                                *shared.lock().unwrap() = Status {
+                                    generation,
+                                    duration: input.duration,
+                                    position: heard,
+                                    progress: heard,
+                                    ready: true,
+                                    ..Status::default()
+                                };
+                                head = Some(playback);
+                                current = Some(input);
+                                log("gapless handoff");
+                                continue;
+                            }
                             log(format!("load #{generation}: volume {volume:.2}, play {play}, fade {fade:?}"));
                             if let Some(f) = fading.take() {
                                 f.sink.stop();
@@ -284,12 +440,17 @@ impl Audio {
                             previous = Duration::ZERO;
                             baseline = Duration::ZERO;
                             offset = at;
+                            recovery = SeekRecovery::loaded(at);
                             if output.is_none() {
                                 output = open_output();
                             }
                             let mut status = Status { generation, duration: input.duration, position: at, ..Status::default() };
                             let level = if muted || fade_in.is_some() { 0.0 } else { volume };
-                            match output.as_ref().ok_or(Fault::Output).and_then(|out| start(out, &mut input, &eq_params, level, !play, at)) {
+                            match output
+                                .as_ref()
+                                .ok_or(Fault::Output)
+                                .and_then(|out| start(generation, &transitions, out, &mut input, &eq_params, level, !play, at))
+                            {
                                 Ok((s, playback)) => {
                                     sink = Some(s);
                                     head = Some(playback);
@@ -328,12 +489,14 @@ impl Audio {
                         Ok(Command::Seek(to)) => {
                             if let Some(h) = &head {
                                 if sink.as_ref().is_some_and(|s| !s.empty()) {
+                                    recovery.requested(shared.lock().unwrap().position);
                                     h.seek(to);
                                     offset = to;
                                     baseline = h.progress();
                                 }
                             }
                             if let Some((at, _)) = &mut held {
+                                recovery.requested(*at);
                                 *at = to;
                                 shared.lock().unwrap().position = to;
                             }
@@ -375,6 +538,21 @@ impl Audio {
                     if let (Some(s), Some(h)) = (&sink, &head) {
                         let mut status = shared.lock().unwrap();
                         update_status(&mut status, h, offset, baseline, previous, s.empty());
+                        // The new track is already audible on this sink. Report the
+                        // old track's natural end once; Load will adopt the live head.
+                        if transitions
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .as_ref()
+                            .is_some_and(|p| p.generation == status.generation && p.crossed.is_some())
+                        {
+                            status.error = None;
+                            status.ended = true;
+                            status.ready = false;
+                            status.buffering = false;
+                            continue;
+                        }
+                        let rollback = recovery.observe(&mut status, offset, s.is_paused());
                         if s.is_paused() {
                             status.buffering = false;
                         }
@@ -406,11 +584,19 @@ impl Audio {
                             Some((at, _)) if at == device_position && !s.is_paused() && !s.empty() => {}
                             _ => still = Some((device_position, Instant::now())),
                         }
-                        if status.ended || status.error.is_some() {
+                        if rollback.is_some() || status.ended || status.error.is_some() {
                             s.stop();
                             head = None;
                             sink = None;
-                            current = None;
+                            if let Some((at, paused)) = rollback {
+                                // Keep this Input and its exact recording. The existing
+                                // asynchronous re-prime also handles pause and Reset.
+                                log(format!("seek failed: restoring previous position at {} ms", at.as_millis()));
+                                previous = status.progress;
+                                held = Some((at, paused));
+                            } else {
+                                current = None;
+                            }
                             still = None;
                         }
                     }
@@ -479,7 +665,8 @@ impl Audio {
                             reopening = None;
                         }
                         let level = if muted { 0.0 } else { volume };
-                        let result = start(out, input, &eq_params, level, paused, at);
+                        let generation = shared.lock().unwrap().generation;
+                        let result = start(generation, &transitions, out, input, &eq_params, level, paused, at);
                         let mut status = shared.lock().unwrap();
                         match result {
                             Ok((s, playback)) => {
@@ -502,7 +689,25 @@ impl Audio {
                 }
             })
             .expect("audio thread");
-        Self { commands, status, eq }
+        Self { commands, status, eq, bridge }
+    }
+
+    /// Return true only if this exact recording is already playing.
+    pub fn arm(&self, generation: u64, input: &mut Input, enabled: bool) -> bool {
+        let mut slot = self.bridge.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.as_ref().is_some_and(|p| Arc::ptr_eq(&p.token, &input.cancel)) {
+            if slot.as_ref().is_some_and(|p| p.crossed.is_some()) {
+                return true;
+            }
+            if !enabled {
+                input.primed = slot.take().map(|p| p.source);
+            }
+        } else if enabled {
+            if let Some(source) = input.primed.take() {
+                *slot = Some(Handoff { generation, token: input.cancel.clone(), source, crossed: None });
+            }
+        }
+        false
     }
 
     pub fn reset(&self, generation: u64) {
@@ -545,6 +750,40 @@ mod tests {
     use crate::prefetch::Decode;
 
     struct Fails(bool);
+    struct Tone(Vec<f32>);
+    impl Decode for Tone {
+        fn read_into(&mut self, out: &mut Vec<f32>) -> bool {
+            if self.0.is_empty() {
+                return false;
+            }
+            out.append(&mut self.0);
+            true
+        }
+        fn seek_to(&mut self, _: Duration, _: &dyn Fn() -> bool) -> Result<(), String> {
+            Err("not seekable".into())
+        }
+    }
+    fn sequence(rate: u32, cancelled: bool, wrong_generation: bool) -> Vec<f32> {
+        let first = Prefetched::new(Tone(vec![0.1, 0.2]), 1, 1000, None);
+        let second = Prefetched::new(Tone(vec![0.3, 0.4]), 1, rate, None);
+        let bridge = Arc::new(Mutex::new(Some(Handoff {
+            generation: if wrong_generation { 6 } else { 7 },
+            source: second,
+            token: Arc::new(AtomicBool::new(cancelled)),
+            crossed: None,
+        })));
+        Joined { inner: first, generation: 7, bridge }.take(8).collect()
+    }
+    #[test]
+    fn gapless_does_not_insert_or_drop_samples() {
+        assert_eq!(sequence(1000, false, false), [0.1, 0.2, 0.3, 0.4]);
+    }
+    #[test]
+    fn gapless_ignores_mismatched_or_obsolete_sources() {
+        for trials in [(2000, false, false), (1000, true, false), (1000, false, true)] {
+            assert_eq!(sequence(trials.0, trials.1, trials.2), [0.1, 0.2]);
+        }
+    }
 
     impl Decode for Fails {
         fn read_into(&mut self, _: &mut Vec<f32>) -> bool { false }
@@ -609,6 +848,59 @@ mod tests {
         reopened.try_seek(Duration::from_secs(12)).unwrap();
         assert!(reopened.next().is_some());
         assert_eq!(reopened.playhead().failure(), None);
+    }
+
+    #[test]
+    fn restored_seek_rolls_back_once_and_keeps_pause() {
+        let at = Duration::from_secs(45);
+        let mut recovery = SeekRecovery::loaded(at);
+        let mut status = Status { position: at, error: Some(Fault::Seek), ..Status::default() };
+        assert_eq!(recovery.observe(&mut status, at, true), Some((Duration::ZERO, true)));
+        assert!(!status.ended && !status.ready && !status.buffering && status.error.is_none());
+        status.error = Some(Fault::Seek);
+        assert_eq!(recovery.observe(&mut status, Duration::ZERO, true), None);
+        assert_eq!(status.error, Some(Fault::Seek));
+    }
+
+    #[test]
+    fn fast_seeks_roll_back_to_the_last_heard_position() {
+        let mut recovery = SeekRecovery::default();
+        let heard = Duration::from_secs(14);
+        recovery.requested(heard);
+        recovery.requested(Duration::from_secs(60));
+        let to = Duration::from_secs(80);
+        let mut status = Status { position: to, progress: heard, error: Some(Fault::Seek), ..Status::default() };
+        assert_eq!(recovery.observe(&mut status, to, false), Some((heard, false)));
+        assert_eq!((status.position, status.progress), (heard, heard));
+        assert!(status.buffering && !status.ready && !status.ended);
+    }
+
+    #[test]
+    fn successful_seek_releases_checkpoint_after_audio_arrives() {
+        let mut recovery = SeekRecovery::default();
+        let to = Duration::from_secs(20);
+        recovery.requested(Duration::from_secs(3));
+        let mut status = Status { position: to, ready: true, ..Status::default() };
+        assert_eq!(recovery.observe(&mut status, to, true), None);
+        assert!(recovery.checkpoint.is_some());
+        status.position += Duration::from_millis(10);
+        assert_eq!(recovery.observe(&mut status, to, false), None);
+        assert!(recovery.checkpoint.is_none());
+    }
+
+    #[test]
+    fn short_seek_read_is_distinct_from_eof_and_decode_errors() {
+        let to = Duration::from_secs(30);
+        let mut recovery = SeekRecovery::loaded(to);
+        let mut status = Status { position: to, ended: true, duration: Some(Duration::from_secs(31)), ..Status::default() };
+        assert_eq!(recovery.observe(&mut status, to, false), None);
+        assert!(status.ended && status.error.is_none());
+        status.duration = Some(Duration::from_secs(90));
+        assert_eq!(recovery.observe(&mut status, to, false), Some((Duration::ZERO, false)));
+        assert!(!status.ended && status.error.is_none());
+        status.error = Some(Fault::Decode);
+        assert_eq!(SeekRecovery::loaded(to).observe(&mut status, to, false), None);
+        assert_eq!(status.error, Some(Fault::Decode));
     }
 
     #[test]

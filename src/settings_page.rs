@@ -144,7 +144,29 @@ pub(crate) fn switch(id: &'static str, on: bool) -> gpui::Stateful<gpui::Div> {
 }
 
 impl NabyTune {
+    pub(crate) fn refresh_lyrics_cache(&mut self, clear: bool, cx: &mut Context<Self>) {
+        if self.cache_busy {
+            return;
+        }
+        self.cache_busy = true;
+        cx.spawn(async move |this, cx| {
+            let (size, ok) = cx.background_executor().spawn(async move { crate::lyrics::sweep_cache(clear) }).await;
+            let _ = this.update(cx, |app, cx| {
+                app.cache_busy = false;
+                app.lyrics_bytes = size;
+                if clear {
+                    app.note(if ok { t("Lyrics cache cleared") } else { t("Some cache files are still in use") }, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(crate) fn show_settings_group(&mut self, group: usize, cx: &mut Context<Self>) {
+        if group == 0 || group == 9 {
+            self.refresh_lyrics_cache(false, cx);
+        }
         self.settings_query.clear();
         self.settings_filter.update(cx, |field,cx| field.clear_text(cx));
         self.settings_group = group;
@@ -166,7 +188,7 @@ impl NabyTune {
         if show(1, &["Refresh Home","Recommended for you","Played lately","Show mixes first","Your playlists"]) { sections.push(self.home_preferences(cx)); }
         if show(7, &["Sign in","Likes","YouTube Music","Sync now"]) { sections.push(self.account_section(cx)); }
         if show(4, &["Discord","Blend","Local music on Discord","Online lyrics for local files","Listening history"]) { sections.push(self.privacy_preferences(cx)); }
-        if show(9, &["On this PC","Folders","Artwork cache","Stats"]) {
+        if show(9, &["On this PC","Folders","Artwork cache","Lyrics cache","Stats"]) {
             sections.push(section("Library", vec![
                 row("On this PC", t("Manage local folders, playlists and backups"),
                     crate::library_page::button("library-manage", "\u{E8B7}", t("Library"), false)
@@ -181,7 +203,10 @@ impl NabyTune {
                         app.extras_cache.clear();
                         app.note(t("Memory cache cleared"),cx);
                     }))),
-                row("Stats", t("Hide songs or clear listening history"), crate::library_page::button("stats-data", "\u{E9D9}", t("Stats"), false)
+                row("Lyrics cache", format!("{:.2} MiB", self.lyrics_bytes as f64 / 1048576.0),
+                    crate::library_page::button("lyrics-cache-clear","\u{E74D}",if self.cache_busy { t("Loading…") } else { t("Clear lyrics cache") },false)
+                        .on_click(cx.listener(|app,_,_,cx|app.refresh_lyrics_cache(true,cx)))),
+                row("Stats", t("Hide songs or clear listening history"),
                     .on_click(cx.listener(|app,_,_,cx| app.open_stats(cx)))),
             ]));
         }
@@ -190,7 +215,7 @@ impl NabyTune {
             sections.push(self.appearance_section(cx));
             sections.push(self.accessibility_preferences(cx));
         }
-        if show(2, &["Autoplay","Crossfade","Equalizer","Sleep timer","Volume","Normalize"]) { sections.push(self.playback_section(cx)); }
+        if show(2, &["Autoplay","Gapless playback","Crossfade","Equalizer","Sleep timer","Volume","Normalize"]) { sections.push(self.playback_section(cx)); }
         if show(8, &["Quality","Lossless","Addon","Audio"]) { sections.push(self.lossless_section(cx)); }
         if show(3, &["LRC","Lyric language","Lyric size","Lyric font","Alignment","Blur other lines","Karaoke","Timing","Romaji"]) { sections.push(self.lyrics_section(window, cx)); }
         if show(6, &["Shortcuts","Support","Keyboard shortcuts"]) {
@@ -804,6 +829,7 @@ impl NabyTune {
                     t("Loud songs are turned down to the same level, as on YouTube Music"),
                     switch("normalize", self.normalize).on_click(cx.listener(|this, _, _, cx| {
                         this.normalize = !this.normalize;
+                        this.sync_gapless();
                         settings::set("normalize", if this.normalize { "1" } else { "0" });
                         this.audio.set_volume(this.output_volume());
                         cx.notify();
@@ -820,6 +846,16 @@ impl NabyTune {
                     })),
                 ),
                 row(
+                    "Gapless playback",
+                    t("Join compatible tracks when crossfade is off"),
+                    switch("gapless", self.gapless).on_click(cx.listener(|app, _, _, cx| {
+                        app.gapless = !app.gapless;
+                        settings::set("gapless", if app.gapless { "1" } else { "0" });
+                        app.sync_gapless();
+                        cx.notify();
+                    })),
+                ),
+                row(
                     "Crossfade",
                     t("Songs that run into the next overlap by this long, one fading out as the other fades in"),
                     self.segmented(
@@ -828,6 +864,7 @@ impl NabyTune {
                         self.crossfade,
                         |this, secs, _, _| {
                             this.crossfade = secs;
+                            this.sync_gapless();
                             settings::set("crossfade", &secs.to_string());
                         },
                         cx,
@@ -861,6 +898,7 @@ impl NabyTune {
                         self.sleep,
                         |this, sleep, _, _| {
                             this.sleep = sleep;
+                            this.sync_gapless();
                             this.sleep_at = match sleep {
                                 Sleep::Minutes(m) => Some(Instant::now() + Duration::from_secs(m * 60)),
                                 _ => None,

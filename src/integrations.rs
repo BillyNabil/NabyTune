@@ -33,12 +33,26 @@ impl NabyTune {
                 tray::TrayEvent::Quit => {
                     self.save_session();
                     self.listen_flush();
+                    self.retry_listens(true);
+                    crate::writer::disk().flush();
                     cx.quit();
                 }
             }
             cx.notify();
         }
         settings::flush(false);
+        if self.library.poll_save() {
+            cx.notify();
+        }
+        if let Some(Err(kind)) = crate::writer::disk().result(crate::writer::SESSION) {
+            crate::audio::log(format!("Session save failed: {kind:?}"));
+            self.note(crate::i18n::t("Session could not be saved"), cx);
+        }
+        if self.retry_update.is_some_and(|at| Instant::now() >= at) {
+            self.retry_update = None;
+            self.check_updates(true, cx);
+        }
+        self.retry_listens(false);
         self.listen_tick();
         if let Some(tray) = &self.tray { tray.set_playing(self.playback_active()); }
         self.update_presence();
@@ -54,12 +68,9 @@ impl NabyTune {
         settings::flush(true);
         self.session_saved = Instant::now();
         let Some(index) = self.index.filter(|i| *i < self.queue.len()) else { return };
-        // A long queue (a big playlist) is kept around the song: 200 either way is plenty.
-        let from = index.saturating_sub(200);
-        let to = (index + 200).min(self.queue.len());
         library::Session {
-            queue: self.queue[from..to].iter().map(library::Saved::from).collect(),
-            index: index - from,
+            queue: self.queue.iter().map(library::Saved::from).collect(),
+            index,
             position_ms: if self.loading { self.resume_at.unwrap_or_default().as_millis() as u64 } else { self.now().as_millis() as u64 },
             shuffle: self.shuffle,
             repeat: match self.repeat {
@@ -121,7 +132,11 @@ impl NabyTune {
                 }
                 // Closing the main window ends NabyTune, the mini player with it.
                 _ => {
-                    let _ = this.update(cx, |app, _| app.listen_flush());
+                    let _ = this.update(cx, |app, _| {
+                        app.listen_flush();
+                        app.retry_listens(true);
+                    });
+                    crate::writer::disk().flush();
                     cx.quit();
                     true
                 }

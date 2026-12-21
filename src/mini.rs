@@ -280,7 +280,8 @@ impl Render for MiniPlayer {
         };
         let (title, artist): (SharedString, SharedString) = match &track {
             Some(t) if app.playback_error.is_some() => (t.title.clone(), app.playback_error.clone().unwrap_or_default().into()),
-            Some(track) if app.loading || app.audio.status().buffering => (track.title.clone(), t("Buffering…").into()),
+            Some(track) if app.loading => (track.title.clone(), app.loading_label().into()),
+            Some(track) if app.audio.status().buffering => (track.title.clone(), t("Buffering…").into()),
             Some(t) => (t.title.clone(), t.artist.clone()),
             None => (t("Nothing playing").into(), t("Pick a song in NabyTune").into()),
         };

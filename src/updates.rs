@@ -16,6 +16,18 @@ pub(crate) const REPO: &str = "BillyNabil/NabyTune";
 
 /// How long between quiet checks.
 const EVERY: u64 = 24 * 3600;
+fn success_due(now: u64, last: u64) -> bool {
+    last == 0 || last > now || now - last >= EVERY
+}
+fn due(now: u64, success: u64, attempt: u64) -> bool {
+    (success == 0 || success > now || now - success >= EVERY) && (attempt == 0 || attempt > now || now - attempt >= 300)
+}
+#[test]
+fn failed_update_check_does_not_suppress_the_next_day() {
+    assert!(due(100_000, 0, 99_700));
+    assert!(!due(100_000, 0, 99_950));
+    assert!(!due(100_000, 99_000, 99_000));
+}
 
 pub(crate) enum Update {
     Idle,
@@ -39,8 +51,11 @@ impl NabyTune {
     pub(crate) fn check_updates_quietly(&mut self, cx: &mut Context<Self>) {
         updater::clean_downloads();
         let last = settings::get("update_checked").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
-        if repo().is_some() && unix_now().saturating_sub(last) >= EVERY {
+        let attempt = settings::get("update_attempt").and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+        if repo().is_some() && due(unix_now(), last, attempt) {
             self.check_updates(true, cx);
+        } else if success_due(unix_now(), last) && repo().is_some() {
+            self.retry_update = Some(std::time::Instant::now() + std::time::Duration::from_secs(300));
         }
     }
 
@@ -51,14 +66,24 @@ impl NabyTune {
             cx.notify();
             return;
         };
-        if !quiet {
-            self.update = Update::Checking;
+        if matches!(self.update, Update::Checking | Update::Downloading { .. }) {
+            return;
         }
+        self.retry_update = None;
+        self.update = Update::Checking;
+        settings::set("update_attempt", &unix_now().to_string());
         let http = self.youtube.client();
         cx.spawn(async move |this, cx| {
             let result = cx.background_executor().spawn(async move { updater::check(&http, &repo, env!("CARGO_PKG_VERSION")) }).await;
             let _ = this.update(cx, |app, cx| {
-                settings::set("update_checked", &unix_now().to_string());
+                if result.is_ok() {
+                    app.update_failures = 0;
+                    settings::set("update_checked", &unix_now().to_string());
+                } else {
+                    let delay = 300u64 << app.update_failures.min(4);
+                    app.update_failures = app.update_failures.saturating_add(1);
+                    app.retry_update = Some(std::time::Instant::now() + std::time::Duration::from_secs(delay));
+                }
                 app.update = match result {
                     Ok(Some(release)) => Update::Available(release),
                     Ok(None) => if quiet { Update::Idle } else { Update::Latest },
@@ -117,6 +142,8 @@ impl NabyTune {
                     // The installer takes it from here: it waits for this copy to go.
                     app.save_session();
                     app.listen_flush();
+                    app.retry_listens(true);
+                    crate::writer::disk().flush();
                     cx.quit();
                 }
                 Err(e) => {

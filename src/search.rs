@@ -83,7 +83,6 @@ impl NabyTune {
                         self.play_next(track, cx);
                         self.index = self.index.map(|at| at + 1);
                     }
-                    self.failed_in_row = 0;
                     self.playing = true;
                     self.start(cx);
                 } else {

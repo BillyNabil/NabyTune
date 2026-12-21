@@ -446,9 +446,13 @@ impl NabyTune {
                 self.fetch_art(track, cx);
             }
             self.radio = None;
+            self.playback.order = Default::default();
             self.queue = list;
             self.index = Some(0);
             self.playing = state.playing;
+            if !state.playing {
+                self.resume_at = Some(state.position_at(now));
+            }
             self.start(cx);
             return;
         }
@@ -458,6 +462,11 @@ impl NabyTune {
                 let track = track_of(next);
                 self.fetch_art(&track, cx);
                 self.queue.push(track);
+                self.queue_changed(cx);
+            }
+        } else if let Some(i) = self.index {
+            if self.queue.len() > i + 1 {
+                self.queue.truncate(i + 1);
                 self.queue_changed(cx);
             }
         }

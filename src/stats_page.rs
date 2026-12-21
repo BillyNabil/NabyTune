@@ -197,6 +197,9 @@ pub(crate) struct StatsView {
     /// Songs and artists left out of everything here (stats_hidden.json).
     pub hidden: Hidden,
     loading: bool,
+    revision: u64,
+    pending: std::collections::VecDeque<Listen>,
+    retry_at: Option<std::time::Instant>,
     hidden_error: bool,
     /// The Wrapped card's look (Settings' "wrapped_style").
     pub style: WrappedStyle,
@@ -227,6 +230,9 @@ impl Default for StatsView {
             listens: None,
             hidden: Hidden::default(),
             loading: false,
+            revision: 0,
+            pending: Default::default(),
+            retry_at: None,
             hidden_error: false,
             style: settings::get("wrapped_style").and_then(|k| WrappedStyle::from_key(&k)).unwrap_or(WrappedStyle::Index),
             exporting: false,
@@ -285,20 +291,38 @@ impl NabyTune {
         if l.listen.seconds == 0 {
             return;
         }
-        if let Some(path) = stats::default_path() {
-            if let Err(e) = stats::record(&path, &l.listen) {
-                crate::audio::log(format!("stats: couldn't log a listen: {e:#}"));
+        self.stats.pending.push_back(l.listen);
+        self.retry_listens(true);
+    }
+    pub(crate) fn retry_listens(&mut self, force: bool) {
+        if self.stats.pending.is_empty() || (!force && self.stats.retry_at.is_some_and(|at| std::time::Instant::now() < at)) {
+            return;
+        }
+        let Some(path) = stats::default_path() else { return };
+        while let Some(entry) = self.stats.pending.front() {
+            if let Err(e) = stats::record(&path, entry) {
+                crate::audio::log(format!("stats record failed: {:?}", e));
+                self.stats.retry_at = Some(std::time::Instant::now() + Duration::from_secs(10));
+                return;
             }
+            self.stats.revision = self.stats.revision.wrapping_add(1);
+            let saved = self.stats.pending.pop_front().expect("pending listen");
+            if let Some(all) = self.stats.listens.as_mut() {
+                all.push(saved);
+            }
+            self.stats.cache = None;
         }
-        if let Some(all) = self.stats.listens.as_mut() {
-            all.push(l.listen);
-        }
+        self.stats.retry_at = None;
     }
 
     /// Opens Stats, reading the log (and what's hidden) the first time.
     pub(crate) fn open_stats(&mut self, cx: &mut Context<Self>) {
         self.go_to(Tab::Stats);
+        self.read_stats(cx);
+    }
+    fn read_stats(&mut self, cx: &mut Context<Self>) {
         if self.stats.listens.is_none() && !self.stats.loading {
+            let revision = self.stats.revision;
             self.stats.loading = true;
             self.stats.hidden_error = false;
             cx.spawn(async move |this, cx| {
@@ -312,6 +336,10 @@ impl NabyTune {
                     .await;
                 let _ = this.update(cx, |app, cx| {
                     app.stats.loading = false;
+                    if revision != app.stats.revision {
+                        app.read_stats(cx);
+                        return;
+                    }
                     if let Some(hidden) = hidden {
                         app.stats.listens = Some(listens);
                         app.stats.hidden = hidden;
@@ -378,6 +406,9 @@ impl NabyTune {
                 .into_any_element()
         };
         let mut column = div().w_full().max_w(px(1100.0)).flex().flex_col().gap_8();
+        if !self.stats.pending.is_empty() {
+            column = column.child(t("Recent listens are waiting to be saved"));
+        }
         let Some(listens) = self.stats.listens.as_ref() else {
             column = column.child(Self::heading(t("Stats"), 30.0));
             if self.stats.hidden_error {
@@ -914,6 +945,8 @@ impl NabyTune {
         };
         match result {
             Ok(()) => {
+                self.stats.revision = self.stats.revision.wrapping_add(1);
+                self.stats.pending.retain(|entry| span.is_some_and(|s| !s.contains(entry.at)));
                 self.discard_blend_preview();
                 if let Some(all) = self.stats.listens.as_mut() {
                     match span {
@@ -1096,7 +1129,6 @@ impl NabyTune {
                 "How it's counted: a song counts as played once you've heard 30 seconds of it (or half, for a short one). Minutes count everything you heard. It all stays on this PC.",
             )))
     }
-
 
 }
 

@@ -56,7 +56,7 @@ fn save(loaded: &mut Loaded) {
     }
     let text: String = loaded.lines.iter().map(|(k, v)| format!("{k}={v}\n")).collect();
     loaded.failed = crate::library::atomic_write(&loaded.path, text.as_bytes()).is_err();
-    loaded.dirty = None;
+    loaded.dirty = loaded.failed.then(std::time::Instant::now);
 }
 
 pub fn save_failed() -> bool {
@@ -65,7 +65,8 @@ pub fn save_failed() -> bool {
 
 pub fn flush(force: bool) {
     with(|l| {
-        if l.dirty.is_some_and(|at| force || at.elapsed() >= std::time::Duration::from_millis(400)) {
+        let delay = if l.failed { 5000 } else { 400 };
+        if l.dirty.is_some_and(|at| force || at.elapsed() >= std::time::Duration::from_millis(delay)) {
             save(l);
         }
     });
@@ -89,6 +90,9 @@ pub fn set(key: &str, value: &str) {
     if key.contains(['\r', '\n', '=']) || value.contains(['\r', '\n']) { return; }
     with(|l| {
         if l.lines.iter().any(|(k, v)| k == key && v == value) {
+            if l.failed {
+                save(l);
+            }
             return;
         }
         l.lines.retain(|(k, _)| k != key);
@@ -139,6 +143,29 @@ mod tests {
         assert_eq!(parse(&format!("{key}=500")), Some((key, "500".into())));
     }
 
+    #[test]
+    fn transient_error_is_retried_without_a_different_setting() {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("nabytune-settings-test-{}-{stamp}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("test.ini");
+        let mut value = Loaded {
+            dirty: None,
+            unreadable: false,
+            failed: false,
+            path: path.clone(),
+            lines: vec![("volume".into(), "0.74".into())],
+        };
+        std::fs::create_dir(&path).unwrap();
+        save(&mut value);
+        assert!(value.failed && value.dirty.is_some());
+        std::fs::remove_dir(&path).unwrap();
+        save(&mut value);
+        assert!(!value.failed && value.dirty.is_none());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "volume=0.74\n");
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
     #[test]
     fn reads_keys_past_a_byte_order_mark() {
         assert_eq!(parse("\u{feff}volume=0.5"), Some(("volume".into(), "0.5".into())));

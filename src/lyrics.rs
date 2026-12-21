@@ -822,6 +822,56 @@ pub(crate) const SOURCES: [&str; 9] = [
 /// How long found lyrics are kept before they're asked for again.
 const KEEP: std::time::Duration = std::time::Duration::from_secs(30 * 24 * 3600);
 
+/// Different local files and corrected credits never share an online result.
+/// Only an opaque cache key, never the local filename, reaches the disk cache.
+pub fn lookup_key(id: &str, title: &str, artist: &str, secs: u64) -> String {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hash = DefaultHasher::new();
+    (id, title, artist, secs).hash(&mut hash);
+    format!("credit-{:016x}", hash.finish())
+}
+
+static CACHE_IO: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub fn sweep_cache(clear: bool) -> (u64, bool) {
+    let Some(path) = cache_file("index") else { return (0, false) };
+    let Some(dir) = path.parent() else { return (0, false) };
+    let files = match std::fs::read_dir(dir) {
+        Ok(files) => files,
+        Err(e) => return (0, e.kind() == std::io::ErrorKind::NotFound),
+    };
+    let (mut bytes, mut ok) = (0u64, true);
+    for item in files.flatten() {
+        if !item.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
+        let path = item.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Some(key) = path.file_stem().and_then(|s| s.to_str()) else { continue };
+        if cache_file(key).as_ref() != Some(&path) {
+            continue;
+        }
+        let _guard = CACHE_IO.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(meta) = item.metadata() else { continue };
+        let stale = meta.modified().ok().and_then(|m| m.elapsed().ok()).is_some_and(|age| age > KEEP);
+        if clear || stale {
+            // Only delete a file whose embedded key matches this cache entry.
+            if meta.len() <= 8 * 1024 * 1024
+                && std::fs::read_to_string(&path).ok().and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()).is_some_and(
+                    |v| v["format"].as_u64() == Some(6) && v["video_id"].as_str() == Some(key) && v["versions"].is_array(),
+                )
+                && std::fs::remove_file(&path).is_ok()
+            {
+                continue;
+            }
+            ok = false;
+        }
+        bytes = bytes.saturating_add(meta.len());
+    }
+    (bytes, ok)
+}
+
 fn cache_file(video_id: &str) -> Option<std::path::PathBuf> {
     let safe: String = video_id
         .chars()
@@ -930,6 +980,7 @@ pub fn keep(video_id: &str, found: &[Found]) {
     if bytes.len() > 8 * 1024 * 1024 {
         return;
     }
+    let _guard = CACHE_IO.lock().unwrap_or_else(|e| e.into_inner());
     if std::fs::write(&tmp, bytes).is_err() || std::fs::rename(&tmp, path).is_err() {
         let _ = std::fs::remove_file(tmp);
     }

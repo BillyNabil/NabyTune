@@ -47,6 +47,7 @@ impl NabyTune {
                 }
                 let i = self.index.unwrap_or(0);
                 self.fetch_art(&track, cx);
+                self.playback.order.pin(&track.video_id);
                 self.queue.insert(i + 1, track);
                 self.queue_changed(cx);
             }
@@ -74,6 +75,7 @@ impl NabyTune {
             return;
         }
         let removed = self.queue.remove(at);
+        self.playback.order.remove(&removed.video_id);
         if at < i {
             self.index = Some(i - 1);
         }

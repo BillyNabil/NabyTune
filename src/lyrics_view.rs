@@ -209,6 +209,13 @@ impl NabyTune {
                 return;
             }
             let id = video_id.clone();
+            let cache_key = if lookup.is_some() || local::is_local(&id) {
+                let (title, artist) = lookup.clone().unwrap_or_else(|| (title.clone(), artist.clone()));
+                lyrics::lookup_key(&id, &title, &artist, length.as_secs())
+            } else {
+                id.clone()
+            };
+            let read_key = cache_key.clone();
             let (found, unavailable, save) = cx
                 .background_executor()
                 .spawn(async move {
@@ -219,10 +226,15 @@ impl NabyTune {
                         return (vec![], false, false);
                     }
                     if lookup.is_some() || local::is_local(&id) {
+                        if !retry {
+                            if let Some(list) = lyrics::cached(&read_key, length.as_secs()) {
+                                return (list, false, false);
+                            }
+                        }
                         // The path and local file identifier never go to a provider.
                         let (title, artist) = lookup.unwrap_or((title, artist));
                         let (list, down) = lyrics::fetch_status(&youtube.client(), &title, &artist, length);
-                        return (list, down, false);
+                        return (list, down, true);
                     }
                     if youtube::VideoId::parse(&id).is_none() {
                         return (vec![], false, false);
@@ -246,7 +258,7 @@ impl NabyTune {
                 }
                 cx.background_executor()
                     .spawn(async move {
-                        lyrics::keep(&video_id, &found);
+                        lyrics::keep(&cache_key, &found);
                         found
                     })
                     .await

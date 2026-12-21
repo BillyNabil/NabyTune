@@ -47,6 +47,7 @@ mod lyric_layout;
 mod lyric_tools;
 mod lyric_sync;
 mod player;
+use nabytune::{loading, transport, writer};
 mod prefetch;
 mod streaming;
 mod stage;
@@ -482,10 +483,16 @@ const CARD_KEEP: u32 = 256;
 
 /// Probe and prime audio on a worker. Artwork is requested independently.
 fn fetch_loaded(youtube: &Arc<youtube::YouTube>, request: &LoadRequest) -> anyhow::Result<Loaded> {
-    let cancelled = || request.cancel.load(std::sync::atomic::Ordering::Acquire);
+    loading::set_logger(audio::log);
+    loading::run(request.progress.clone(), || fetch_in_budget(youtube, request))
+}
+
+fn fetch_in_budget(youtube: &Arc<youtube::YouTube>, request: &LoadRequest) -> anyhow::Result<Loaded> {
+    let cancelled = || request.progress.cancelled();
     let length = |seconds: Option<f64>| seconds.and_then(|s| Duration::try_from_secs_f64(s).ok()).unwrap_or_default();
     anyhow::ensure!(!cancelled(), "load cancelled");
     if let Some(path) = local_files::path_of(&request.video_id) {
+        request.progress.at(loading::DECODE);
         let input = audio::Input::prepare(request.cancel.clone(), move || {
             let file = std::fs::File::open(&path).map_err(|e| e.to_string())?;
             decoder::AudioSource::open(Box::new(file))
@@ -502,11 +509,14 @@ fn fetch_loaded(youtube: &Arc<youtube::YouTube>, request: &LoadRequest) -> anyho
     let http = youtube.client();
     for addon in &request.addons {
         anyhow::ensure!(!cancelled(), "load cancelled");
+        request.progress.at(loading::ADDON);
         let found = (|| -> anyhow::Result<Option<Loaded>> {
             let Some(hit) = addon::find(&http, addon, &request.title, &request.artist, request.seconds, request.tier)? else { return Ok(None) };
             anyhow::ensure!(!cancelled(), "load cancelled");
             let stream = addon.stream(&http, &hit.id, request.tier)?;
+            request.progress.at(loading::AUDIO);
             let bytes = decoder::Bytes::new(addon::download_cancellable(&http, &stream, &request.cancel)?);
+            request.progress.at(loading::DECODE);
             let input = audio::Input::prepare(request.cancel.clone(), move || decoder::AudioSource::new(bytes.clone())).map_err(anyhow::Error::msg)?;
             Ok(Some(Loaded {
                 length: input.duration.unwrap_or_else(|| length(hit.duration.or(request.seconds))),
@@ -521,6 +531,7 @@ fn fetch_loaded(youtube: &Arc<youtube::YouTube>, request: &LoadRequest) -> anyho
         }
     }
     anyhow::ensure!(!cancelled(), "load cancelled");
+    request.progress.at(loading::SOURCE);
     let (stream, alternate) = match youtube.resolve(&request.video_id) {
         Ok(stream) => (stream, false),
         Err(e) if !cancelled() => match stand_in(youtube, request) {
@@ -529,6 +540,8 @@ fn fetch_loaded(youtube: &Arc<youtube::YouTube>, request: &LoadRequest) -> anyho
         },
         Err(e) => return Err(e),
     };
+    anyhow::ensure!(!cancelled(), "load cancelled");
+    request.progress.at(loading::AUDIO);
     let volume = 10f32.powf(-stream.loudness_db.max(0.0) / 20.0);
     let quality = if alternate { tf("{} · another upload", &[&stream.quality()]) } else { stream.quality() };
     let length = if stream.length.is_zero() { length(request.seconds) } else { stream.length };
@@ -553,25 +566,35 @@ fn fetch_loaded(youtube: &Arc<youtube::YouTube>, request: &LoadRequest) -> anyho
     Ok(Loaded { length: input.duration.unwrap_or(length), input, volume, quality: quality.into(), lossless_from: None })
 }
 
-/// Another upload of the song `request` names, when its own won't play: YouTube Music's search
-/// for its title and artist, taking the first result that is the same song (its title in the
-/// result's, the artist too, and as long within 20 seconds when both lengths are known).
+// Substrings such as "One" in "Someone" or "The" in another band's
+// name are not enough evidence to replace an unavailable recording.
+fn same_song(title: &str, artist: &str, candidate: &str, by: &str) -> bool {
+    let fold = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+    !title.trim().is_empty() && !artist.trim().is_empty() && fold(title) == fold(candidate) && fold(artist) == fold(by)
+}
+
+#[test]
+fn alternate_upload_needs_the_full_title_and_artist() {
+    assert!(same_song("One", "The Group", " one ", "THE  GROUP"));
+    assert!(!same_song("One", "The Group", "Someone", "The Group"));
+    assert!(!same_song("One", "The Group", "One", "The Others"));
+    assert!(!same_song("One", "The Group", "One (Live)", "The Group"));
+    assert!(!same_song("One", "", "One", ""));
+}
+
+/// Only consider another upload with the same title and artist.
 fn stand_in(youtube: &youtube::YouTube, request: &LoadRequest) -> Option<youtube::Stream> {
-    let fold = |s: &str| s.to_lowercase().chars().filter(|c| c.is_alphanumeric() || c.is_whitespace()).collect::<String>();
-    let (title, artist) = (fold(&request.title), fold(&request.artist));
-    let first_artist = artist.split_whitespace().next().unwrap_or("").to_string();
+    request.progress.at(loading::ALTERNATE);
     let results = youtube.search(&format!("{} {}", request.title, request.artist)).ok()?;
     for item in results.iter().filter(|i| i.video_id != request.video_id).take(6) {
-        let same_title = fold(&item.title).contains(title.trim()) || title.contains(fold(&item.title).trim());
-        let same_artist = first_artist.is_empty() || fold(&item.artist).contains(&first_artist) || fold(&item.title).contains(&first_artist);
         let close = match (request.seconds, clock_seconds(&item.duration)) {
-            (Some(a), Some(b)) => (a - b).abs() <= 20.0,
+            (Some(a), Some(b)) => (a - b).abs() <= 5.0,
             _ => true,
         };
-        if !(same_title && same_artist && close) {
+        if !close || !same_song(&request.title, &request.artist, &item.title, &item.artist) {
             continue;
         }
-        if request.cancel.load(std::sync::atomic::Ordering::Acquire) {
+        if request.progress.cancelled() {
             return None;
         }
         if let Ok(stream) = youtube.resolve(&item.video_id) {
@@ -589,6 +612,7 @@ struct LoadRequest {
     artist: String,
     seconds: Option<f64>,
     cancel: Arc<std::sync::atomic::AtomicBool>,
+    progress: Arc<loading::Progress>,
     addons: Vec<addon::Addon>,
     tier: addon::Tier,
 }
@@ -830,8 +854,6 @@ struct NabyTune {
     /// starts with the first frame drawn closing (`stage_close_drawn`), so a slow frame
     /// can't eat the start of the slide.
     stage_closing: Option<Instant>,
-    /// Songs in a row that couldn't be played: past a few, it stops skipping on to the next.
-    failed_in_row: u32,
     stage_close_drawn: bool,
     stage_motion: MotionState,
     stage_cover_motion: MotionState,
@@ -959,10 +981,17 @@ struct NabyTune {
     /// The listener's music folders, the songs found in them, and whether they're being read.
     local_folders: Vec<PathBuf>,
     local_tracks: Vec<local_files::LocalTrack>,
+    local_keys: Vec<String>,
+    local_failed: usize,
     local_scanning: bool,
     local_show_all: bool,
     /// What's known about a newer NabyTune.
     update: updates::Update,
+    retry_update: Option<Instant>,
+    update_failures: u32,
+    lyrics_bytes: u64,
+    cache_busy: bool,
+    gapless: bool,
     library_motion: Vec<MotionState>,
 
     // ---- Lossless addons
@@ -1253,7 +1282,6 @@ impl NabyTune {
             fluid: fluid::Flow::default(),
             stage_art: None,
             stage_closing: None,
-            failed_in_row: 0,
             stage_close_drawn: false,
             stage_motion: MotionState::default(),
             stage_cover_motion: MotionState::default(),
@@ -1342,9 +1370,16 @@ impl NabyTune {
             stats: stats_page::StatsView::default(),
             local_folders: local::saved_folders(),
             local_tracks: Vec::new(),
+            local_keys: Vec::new(),
+            local_failed: 0,
             local_scanning: false,
             local_show_all: false,
             update: updates::Update::Idle,
+            retry_update: None,
+            update_failures: 0,
+            lyrics_bytes: 0,
+            cache_busy: false,
+            gapless: settings::get("gapless").as_deref() == Some("1"),
             library_motion: Vec::new(),
             // "cover" was once a choice of its own; it's a switch beside the pick now.
             accent_choice: settings::get("accent").filter(|k| k != "cover").unwrap_or_else(|| format!("#{:06x}", appearance::DEFAULT)),
@@ -1398,6 +1433,7 @@ impl NabyTune {
             }
             app.home = Listing::new(recent);
         }
+        app.refresh_lyrics_cache(false, cx);
         app.connect_addons(cx);
         // A session kept from last time: Home, library and requests as that account.
         if let Some(cookie) = account::load() {
@@ -1790,6 +1826,8 @@ fn run() -> anyhow::Result<()> {
         // The last window closed (the main one, or the mini player with the main one hidden).
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
+                settings::flush(true);
+                writer::disk().flush();
                 cx.quit();
             }
         })

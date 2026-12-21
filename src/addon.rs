@@ -34,7 +34,7 @@ const MAX_URI: usize = 8192;
 fn append_limited(mut reader: impl Read, bytes: &mut Vec<u8>, limit: usize, cancel: &AtomicBool) -> Result<()> {
     let mut part = [0; 32 * 1024];
     loop {
-        anyhow::ensure!(!cancel.load(Ordering::Acquire), "playback cancelled");
+        anyhow::ensure!(!cancel.load(Ordering::Acquire) && !nabytune::loading::stopped(), "playback cancelled");
         let n = reader.read(&mut part)?;
         if n == 0 {
             return Ok(());
@@ -151,7 +151,7 @@ fn text(v: &Value) -> String {
 }
 
 fn get_json(http: &Client, url: Url) -> Result<Value> {
-    let response = http.get(url).header("user-agent", AGENT).timeout(Duration::from_secs(15)).send()?;
+    let response = http.get(url).header("user-agent", AGENT).timeout(nabytune::loading::timeout(Duration::from_secs(15))).send()?;
     if response.status().as_u16() == 404 {
         bail!("not found");
     }
@@ -292,7 +292,7 @@ pub fn download(http: &Client, stream: &AddonStream) -> Result<Vec<u8>> {
 
 pub fn download_cancellable(http: &Client, stream: &AddonStream, cancel: &AtomicBool) -> Result<Vec<u8>> {
     let started = Instant::now();
-    anyhow::ensure!(!cancel.load(Ordering::Acquire), "playback cancelled");
+    anyhow::ensure!(!cancel.load(Ordering::Acquire) && !nabytune::loading::stopped(), "playback cancelled");
     anyhow::ensure!(stream.url.len() <= MAX_URI, "addon URL too long");
     let base = Url::parse(&stream.url).context("the addon's stream URL is not a URL")?;
     let parts: Vec<Url> = match stream.transport.as_str() {
@@ -305,10 +305,15 @@ pub fn download_cancellable(http: &Client, stream: &AddonStream, cancel: &Atomic
     };
     let mut bytes = Vec::new();
     for part in parts {
-        anyhow::ensure!(!cancel.load(Ordering::Acquire), "playback cancelled");
+        anyhow::ensure!(!cancel.load(Ordering::Acquire) && !nabytune::loading::stopped(), "playback cancelled");
         let remaining = Duration::from_secs(120).saturating_sub(started.elapsed());
         anyhow::ensure!(!remaining.is_zero(), "addon download timed out");
-        let response = http.get(part).header("user-agent", AGENT).timeout(remaining.min(Duration::from_secs(60))).send()?.error_for_status()?;
+        let response = http
+            .get(part)
+            .header("user-agent", AGENT)
+            .timeout(nabytune::loading::timeout(remaining.min(Duration::from_secs(60))))
+            .send()?
+            .error_for_status()?;
         anyhow::ensure!(response.content_length().is_none_or(|n| n <= (MAX_AUDIO - bytes.len()) as u64), "addon audio too large");
         append_limited(response, &mut bytes, MAX_AUDIO, cancel)?;
     }
@@ -319,7 +324,12 @@ pub fn download_cancellable(http: &Client, stream: &AddonStream, cancel: &Atomic
 }
 
 fn fetch_text(http: &Client, url: &Url) -> Result<String> {
-    let response = http.get(url.clone()).header("user-agent", AGENT).timeout(Duration::from_secs(15)).send()?.error_for_status()?;
+    let response = http
+        .get(url.clone())
+        .header("user-agent", AGENT)
+        .timeout(nabytune::loading::timeout(Duration::from_secs(15)))
+        .send()?
+        .error_for_status()?;
     let mut bytes = Vec::new();
     append_limited(response, &mut bytes, MAX_DOCUMENT, &AtomicBool::new(false))?;
     Ok(String::from_utf8(bytes)?)

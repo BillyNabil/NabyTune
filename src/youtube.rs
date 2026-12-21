@@ -653,6 +653,7 @@ impl YouTube {
             return Ok(v);
         }
         let response: Value = self.suggestion_request("", "en")
+            .timeout(nabytune::loading::timeout(Duration::from_secs(12)))
             .send()?
             .error_for_status()?
             .json()?;
@@ -699,6 +700,7 @@ impl YouTube {
             .header("x-youtube-client-version", client.version)
             .header("x-goog-visitor-id", visitor)
             .json(&json!({ "context": { "client": context }, "videoId": video_id, "contentCheckOk": true, "racyCheckOk": true }))
+            .timeout(nabytune::loading::timeout(Duration::from_secs(12)))
             .send()?
             .error_for_status()?
             .json()?;
@@ -738,6 +740,7 @@ impl YouTube {
                 "query": query,
                 "params": "EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D",
             }))
+            .timeout(nabytune::loading::timeout(Duration::from_secs(20)))
             .send()?
             .error_for_status()?
             .json()?;
@@ -1396,7 +1399,7 @@ impl Stream {
             } else {
                 http.get(&self.url).header("range", format!("bytes={range}"))
             };
-            let response = request.header("user-agent", self.user_agent).timeout(Duration::from_secs(12))
+            let response = request.header("user-agent", self.user_agent).timeout(nabytune::loading::timeout(Duration::from_secs(12)))
                 .send().and_then(|r| r.error_for_status()).map_err(reqwest::Error::without_url)?;
             if let Some(header) = response.headers().get("content-range") {
                 let expected = format!("bytes {range}/{}", self.content_length);
@@ -1426,6 +1429,7 @@ impl Stream {
                     // A server ignoring Range may still provide the whole object.
                     check_cancelled(cancel)?;
                     let response = http.get(&self.url).header("user-agent", self.user_agent)
+                        .timeout(nabytune::loading::timeout(Duration::from_secs(20)))
                         .send().and_then(|r| r.error_for_status()).map_err(reqwest::Error::without_url)?;
                     return read_audio(response, self.content_length, cancel);
                 }
@@ -1437,7 +1441,7 @@ impl Stream {
 }
 
 fn check_cancelled(cancel: &std::sync::atomic::AtomicBool) -> Result<()> {
-    anyhow::ensure!(!cancel.load(std::sync::atomic::Ordering::Acquire), "playback cancelled");
+    anyhow::ensure!(!nabytune::loading::stopped() && !cancel.load(std::sync::atomic::Ordering::Acquire), "playback cancelled");
     Ok(())
 }
 

@@ -207,6 +207,15 @@ impl Prefetched {
         source.prime();
         Ok(source)
     }
+    /// Never wait on the decoder in the output callback.
+    pub(crate) fn can_join(&self, outgoing: bool) -> bool {
+        let finished = self.shared.finished.load(Ordering::Acquire);
+        let buffered = self.shared.buffered();
+        let ready = if outgoing { finished && buffered == 0 } else { buffered >= self.reserve || (finished && buffered > 0) };
+        ready
+            && self.shared.failure.try_lock().is_ok_and(|error| error.is_none())
+            && self.shared.requested.load(Ordering::Acquire) == self.seeks
+    }
 
     pub fn playhead(&self) -> Playhead {
         Playhead {

@@ -491,7 +491,7 @@ impl NabyTune {
         } else if let Some(n) = note {
             Some((n, SECONDARY))
         } else if self.loading {
-            Some((t("Loading…").into(), SECONDARY))
+            Some((self.loading_label().into(), SECONDARY))
         } else if self.audio.status().buffering {
             Some((t("Buffering…").into(), SECONDARY))
         } else { None };

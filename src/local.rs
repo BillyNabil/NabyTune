@@ -39,11 +39,16 @@ pub(crate) fn saved_folders() -> Vec<PathBuf> {
 impl NabyTune {
     /// Reads the folders again (in the background): new files show, gone ones go.
     pub(crate) fn scan_local(&mut self, cx: &mut Context<Self>) {
+        self.scan_music(false, cx);
+    }
+    fn scan_music(&mut self, retry_failed: bool, cx: &mut Context<Self>) {
         self.scan_revision = self.scan_revision.wrapping_add(1);
         let revision = self.scan_revision;
         let folders = self.local_folders.clone();
         if folders.is_empty() {
             self.local_tracks.clear();
+            self.local_keys.clear();
+            self.local_failed = 0;
             self.update_local_results();
             self.local_scanning = false;
             cx.notify();
@@ -53,11 +58,20 @@ impl NabyTune {
         self.local_scanning = true;
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let found = cx.background_executor().spawn(async move { local_files::scan(&folders, &index) }).await;
+            let (found, keys, failed) = cx
+                .background_executor()
+                .spawn(async move {
+                    let (tracks, stats) = local_files::scan_index(&folders, &index, retry_failed);
+                    let keys = tracks.iter().map(local_files::search_key).collect::<Vec<_>>();
+                    (tracks, keys, stats.failed)
+                })
+                .await;
             let _ = this.update(cx, |app, cx| {
                 if app.scan_revision != revision { return; }
                 app.local_scanning = false;
                 app.local_tracks = found;
+                app.local_keys = keys;
+                app.local_failed = failed;
                 app.update_local_results();
                 cx.notify();
             });
@@ -121,7 +135,11 @@ impl NabyTune {
 
     /// The files whose title, artist or album has every word of `query`, as songs.
     pub(crate) fn local_matches(&self, query: &str, most: usize) -> Vec<Track> {
-        local_files::search(&self.local_tracks, query).into_iter().take(most).map(track_of).collect()
+        local_files::search_indices(&self.local_keys, query, most)
+            .into_iter()
+            .filter_map(|i| self.local_tracks.get(i))
+            .map(track_of)
+            .collect()
     }
 
     /// Library's "On this PC": the folders, and the songs in them.
@@ -157,11 +175,15 @@ impl NabyTune {
         }
         folders = folders.child(pill(("local-add", 0), "\u{E710}", t("Add a folder").into()).on_click(cx.listener(|this, _, _, cx| this.add_local_folder(cx))));
         if !self.local_folders.is_empty() {
-            folders = folders.child(pill(("local-rescan", 0), "\u{E72C}", t("Scan again").into()).on_click(cx.listener(|this, _, _, cx| this.scan_local(cx))));
+            folders = folders.child(
+                pill(("local-rescan", 0), "\u{E72C}", t("Scan again").into())
+                    .on_click(cx.listener(|this, _, _, cx| this.scan_music(true, cx))),
+            );
         }
         let status: SharedString = match (self.local_scanning, count, self.local_folders.is_empty()) {
             (true, _, _) => t("Reading your music…").into(),
             (false, _, true) => t("Add a folder with music (MP3, FLAC, M4A, OGG, WAV) and it plays here, beside YouTube Music").into(),
+            (false, n, false) if self.local_failed > 0 => format!("{} · {}",songs(n),tf("{} files could not be read",&[&self.local_failed])).into(),
             (false, 0, false) => t("No music found in these folders").into(),
             (false, n, false) => songs(n).into(),
         };

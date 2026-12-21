@@ -125,6 +125,12 @@ pub fn scan_in_background(folders: Vec<PathBuf>, index: PathBuf) -> std::io::Res
 
 /// `scan`, also saying how many files were read and how many came from the index.
 pub fn scan_with_stats(folders: &[PathBuf], index: &Path) -> (Vec<LocalTrack>, ScanStats) {
+    scan_index(folders, index, false)
+}
+fn reusable(entry: &Entry, file: &Found, retry_failed: bool) -> bool {
+    entry.size == file.size && entry.modified == file.modified && (!retry_failed || entry.track.is_some())
+}
+pub fn scan_index(folders: &[PathBuf], index: &Path, retry_failed: bool) -> (Vec<LocalTrack>, ScanStats) {
     static SCAN: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _scan = SCAN.lock().unwrap_or_else(|e| e.into_inner());
     let files = walk(folders);
@@ -136,7 +142,7 @@ pub fn scan_with_stats(folders: &[PathBuf], index: &Path) -> (Vec<LocalTrack>, S
     let mut todo = Vec::new();
     for (i, file) in files.iter().enumerate() {
         match known.get(&file.path) {
-            Some(entry) if entry.size == file.size && entry.modified == file.modified => {
+            Some(entry) if reusable(entry, file, retry_failed) => {
                 stats.reused += 1;
                 entries.push(Some(entry.clone()));
             }
@@ -262,6 +268,10 @@ fn read_all(files: &[Found], todo: &[usize]) -> Vec<(usize, Entry)> {
                         let Some(&i) = todo.get(k) else { break };
                         let file = &files[i];
                         let track = read_track(&file.path, file.size, file.modified);
+                        // Don't persist a transient open error as a malformed file.
+                        if track.is_none() && fs::File::open(&file.path).is_err() {
+                            continue;
+                        }
                         done.push((i, Entry { path: file.path.clone(), size: file.size, modified: file.modified, track }));
                     }
                     done
@@ -536,9 +546,36 @@ pub fn duration_text(secs: f64) -> String {
         format!("{m}:{s:02}")
     }
 }
+pub fn search_key(t: &LocalTrack) -> String {
+    format!("{}\n{}\n{}\n{}", t.title, t.artist, t.album, t.album_artist).to_lowercase()
+}
+pub fn search_indices(keys: &[String], query: &str, limit: usize) -> Vec<usize> {
+    let words: Vec<_> = query.split_whitespace().map(str::to_lowercase).collect();
+    if words.is_empty() {
+        return Vec::new();
+    }
+    keys.iter()
+        .enumerate()
+        .filter(|(_, k)| words.iter().all(|word| k.contains(word.as_str())))
+        .map(|(i, _)| i)
+        .take(limit)
+        .collect()
+}
 
-/// The songs whose title, artist or album (or album artist) hold every word of `query`,
-/// ignoring case, in the order given. An empty query matches nothing.
+#[test]
+fn local_search_is_limited_and_manual_scan_rechecks_failures() {
+    let keys = vec!["你好 a".into(), "a".into(), "你好 a b".into()];
+    assert_eq!(search_indices(&keys, "你好 A", 1), vec![0]);
+    assert_eq!(search_indices(&keys, "你好 A", 6), vec![0, 2]);
+    assert!(search_indices(&keys, " ", 6).is_empty());
+    let file = Found { path: PathBuf::from("test.flac"), size: 400, modified: 5 };
+    let entry = Entry { path: file.path.clone(), size: 400, modified: 5, track: None };
+    assert!(reusable(&entry, &file, false));
+    assert!(!reusable(&entry, &file, true));
+}
+
+/// Convenience for standalone callers without a search index.
+#[allow(dead_code)]
 pub fn search<'a>(tracks: &'a [LocalTrack], query: &str) -> Vec<&'a LocalTrack> {
     let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
     if words.is_empty() {
