@@ -1,0 +1,9 @@
+.openai/
+.git/
+dist/
+node_modules/
+*.log
+.env*
+*.local
+.temp/
+*.zip

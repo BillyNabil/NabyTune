@@ -1,0 +1,299 @@
+<!doctype html>
+<html lang="en" data-record="suzume">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="referrer" content="strict-origin-when-cross-origin">
+  <meta name="theme-color" content="#dceefe">
+  <meta name="description" content="NabyTune is a free native music player for Windows 11. Play YouTube Music and local files with word-by-word lyrics, eight layouts and personal listening stats.">
+  <title>NabyTune — Music player for Windows</title>
+  <meta property="og:site_name" content="NabyTune">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="NabyTune — See the music.">
+  <meta property="og:description" content="Spin a CD, follow the lyrics and try eight layouts in this interactive tour of a lightweight Windows music player built in Rust.">
+  <meta property="og:image" content="{{origin}}assets/film/poster.jpg">
+  <meta property="og:image:width" content="1280">
+  <meta property="og:image:height" content="720">
+  <meta property="og:image:alt" content="NabyTune with the Suzume cover, a record and the Windows mini player">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:image" content="{{origin}}assets/film/poster.jpg">
+  {{canonical}}
+  <link rel="icon" type="image/svg+xml" href="favicon.svg">
+  <link rel="preload" as="image" href="assets/sky.webp">
+  <link rel="preload" as="image" href="assets/records/suzume.webp">
+  <link rel="stylesheet" href="site.css">
+  <script type="application/ld+json">{{product}}</script>
+  <script defer src="app.js"></script>
+  <script defer src="instrument.js"></script>
+  <noscript><style>
+    .site-head nav,.menu-toggle,.film-link,.stage,.interlude,.hero-baseline,#hardware,#studio,.app-switch,.wrapped,.tour-notes button,[data-credit]{display:none!important}
+    #home{height:var(--screen)!important}.hero{position:relative;height:100%}
+    #origin{background:url(assets/records/suzume.webp) center/cover;aspect-ratio:1;border-radius:8%;transform-origin:center;box-shadow:0 30px 70px #08408344}
+  </style></noscript>
+</head>
+<body>
+  <a class="skip-link" href="#player">Skip to interactive player</a>
+  <header class="site-head">
+    <div class="head-inner">
+      {{logo}}
+      <nav class="island" aria-label="Main">
+        <a href="#player">Player</a><a href="#studio">Features</a><a href="#wrapped">Wrapped</a><a href="#download">Download</a>
+      </nav>
+      <a class="github" target="_blank" rel="noopener" href="{{source}}" aria-label="NabyTune on GitHub">{{github}}<span>GitHub</span></a>
+      <button class="menu-toggle" type="button" aria-expanded="false" aria-controls="mobile-menu" aria-label="Open menu">{{menu}}</button>
+    </div>
+    <nav id="mobile-menu" class="menu-flyout" data-lenis-prevent hidden aria-label="Mobile">
+      <a href="#player">Player</a><a href="#studio">Features</a><a href="#wrapped">Wrapped</a><a href="#download">Download</a>
+      <a href="{{source}}" target="_blank" rel="noopener">{{github}}GitHub</a>
+    </nav>
+  </header>
+  <main>
+    <section id="home" aria-label="NabyTune">
+      <div class="viewport">
+        <div class="sky" aria-hidden="true"></div>
+        <div class="dusk" aria-hidden="true"></div>
+        <div class="interlude" aria-hidden="true">
+          <canvas></canvas>
+          <div class="record-title"><span data-title>Suzume</span><span data-artist>RADWIMPS feat. Toaka</span></div>
+        </div>
+        <div class="hero">
+          <div class="hero-copy"><div class="hero-flow">
+            <div class="screen-seat" id="hero-seat" aria-hidden="true"></div>
+            <h1><span class="title-row"><span>See the</span></span> <span class="title-row ink"><span>music.</span></span></h1>
+            <p>A lightweight Windows player for YouTube Music and local files, with lyrics that move to every beat.</p>
+            <div class="hero-actions">
+              <a href="{{installer}}" class="pill primary magnet" download>{{windows}}<span>Download for Windows</span></a>
+              <button class="film-link magnet" type="button" data-film><span class="film-icon">{{play}}</span>Watch film</button>
+            </div>
+          </div></div>
+          <div class="hero-baseline">
+            <a class="scroll-hint" href="#player">{{mouse}}<span>Scroll to explore</span></a>
+            <div class="sample-chip">
+              <button type="button" class="sound-btn" aria-label="Play" data-play>{{play}}</button>
+              <button class="sample-name" type="button" data-list aria-expanded="false" aria-controls="queue" title="Choose from three songs" aria-label="Choose a demo track">
+                <span class="track-switch-name"><span data-title>Suzume</span>{{playlist}}</span><span data-artist>RADWIMPS feat. Toaka</span>
+              </button>
+              <div class="wave-seek">
+                <canvas aria-hidden="true" width="312" height="74"></canvas>
+                <input type="range" min="0" max="1000" step="1" value="0" aria-label="Seek in demo" class="seek">
+              </div>
+              <span data-elapsed>0:00</span>
+            </div>
+            <div class="queue" id="queue" hidden></div>
+          </div>
+          <div id="origin" aria-hidden="true"></div>
+        </div>
+        <div class="stage" id="stage" inert>
+          <div class="stage-heading">
+            <h2>Every word in sync.</h2>
+            <p>Play a track. Tap a line to jump straight to it.</p>
+          </div>
+          <div class="stage-pair">
+            <div class="rail">
+              <div class="screen-seat" id="player-seat" aria-hidden="true"></div>
+              <div class="more-records" role="group" aria-label="Other tracks"></div>
+            </div>
+          <section class="player" data-mode="side" data-back="ambient" aria-label="Interactive full-screen player preview">
+            <div class="player-art" aria-hidden="true"></div>
+            <div class="player-shade"></div>
+            <div class="player-top">
+              <div class="mini-brand"><span class="logomark">{{mark}}</span>NabyTune</div>
+              <span class="demo-flag">Interactive demo</span>
+              <button class="icon" type="button" aria-label="Expand player" id="pop-player" title="Expand player">{{expand}}</button>
+            </div>
+            <div class="player-body">
+              <div class="sleeve">
+                <div class="sleeve-inner" id="dock">
+                  <div class="cover"><img data-art src="assets/records/suzume.webp" alt="Suzume artwork"></div>
+                </div>
+              </div>
+              <div class="player-controls">
+                <div class="song-details"><div><b data-title>Suzume</b><span data-artist>RADWIMPS feat. Toaka</span></div>
+                <button id="like" class="icon" type="button" aria-label="Like this demo track" title="Like this demo track" aria-pressed="false">{{heart}}</button></div>
+                <div class="scrub">{{clock}}</div>
+                {{controls}}
+              </div>
+              <div class="lyrics" aria-label="Timed lyric sample"><div class="lyric-track"></div><button type="button" id="retry-lyrics" hidden>Load lyrics</button></div>
+            </div>
+            <div class="tools">
+              <button type="button" class="icon" data-tool="volume" aria-controls="vol" aria-expanded="false" aria-label="Volume" title="Volume">{{volume}}</button>
+              <button type="button" class="icon" data-tool="background" aria-controls="grounds" aria-expanded="false" aria-label="Background" title="Background">{{sun}}</button>
+              <button type="button" class="icon" data-tool="language" aria-controls="langs" aria-expanded="false" aria-label="Lyric language" title="Lyric language">{{globe}}</button>
+              <button type="button" class="icon" data-tool="text" aria-controls="type" aria-expanded="false" aria-label="Lyric appearance" title="Lyric appearance">Aa</button>
+            </div>
+            <div class="tool-panel" id="vol" hidden>
+              <b>Volume</b>
+              <div class="inline"><button class="icon" type="button" id="mute" aria-label="Mute">{{volume}}</button><input type="range" id="volume" aria-label="Volume" min="0" max="1" step=".01" value=".7"></div>
+            </div>
+            <div class="tool-panel" id="grounds" hidden>
+              <b>Background</b>
+              <button type="button" data-bg="ambient" aria-pressed="true">Ambient</button><button type="button" data-bg="blur" aria-pressed="false">Blurred cover</button>
+              <button type="button" data-bg="art" aria-pressed="false">Cover</button><button type="button" data-bg="dark" aria-pressed="false">Dark</button>
+              <button type="button" data-bg="fluid" aria-pressed="false">Fluid</button>
+            </div>
+            <div class="tool-panel" id="langs" hidden>
+              <b>Lyric language</b>
+              <button type="button" data-lang="original" aria-pressed="false">Original</button><button type="button" data-lang="both" aria-pressed="true">Original + Latin</button>
+              <button type="button" data-lang="latin" aria-pressed="false">Latin only</button>
+            </div>
+            <div class="tool-panel" id="type" hidden>
+              <b>Lyric appearance</b>
+              <button type="button" data-style="focus" aria-pressed="true">Blur to focus</button>
+              <button type="button" data-style="clean" aria-pressed="false">Clean</button>
+              <button type="button" data-style="solo" aria-pressed="false">Single line</button>
+            </div>
+          </section>
+          </div>
+          <div class="layout-picker" data-lenis-prevent-horizontal role="group" aria-label="Player layout">{{layouts}}</div>
+        </div>
+        <div id="hardware">
+          <div class="replica" aria-hidden="true"><div class="replica-case"></div><div class="replica-disc"></div></div>
+          <canvas id="device" aria-hidden="true"></canvas>
+          <div class="hit-areas" role="group" aria-label="Play the 3D CD player">
+            <button type="button" class="hit spin-hit" id="scratcher" aria-label="Play or drag the record to seek" title="Click to play or drag to seek"></button>
+            <button type="button" class="hit skip-hit" data-skip="-1" aria-label="Previous track" title="Previous track"></button>
+            <button type="button" class="hit play-hit" data-play aria-label="Play" title="Play"></button>
+            <button type="button" class="hit skip-hit" data-skip="1" aria-label="Next track" title="Next track"></button>
+          </div>
+        </div>
+      </div>
+      <div id="player" tabindex="-1" aria-label="Music player"></div>
+    </section>
+    <section class="studio wide" id="studio">
+      <div class="studio-copy">
+        <h2 data-reveal>Make it<br> <span class="ink">yours.</span></h2>
+        <div class="studio-select" role="group" aria-label="Try a feature">
+          <button type="button" aria-pressed="true" data-feature="mini">{{card}}<span>Mini player</span></button>
+          <button type="button" aria-pressed="false" data-feature="float">{{lyrics}}<span>Desktop lyrics</span></button>
+          <button type="button" aria-pressed="false" data-feature="eq">{{sliders}}<span>Equalizer</span></button>
+        </div>
+        <p id="explain">Keep playback in reach while you work. Drag the player to move it around this desktop.</p>
+      </div>
+      <div class="workspace" data-tab="mini">
+        <div class="space-art" aria-hidden="true"></div>
+        <div class="desktop" id="desktop">
+          <div class="moving" id="mini" data-skin="classic">
+            <div class="mini-art"><img data-art src="assets/records/suzume.webp" alt="" draggable="false"></div>
+            <div class="mini-copy"><b data-title>Suzume</b><span data-artist>RADWIMPS feat. Toaka</span><span class="mini-line" data-current></span></div>
+            <div class="mini-scrub">{{clock}}</div>
+            {{controls}}
+          </div>
+          <div class="moving" id="float" data-skin="subtitle" hidden>
+            <img data-art src="assets/records/suzume.webp" alt="" draggable="false">
+            <div><b data-current lang="ja"></b><span data-reading></span></div>
+            <button type="button" data-play aria-label="Play">{{play}}</button>
+          </div>
+          <div class="equalizer" id="eq" hidden>
+            <div class="eq-title"><b>Equalizer</b><span class="eq-meter" aria-hidden="true" hidden></span><button type="button" aria-label="Reset equalizer" id="reset-eq" title="Reset equalizer">{{reset}}</button></div>
+            <div id="bands"></div>
+            <div class="eq-preview"><button type="button" id="check" aria-label="Play EQ sample">{{play}}</button><div><b id="local-name">Sound check</b><span id="local-label">18 s test loop</span></div><button type="button" id="local-track">{{folder}}Open file</button><input id="audio-file" type="file" accept="audio/*,.mp3,.wav,.flac,.m4a,.ogg" hidden></div>
+          </div>
+        </div>
+        <div class="style-strip" role="group" aria-label="Style"></div>
+      </div>
+    </section>
+    <section class="app-tour" id="app">
+      <div class="wide">
+        <div class="tour-head">
+          <h2 data-reveal>Light on your PC.<br>Built in Rust.</h2>
+          <div class="tour-notes">
+            <p>Native Windows controls and GPU rendering keep the music and lyrics moving smoothly.</p>
+            <button type="button" class="film-link" data-film><span class="film-icon">{{play}}</span>Watch the film</button>
+          </div>
+        </div>
+        <div class="app-switch" role="group" aria-label="Windows app screenshots">{{views}}</div>
+        <figure class="window-wrap">
+          <button class="window" type="button" aria-label="Enlarge Windows app screenshot">
+            <img src="assets/app/home.jpg" width="1520" height="900" alt="NabyTune Home on Windows" loading="lazy">
+            <span class="magnifier">{{expand}}</span>
+          </button>
+          <figcaption><span>Windows 11</span><span id="view-label">Play your local files and find new music on YouTube Music in the same window.</span></figcaption>
+        </figure>
+      </div>
+    </section>
+    <section class="wrapped" id="wrapped">
+      <div class="wrap-head">
+        <h2 data-reveal>Your <span class="ink">Wrapped.</span></h2>
+        <p>Turn your top songs, artists and listening time into a shareable print. Pick from 18 designs in the app.</p>
+      </div>
+      <div class="prints" role="region" aria-roledescription="carousel" aria-label="Sample Wrapped designs">
+        <div class="fan">{{wraps}}</div>
+      </div>
+      <div class="print-controls">
+        <button type="button" class="icon" data-move="-1" aria-label="Previous design">{{prev}}</button>
+        <button type="button" id="view-print" aria-label="Enlarge selected design"><span id="print-name" aria-live="polite">Cassette</span>{{expand}}</button>
+        <button type="button" class="icon" data-move="1" aria-label="Next design">{{next}}</button>
+      </div>
+    </section>
+    <section class="answers wide" id="about">
+      <h2 data-reveal>Before<br> you play.</h2>
+      <div class="faqs">
+        <details><summary>Is NabyTune free?{{add}}</summary><div><p>Yes. NabyTune is open source under GPL-3.0. There are no ads or analytics in the app. You can read the <a href="{{source}}" target="_blank" rel="noopener">source on GitHub</a> or support development on <a href="https://ko-fi.com/billynabil" target="_blank" rel="noopener">Ko-fi</a>.</p></div></details>
+        <details><summary>What can I listen to?{{add}}</summary><div><p>Play YouTube Music alongside your own MP3, FLAC, M4A, OGG and WAV files. Add a music folder to the library and NabyTune can find the files even while you’re offline.</p></div></details>
+        <details><summary>Can I listen with friends?{{add}}</summary><div><p>Start a Listen Along session and send friends your code. You can hear the same track together and add picks to the queue. Blend combines the songs you both like into a playlist.</p></div></details>
+        <details><summary>Where is my listening history stored?{{add}}</summary><div><p>Stats and Wrapped are built from your history on your PC. You can hide entries or clear the history. Online lyric lookup and Discord activity for local files are off by default.</p></div></details>
+        <details><summary>Which languages are supported?{{add}}</summary><div><p>Choose English or Bahasa Indonesia for the app. Offline readings can show Japanese, Korean, Chinese and other scripts in Latin letters. You can also import timed lyrics from an LRC or TTML file.</p></div></details>
+        <details><summary>What am I hearing on this site?{{add}}</summary><div><p>The CD player opens official YouTube recordings by RADWIMPS feat. Toaka, yama and sakanaction. You can start a song from the beginning with the restart control. The equalizer has a separate test loop and can also play a file from your device. <button class="text-link" type="button" data-credit>View music credits</button>.</p></div></details>
+      </div>
+    </section>
+    <section class="download" id="download">
+      <div class="landing-sky"></div>
+      <div class="download-inner">
+        <div class="record-trio" aria-hidden="true"><span></span><span></span><span></span></div>
+        <h2 data-reveal>Press play.</h2>
+        <p>Free and open source for Windows 11.</p>
+        <div class="end-actions">
+          <a href="{{installer}}" class="pill primary magnet" download>{{windows}}Download for Windows</a>
+          <a href="{{portable}}" class="pill light magnet" download>{{folder}}Portable ZIP</a>
+        </div>
+        <a href="{{source}}/releases/tag/v0.4.0" target="_blank" rel="noopener" class="version">v0.4.0 &nbsp;·&nbsp; Release notes</a>
+      </div>
+      <footer>
+        {{logo}}
+        <nav aria-label="Footer"><button type="button" data-credit>Credits</button><a href="{{source}}" target="_blank" rel="noopener">GitHub</a><a href="https://saweria.co/billynabil" target="_blank" rel="noopener">Saweria</a><a href="https://ko-fi.com/billynabil" target="_blank" rel="noopener">Ko-fi</a><a href="#home">Back to top</a></nav>
+      </footer>
+    </section>
+  </main>
+  <aside class="monitor" aria-label="Official YouTube player" hidden>
+    <div class="monitor-head">
+      <div class="grip" title="Drag the player" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i></div>
+      <span id="live-title">Suzume</span>
+      <button type="button" data-credit>Credits</button>
+      <button type="button" id="from-start" aria-label="Play from the beginning" title="Play from the beginning">{{reset}}</button>
+      <button type="button" id="close-air" aria-label="Stop and close YouTube" title="Stop and close YouTube">{{close}}</button>
+    </div>
+    <div class="monitor-picture">
+      <div id="tube"></div>
+      <div class="no-feed" hidden>
+        <b>Playback unavailable</b><span>Check your connection or open the official track.</span>
+        <div><button type="button" id="reconnect">Retry</button><a id="external-song" href="https://www.youtube.com/watch?v=9LW9DpmhrPE" target="_blank" rel="noopener">YouTube</a></div>
+      </div>
+    </div>
+    <div class="monitor-feet"><button type="button" id="dock-to-player">View lyrics</button>{{controls}}</div>
+  </aside>
+  <audio id="audio" preload="none" loop playsinline></audio>
+  <template id="sources">
+    <div class="sources">
+      <h2>Music credits</h2>
+      <p>Play the original recordings on YouTube. Each cover belongs to its respective artist and rights holders.</p>
+      <div class="releases"></div>
+      <div class="credit-notes">
+        <b>Interactive player</b>
+        <p>These recordings stream through the official YouTube player. The covers come from the corresponding releases. Timed lines come from <a href="https://lrclib.net/" target="_blank" rel="noopener">LRCLIB</a>. The site uses IPADIC readings for the Latin text. Timing and readings can vary.</p>
+        <b>Product film</b>
+        <p><a href="https://pixabay.com/music/beats-car-car-promo-beat-566168/" target="_blank" rel="noopener">Car – Car Promo Beat</a> by vaitsez. Sound design uses Botanica v4. The film also shows Centimeter by the peggies, SPECIALZ by King Gnu and NIGHT DANCER by imase.</p>
+        <b>Design and development</b>
+        <p><a href="{{source}}" target="_blank" rel="noopener">NabyTune</a> by BillyNabil, built on <a href="https://github.com/kushagrasinghx/BitChord" target="_blank" rel="noopener">BitChord</a>. App screenshots and Wrapped samples from the project. The equalizer test loop was composed for this site. <a href="https://vercel.com/font" target="_blank" rel="noopener">Geist</a> typeface by Vercel.</p>
+      </div>
+    </div>
+  </template>
+  <dialog id="viewer" aria-label="Media viewer" data-lenis-prevent>
+    <button class="close-view" type="button" aria-label="Close viewer" autofocus>{{close}}</button>
+    <div class="viewer-inner">
+      <div class="media"></div><div class="caption"></div>
+    </div>
+  </dialog>
+  <dialog id="theater" aria-label="Expanded demo player" data-lenis-prevent></dialog>
+  <div id="notices" role="status" aria-live="polite"></div>
+</body>
+</html>

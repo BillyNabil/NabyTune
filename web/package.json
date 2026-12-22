@@ -1,0 +1,21 @@
+{
+  "name": "nabytune-experience",
+  "description": "A tactile music player and interactive product tour for NabyTune",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs",
+    "dev": "node dev.mjs",
+    "test": "node test.mjs"
+  },
+  "dependencies": {
+    "@fontsource-variable/geist": "5.3.1",
+    "three": "0.187.0",
+    "gsap": "3.15.1",
+    "lenis": "1.3.32"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  }
+}

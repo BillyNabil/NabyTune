@@ -1,0 +1,141 @@
+/* Compact screens still reserve a full 200 CSS pixels for the video. */
+@media(max-width:780px) and (max-height:754px){
+  :root{--screen:max(568px,100svh)}
+  .site-head{padding-top:10px}
+  .hero{padding-top:clamp(62px,10svh,72px);padding-inline:3.8vw}
+  h1{font-size:min(17.9vw,10.35svh)}
+  .hero-copy p{font-size:1rem;margin-block:clamp(9px,1.75svh,14px);max-width:min(380px,91vw);line-height:1.31}
+  .hero-actions .pill{height:45px}
+  .hero-baseline{margin-bottom:10px;width:97%}
+  #origin{width:min(65vw,calc(var(--screen)*.317))}
+  .listening .hero{padding-top:60px}
+  .listening .hero-flow{gap:9px}
+  .listening #origin{width:min(62vw,calc(var(--screen)*.304))}
+  .listening .hero-baseline{margin-bottom:7px}
+  .stage{padding:57px 3vw 9px;gap:10px}
+  .stage-heading p{margin-top:.25em}
+  .stage .player{height:calc(var(--screen) - 242px);min-height:312px}
+  .listening .stage{padding:54px 2vw 6px;gap:7px}
+  .listening .stage-pair{gap:7px}
+  .listening .stage .player{height:calc(var(--screen) - 364px);min-height:204px;width:min(92vw,calc((var(--screen) - 364px)*1.265))}
+  .listening .layout-picker{display:flex;flex-flow:row nowrap;max-width:96%;justify-content:flex-start;overflow-x:auto;scrollbar-width:none;overscroll-behavior:contain;gap:4px}
+  .listening .layout-picker button{padding-inline:.95em;flex-shrink:0}
+  .listening .layout-picker::-webkit-scrollbar{display:none}
+  .listening #theater .layout-picker{max-width:100%;padding:3px}
+  .listening #theater .player{width:min(100vw,calc((100svh - 304px)*1.26))}
+}
+@media(max-width:780px) and (max-height:700px){
+  .stage-heading p,.listening .hero-actions{display:none}
+  .stage .stage-heading h2{font-size:clamp(1.65rem,8vw,2.6rem)}
+  .stage .player{height:calc(var(--screen) - 207px)}
+}
+@media(max-width:780px) and (max-height:616px){
+  .hero-copy p{display:none}
+  .hero-actions{margin-top:17px}
+  .listening #origin{width:calc(var(--screen)*.253)}
+  .listening .stage .player{width:min(93vw,440px)}
+}
+@media(max-width:370px){
+  .hero-baseline .scroll-hint span{display:none}
+  .queue button{gap:9px}
+  .queue button small{font-size:.78rem}
+  .queue button img{width:42px;height:42px}
+}
+@media(max-width:375px) and (max-height:690px){
+  .workspace[data-tab=eq] .style-strip{gap:1px;padding:4px;border-radius:16px}
+  .workspace[data-tab=eq] .style-strip button{padding:0 .54em;min-height:32px}
+}
+@container (height < 314px) and ((aspect-ratio < 1.45) or (width < 470px)){
+  .listening .player .player-body{inset:40px 42px 7px 11px}
+  .listening .player .sleeve,.listening .player .song-details,.listening .player .demo-flag{display:none}
+  .listening .player .player-body{display:flex;flex-direction:column;gap:3px;justify-content:flex-end}
+  .listening .player .player-body .lyrics{position:relative;inset:auto;width:100%;height:auto;flex:1;align-self:stretch}
+  .listening .player .player-body .player-controls{position:static;width:100%;display:block}
+  .listening .player .player-controls .transport{margin:0;gap:18px}
+  .listening .player .player-controls .transport [data-play]{width:38px}
+  .listening .player .scrub{gap:8px}
+  .listening .player input.seek{height:17px}
+  .listening .player .player-body .verse{font-size:1rem;text-align:center;transform-origin:center}
+  .listening .player .player-body .reading{font-size:.8rem}
+  .listening .player .tools{gap:0;top:42px;transform:none}
+  .listening .player .player-body .player-controls{order:2}
+  .listening .player #pop-player{margin-left:auto}
+  .listening .player .tool-panel{max-height:calc(100% - 50px);overflow-y:auto;top:41px;transform:none}
+  .listening .player .player-body .lyrics{height:100%;min-height:0}
+  .listening .player .player-body .player-controls{flex-shrink:0}
+  .listening .player .player-top{inset:1px 2px auto 13px}
+  .listening .player .player-body{padding:0;background:none;box-shadow:none;border:none;backdrop-filter:none}
+}
+@media(min-width:781px) and (max-height:699px){
+  :root{--screen:max(540px,100svh)}
+  .site-head{padding-top:12px}
+  .head-inner{height:46px}
+  .away .site-head{transform:translateY(-7px)}
+  .hero-copy p{margin-block:18px}
+  h1{font-size:min(11vw,17.4svh)}
+  .stage{padding:65px 2.5vw 12px;gap:8px}
+  .stage-heading p{display:none}
+  .stage .stage-heading h2{font-size:2.5rem}
+  .listening .more-records{display:none}
+  .listening .stage .player,.stage .player{min-height:328px;height:calc(var(--screen) - 208px);max-height:430px}
+  .listening .hero-flow>p{display:none}
+  .listening .hero-actions{margin-top:21px}
+  .hero-baseline{bottom:14px}
+}
+/* On a phone turned sideways, the video sits alongside the player. */
+@media(orientation:landscape) and (max-height:539px) and (min-width:565px){
+  :root{--screen:max(340px,100svh);--gutter:3.5vw}
+  .site-head{padding:5px var(--gutter) 0}
+  .head-inner{height:40px}
+  .site-head .logo{font-size:1.2rem}
+  .head-inner .logomark{width:29px}
+  .head-inner .github,.island{display:none}
+  .menu-toggle{display:grid;place-items:center;width:38px;height:38px;pointer-events:auto}
+  .menu-flyout{display:grid;position:absolute;left:4%;right:4%;top:100%;z-index:3;padding:9px 18px;border-radius:22px;pointer-events:auto;background:#f5faffed;max-height:75svh;overflow:auto}
+  .menu-flyout a{min-height:40px;display:flex;align-items:center;gap:8px}
+  .head-dark .menu-flyout{background:#0a1628f0}
+  .away .site-head{transform:none}
+  .hero,.listening .hero{display:block;padding:0}
+  .hero-copy,.listening .hero-copy{position:absolute;inset:49.5% auto auto 4vw;transform:translateY(-50%);width:50%;text-align:left}
+  .hero-flow{display:block}
+  .hero-flow h1{font-size:min(17svh,10vw);margin-left:-.02em}
+  .hero-copy p{display:none}
+  .hero-actions{margin-top:12px;justify-content:flex-start;gap:10px}
+  .hero-actions .pill,.hero-actions .film-link{min-height:38px;height:40px;padding-inline:.7em;font-size:.875rem}
+  .hero-actions .film-link{padding-inline:0;gap:4px}
+  .hero-actions .film-icon{border:0;width:19px}
+  #origin,.listening #origin{position:absolute;top:49%;left:74%;width:min(37vw,calc(var(--screen)*.53));transform:translate(-50%,-50%);margin:0}
+  .hero-baseline,.listening .hero-baseline{position:absolute;inset:auto 4% 4px;margin:0;width:auto}
+  .hero-baseline .wave-seek{display:none}
+  .hero-baseline .sound-btn{height:35px;width:35px}
+  .listening #hero-seat{height:246px;width:94%}
+  .listening .hero-actions,.stage-heading,.listening .more-records{display:none}
+  .listening .stage,.stage{padding:48px 2vw 0;gap:3px}
+  .listening .stage-pair{flex-direction:row;gap:9px}
+  .listening .stage .rail{width:36%;height:246px;min-width:242px}
+  .stage .player,.listening .stage .player{min-height:0;height:calc(var(--screen) - 99px);width:min(90vw,calc(var(--screen)*1.55))}
+  .listening .stage .player{width:auto;flex:1}
+  .player-top{inset:3px 4px auto 13px}
+  .player .player-body{inset:15% 11% 2% 5%}
+  .player .tools{gap:0;top:50%;transform:translateY(-50%)}
+  .player .tools .icon{height:36px;width:36px}
+  .player .tool-panel{top:50%;transform:translateY(-50%);max-height:96%;overflow-y:auto}
+  .player .transport,.player .song-details{margin:0}
+  .player .transport [data-play]{width:36px}
+  .player .song-details b{font-size:1rem}
+  .player .song-details span{font-size:.8rem}
+  .stage .layout-picker,.listening .layout-picker{display:flex;flex-wrap:nowrap;gap:2px;justify-content:safe center;width:100%;max-width:100%;overflow:auto;padding:0;scrollbar-width:none}
+  .layout-picker button,.listening .layout-picker button{padding:0 .63em}
+  .record-title{top:65%}
+  .record-title span:first-child{font-size:2rem}
+  .record-title span:last-child{font-size:1rem}
+  .listening #theater .player{width:auto;flex:1 1 0%}
+}
+@media(min-width:1000px) and (max-aspect-ratio: 2/1) and (max-height:900px), (min-width:1000px) and (min-aspect-ratio: 16/10) {
+  .wrapped{padding-top:clamp(82px,11.8svh,124px)}
+  .wrapped h2{font-size:min(7vw,10.1svh)}
+  .wrapped .wide p{margin-top:1.19em}
+  .prints{margin-top:clamp(12px,2svh,25px);height:clamp(346px,53svh,594px)}
+  .print{width:clamp(208px,min(22vw,35svh),405px)}
+  .print-controls{margin-top:0}
+}

@@ -15,7 +15,7 @@ of your own whenever you want it.
 ![GPUI](https://img.shields.io/badge/UI-GPUI-1F6FEB?style=flat-square)
 ![License](https://img.shields.io/badge/License-GPL--3.0-2EA44F?style=flat-square)
 
-[**Download**](../../releases/latest) · [Features](#what-it-does) · [Screenshots](#a-closer-look) · [Support](#-support-nabytune)
+[**Download**](../../releases/latest) · [Interactive website](https://nabytune.vercel.app/) · [Features](#what-it-does) · [Screenshots](#a-closer-look) · [Support](#-support-nabytune)
 
 <img src="docs/screenshots/fullscreen-cover.jpg" alt="NabyTune's full-screen player, Full cover layout, with synced lyrics and romaji">
 
