@@ -1764,12 +1764,11 @@ fn log_error(what: &str) {
     }
 }
 
-/// A message box, for the failures that stop NabyTune before it has a window: without one
-/// (it has no console) the app would just never appear.
+/// Startup errors and fatal main-thread errors can both reach this dialog.
 fn show_fatal(what: &str) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
     let text: Vec<u16> =
-        format!("NabyTune couldn't start.\n\n{what}\n\nDetails are in %LOCALAPPDATA%\\NabyTune\\errors.log.\0").encode_utf16().collect();
+        format!("NabyTune encountered an unexpected error.\n\n{what}\n\nDetails are in %LOCALAPPDATA%\\NabyTune\\errors.log.\0").encode_utf16().collect();
     let title: Vec<u16> = "NabyTune\0".encode_utf16().collect();
     unsafe {
         MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_ICONERROR | MB_OK);
@@ -1782,7 +1781,8 @@ fn main() {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let what = format!("{info}");
-        log_error(&format!("panic: {what}"));
+        let trace = std::backtrace::Backtrace::force_capture();
+        log_error(&format!("panic: {what}\n{trace}"));
         if std::thread::current().name() == Some("main") {
             show_fatal(&what);
         }

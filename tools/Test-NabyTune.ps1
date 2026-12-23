@@ -1,7 +1,8 @@
 #Requires -Version 5.1
 # Run from a complete Windows checkout. Does not publish or install for the user.
 [CmdletBinding()]
-param([switch]$Package,[switch]$Launch)
+param([switch]$Package,[switch]$Launch,[switch]$InstallerOnly)
+if ($InstallerOnly) { $Package = $true }
 $ErrorActionPreference = 'Stop'
 if ($Launch) { $Package = $true }
 $root = Split-Path -Parent $PSScriptRoot
@@ -45,8 +46,11 @@ try {
         [Environment]::SetEnvironmentVariable($key,$qa,'Process')
     }
     $env:NABYTUNE_PROTO_MUTE = '1'
-    Invoke-NabyCargo @('check','--locked','--all-targets')
-    Invoke-NabyCargo @('test','--locked','--lib','--bins','--tests','--','--test-threads=1')
+    # Preview builds run the full application tests in the parallel Windows checks workflow.
+    if (!$InstallerOnly) {
+        Invoke-NabyCargo @('check','--locked','--all-targets')
+        Invoke-NabyCargo @('test','--locked','--lib','--bins','--tests','--','--test-threads=1')
+    }
     if ($Package) {
         & (Join-Path $root 'package.ps1')
         if ($LASTEXITCODE -ne 0) {throw 'Packaging failed'}

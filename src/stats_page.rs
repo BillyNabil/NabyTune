@@ -663,7 +663,7 @@ impl NabyTune {
                 .bg(rgba(SUBTLE_STRONG))
                 .border_1()
                 .border_color(rgba(STROKE))
-                .child(div().font_family(icon_font()).text_size(crate::controls::text(14.0)).text_color(rgba(SECONDARY)).child("\u{ED1A}"))
+                .child(div().font_family(icon_font()).text_size(crate::controls::text(14.0)).text_color(rgba(SECONDARY)).child("\u{ECE4}"))
                 .child(div().flex_1().min_w_0().text_size(crate::controls::text(13.0)).child(what))
                 .child(
                     div()
@@ -1016,7 +1016,7 @@ impl NabyTune {
                 .into_any_element()
         };
         let mut card = div().flex().flex_col().rounded(px(12.0)).bg(rgba(SUBTLE)).border_1().border_color(rgba(STROKE)).child(row(
-            "\u{ED1A}",
+            "\u{ECE4}",
             "Hidden songs and artists",
             "Left out of everything here, minutes and Wrapped too. Hiding an artist hides songs they're on. Hover a song or artist above and press Hide.",
             hidden_control,
@@ -1221,7 +1221,7 @@ fn hide_button(id: impl Into<gpui::ElementId>, group: SharedString) -> gpui::Sta
         .opacity(0.0)
         .group_hover(group, |s| s.opacity(1.0))
         .hover(|s| s.bg(rgba(0xffff_ff26)).text_color(rgb(0xffffff)))
-        .child(div().font_family(icon_font()).text_size(crate::controls::text(11.0)).child("\u{ED1A}"))
+        .child(div().font_family(icon_font()).text_size(crate::controls::text(11.0)).child("\u{ECE4}"))
         .child(t("Hide"))
         .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
 }

@@ -6,7 +6,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: windows-installer-${{ github.ref }}
+  group: windows-installer-${{ github.ref == 'refs/heads/main' && github.ref || github.sha }}
   cancel-in-progress: true
 jobs:
   windows:
@@ -34,10 +34,13 @@ jobs:
         shell: pwsh
         run: |
           if ($env:GITHUB_REF -eq 'refs/heads/fix/windows-playback-042') {
-            $env:CARGO_PROFILE_RELEASE_LTO = 'thin'
-            $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '8'
+            $env:CARGO_PROFILE_RELEASE_LTO = 'false'
+            $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '16'
+            $env:CARGO_PROFILE_RELEASE_OPT_LEVEL = '2'
+            ./tools/Test-NabyTune.ps1 -InstallerOnly
+          } else {
+            ./tools/Test-NabyTune.ps1 -Package
           }
-          ./tools/Test-NabyTune.ps1 -Package
       - name: Store verified Windows installer
         uses: actions/upload-artifact@v7
         with:

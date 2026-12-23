@@ -204,7 +204,8 @@ impl NabyTune {
             .when(!here, |d| {
                 d.on_drag(data, move |drag, _, window, cx| {
                     let handle = scroll.clone();
-                    window.on_next_frame(move |window, cx| scroll_during_drag(handle, Instant::now(), window, cx));
+                    let start = Instant::now();
+                    window.on_next_frame(move |window, cx| scroll_during_drag(handle, start, window, cx));
                     cx.new(|_| drag.clone())
                 })
             })
@@ -288,26 +289,43 @@ fn scroll_during_drag(handle: gpui::UniformListScrollHandle, last: Instant, wind
     let bounds = base.bounds();
     let point = window.mouse_position();
     if bounds.contains(&point) {
-        let top = f32::from(point.y - bounds.top());
-        let bottom = f32::from(bounds.bottom() - point.y);
-        let speed = if top < 32. {
-            32. - top
-        } else if bottom < 32. {
-            bottom - 32.
-        } else {
-            0.
-        };
         let mut offset = base.offset();
         let prior = offset.y;
-        offset.y = (prior + px(speed * 18. * last.elapsed().as_secs_f32().min(0.05))).clamp(-base.max_offset().y, px(0.));
+        offset.y = px(drag_offset(
+            f32::from(prior),
+            f32::from(base.max_offset().y),
+            f32::from(point.y - bounds.top()),
+            f32::from(bounds.bottom() - point.y),
+            last.elapsed().as_secs_f32(),
+        ));
         if offset.y != prior {
             base.set_offset(offset);
             window.refresh();
         }
     }
+    // This callback runs between renders. GPUI CE 0.2.2's request_animation_frame
+    // requires a rendering view and panics here. on_next_frame schedules the
+    // next tick on its own. Only refresh the window when the scroll offset moves.
     let now = Instant::now();
     window.on_next_frame(move |w, cx| scroll_during_drag(handle, now, w, cx));
-    window.request_animation_frame();
+}
+
+fn drag_offset(prior: f32, maximum: f32, top: f32, bottom: f32, elapsed: f32) -> f32 {
+    let edge = 32.0_f32.min((top + bottom).max(0.0) / 2.0);
+    let speed = (edge - top).max(0.0) - (edge - bottom).max(0.0);
+    (prior + speed * 18.0 * elapsed.clamp(0.0, 0.05)).clamp(-maximum.max(0.0), 0.0)
+}
+
+#[test]
+fn dragging_the_queue_scrolls_at_edges_including_short_and_resized_lists() {
+    assert_eq!(drag_offset(-75., 120., 80., 80., 0.016), -75.);
+    assert!(drag_offset(-75., 120., 8., 200., 0.016) > -75.);
+    assert!(drag_offset(-75., 120., 200., 8., 0.016) < -75.);
+    assert_eq!(drag_offset(0., 0., 4., 200., 0.1), 0.);
+    assert_eq!(drag_offset(-10., -2., 4., 16., 0.1), 0.);
+    assert_eq!(drag_offset(-119., 120., 200., 0., 0.05), -120.);
+    assert_eq!(drag_offset(-1., 120., 0., 200., 0.05), 0.);
+    assert_eq!(drag_offset(-24., 120., 10., 10., 0.2), -24.);
 }
 
 #[test]
