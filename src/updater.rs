@@ -2,9 +2,8 @@
 //!
 //! `check` asks GitHub for the latest release and answers with it when it is newer than this
 //! build and carries a NabyTune-Setup.exe. `download` fetches that setup into
-//! %TEMP%\NabyTune-update, checking its size and SHA-256 on the way. `install_and_restart`
-//! starts it silently: the setup waits for this process to quit, installs over it and opens
-//! the new version. Everything here blocks, so call it from a worker thread.
+//! a per-user staging directory. The SHA-256 verified file stays locked until setup
+//! starts. A normal quit installs without reopening; a requested restart relaunches.
 //!
 //! The expected hash comes from the asset's `digest` (GitHub adds "sha256:<hex>" to every
 //! asset it stores), or else from a NabyTune-Setup.exe.sha256 file published beside the setup,
@@ -22,6 +21,7 @@ use serde_json::Value;
 
 /// Who is asking, for GitHub (which turns away requests without a User-Agent).
 const AGENT: &str = "NabyTune-Updater";
+pub const OFFICIAL_REPO: &str = "BillyNabil/NabyTune";
 /// The release asset that installs NabyTune.
 const SETUP: &str = "NabyTune-Setup.exe";
 /// Its checksum, when the release carries one: the hex SHA-256, optionally followed by a name.
@@ -80,8 +80,17 @@ pub fn check(http: &reqwest::blocking::Client, repo: &str, current: &str) -> Res
         return Ok(None);
     };
     let mut release = found.release;
+    if !release.page.starts_with(&format!("https://github.com/{repo}/releases/tag/")) {
+        bail!("Unexpected GitHub release page");
+    }
+    if repo == OFFICIAL_REPO && !official_asset(&release) {
+        bail!("Unexpected NabyTune release asset");
+    }
     if release.sha256.is_none() {
         if let Some(url) = found.checksum_url {
+            if repo == OFFICIAL_REPO && url != format!("{}.sha256", release.url) {
+                bail!("Unexpected NabyTune checksum asset");
+            }
             release.sha256 = Some(fetch_checksum(http, &url)?);
         }
     }
@@ -203,12 +212,22 @@ pub fn newer(candidate: &str, current: &str) -> bool {
 
 // --- download ----------------------------------------------------------------------------------
 
-/// %TEMP%\NabyTune-update, where setups are downloaded to.
-fn update_dir() -> PathBuf {
-    std::env::temp_dir().join("NabyTune-update")
+// Only the documented, stable setup asset from the official project can be executed.
+fn official_asset(r: &Release) -> bool {
+    let root = format!("https://github.com/{OFFICIAL_REPO}/releases");
+    let tag = format!("v{}", r.version);
+    r.version.split('.').count() == 3 && r.version.split('.').all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        && r.page == format!("{root}/tag/{tag}")
+        && r.url == format!("{root}/download/{tag}/{SETUP}")
+        && (1..=512 * 1024 * 1024).contains(&r.size)
 }
 
-/// Downloads the release's setup to %TEMP%\NabyTune-update\NabyTune-Setup-<version>.exe,
+fn update_dir() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir)
+        .join("NabyTune").join("Updates")
+}
+
+/// Downloads the release's setup to the staging directory,
 /// telling `progress` (bytes so far, bytes in all, 0 when unknown) as it goes. The file is
 /// checked against the size and SHA-256 the release gave; if it does not match, it is deleted
 /// and this fails.
@@ -216,7 +235,7 @@ pub fn download(http: &reqwest::blocking::Client, release: &Release, mut progres
     required_digest(release)?;
     let dir = update_dir();
     let safe: String = release.version.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')).collect();
-    let name = format!("NabyTune-Setup-{safe}.exe");
+    let name = format!("NabyTune-Setup-{safe}-{}.exe", std::process::id());
     clean_downloads();
     fs::create_dir_all(&dir)?;
     let part = dir.join(format!("{name}.part"));
@@ -242,7 +261,8 @@ fn fetch_to(http: &reqwest::blocking::Client, release: &Release, to: &Path, prog
     // while a slow one finishes.
     let mut response = http.get(&release.url).header("user-agent", AGENT).send().and_then(|r| r.error_for_status()).context("downloading the update")?;
     let total = if release.size > 0 { release.size } else { response.content_length().unwrap_or(0) };
-    let mut file = File::create(to).with_context(|| format!("creating {}", to.display()))?;
+    use std::os::windows::fs::OpenOptionsExt;
+    let mut file = File::options().write(true).create_new(true).share_mode(0).open(to).with_context(|| format!("creating {}", to.display()))?;
     let mut hash = Sha256::new()?;
     let mut buf = vec![0u8; 64 * 1024];
     let mut done = 0u64;
@@ -363,16 +383,70 @@ impl Drop for Sha256 {
 
 // --- install -----------------------------------------------------------------------------------
 
-/// Whether this copy of NabyTune was put there by the setup (its uninstall.exe sits beside
-/// it), so an update would replace it. A build run from target\ is not.
+/// A portable folder next to a random uninstall.exe must never trigger a silent update.
 pub fn is_installed() -> bool {
-    std::env::current_exe().ok().and_then(|exe| exe.parent().map(|dir| dir.join("uninstall.exe").is_file())).unwrap_or(false)
+    static INSTALLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *INSTALLED.get_or_init(|| {
+        let Ok(exe) = std::env::current_exe() else { return false };
+        let Some(dir) = exe.parent() else { return false };
+        dir.join("uninstall.exe").is_file() && registered_dir().is_some_and(|registered| dir.canonicalize().as_ref().ok() == Some(&registered))
+    })
 }
 
-/// Starts the downloaded setup on its own, silently: it waits for this process to exit,
-/// installs over it and launches the new version. Quit the app right after this returns Ok;
-/// the setup closes it anyway if it is still running some 30 seconds later.
-pub fn install_and_restart(setup: &Path) -> Result<()> {
+fn registered_dir() -> Option<PathBuf> {
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<_>>();
+    let key = wide(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\NabyTune");
+    let name = wide("InstallLocation");
+    let mut data = vec![0u16; 32768];
+    let mut size = (data.len() * 2) as u32;
+    // SAFETY: both names are NUL terminated and size describes data in bytes.
+    let code = unsafe {
+        RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), RRF_RT_REG_SZ,
+            std::ptr::null_mut(), data.as_mut_ptr().cast(), &mut size)
+    };
+    if code != 0 || size < 4 { return None; }
+    let dir = String::from_utf16(&data[..size as usize / 2 - 1]).ok()?;
+    std::fs::canonicalize(dir).ok()
+}
+
+/// Hold a read-only Windows handle, with neither write nor delete sharing, from
+/// verification through CreateProcess. Never execute an old file found at startup.
+pub struct Staged {
+    path: PathBuf,
+    _verified: File,
+    pub version: String,
+}
+
+pub fn stage(path: PathBuf, release: &Release) -> Result<Staged> {
+    use std::os::windows::fs::OpenOptionsExt;
+    if !official_asset(release) || !newer(&release.version, env!("CARGO_PKG_VERSION")) {
+        bail!("Not a new official NabyTune setup");
+    }
+    let expected = required_digest(release)?;
+    let path = path.canonicalize()?;
+    let mut file = File::options().read(true).share_mode(1).open(&path)?;
+    if file.metadata()?.len() != release.size {
+        bail!("Setup size changed");
+    }
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut hash = Sha256::new()?;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 { break; }
+        hash.update(&buf[..n])?;
+    }
+    if hash.finish()? != expected {
+        bail!("Setup changed after download");
+    }
+    Ok(Staged { path, _verified: file, version: release.version.clone() })
+}
+
+pub fn install(setup: &Staged, relaunch: bool) -> Result<()> {
+    if !is_installed() || std::env::current_exe()?.canonicalize()?.parent() != registered_dir().as_deref() {
+        bail!("NabyTune install location changed");
+    }
+    let setup = &setup.path;
     use std::os::windows::process::CommandExt;
     const DETACHED_PROCESS: u32 = 0x0000_0008;
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
@@ -382,8 +456,10 @@ pub fn install_and_restart(setup: &Path) -> Result<()> {
     }
     let pid = std::process::id().to_string();
     let spawn = |flags: u32| {
-        Command::new(setup)
-            .args(["--silent", "--launch", "--wait-pid", &pid])
+        let mut command = Command::new(setup);
+        if relaunch { command.arg("--launch"); }
+        command
+            .args(["--silent", "--wait-pid", &pid])
             .current_dir(std::env::temp_dir())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -405,6 +481,8 @@ mod tests {
 
     #[test]
     fn versions() {
+        assert!(newer("0.4.2", "0.4.2-rc.1"));
+        assert!(!newer("0.4.1", "0.4.2-rc.1"));
         assert!(newer("0.2.0", "0.1.0"));
         assert!(newer("v0.2.0", "0.1.9"));
         assert!(newer("0.10.0", "0.9.0"));
@@ -506,6 +584,42 @@ mod tests {
             release.sha256 = digest;
             assert!(required_digest(&release).is_err());
         }
+    }
+
+    #[test]
+    fn only_the_matching_official_setup_can_be_staged() {
+        let data = b"MZ-test";
+        let mut hash = Sha256::new().unwrap();
+        hash.update(data).unwrap();
+        let mut release = Release {
+            page: "https://github.com/BillyNabil/NabyTune/releases/tag/v999.0.0".into(),
+            url: "https://github.com/BillyNabil/NabyTune/releases/download/v999.0.0/NabyTune-Setup.exe".into(),
+            version: "999.0.0".into(),
+            size: data.len() as u64,
+            sha256: Some(hash.finish().unwrap()),
+            notes: String::new(),
+        };
+        assert!(official_asset(&release));
+        let path = std::env::temp_dir().join(format!("naby-stage-test-{}.bin", std::process::id()));
+        fs::write(&path, data).unwrap();
+        let staged = stage(path.clone(), &release).unwrap();
+        assert_eq!(&staged.version, "999.0.0");
+        assert!(File::options().write(true).open(&path).is_err());
+        assert!(fs::remove_file(&path).is_err());
+        drop(staged);
+        fs::write(&path, b"MZ-fake").unwrap();
+        assert!(stage(path.clone(), &release).is_err());
+        fs::remove_file(path).unwrap();
+        for bad in ["999.0.0-rc.2", "999.0", "../tmp"] {
+            let mut r = release.clone();
+            r.version = bad.into();
+            assert!(!official_asset(&r));
+        }
+        release.size = 0;
+        assert!(!official_asset(&release));
+        release.size = data.len() as u64;
+        release.url = release.url.replace("github.com", "github.com.example.invalid");
+        assert!(!official_asset(&release));
     }
 
     #[test]

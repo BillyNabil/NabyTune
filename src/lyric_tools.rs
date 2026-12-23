@@ -33,7 +33,7 @@ impl Preferences {
         match self.family {
             1 => "Georgia",
             2 => "Bahnschrift",
-            _ => DISPLAY,
+            _ => display_font(),
         }
     }
     pub fn centered(&self, default: bool) -> bool {

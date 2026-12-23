@@ -352,7 +352,7 @@ impl NabyTune {
                 .cursor_pointer()
                 .text_size(crate::controls::text(13.0))
                 .hover(|s| s.bg(rgba(SUBTLE)))
-                .child(div().w(px(16.0)).font_family(ICONS).text_size(crate::controls::text(13.0)).text_color(rgba(SECONDARY)).child(glyph))
+                .child(div().w(px(16.0)).font_family(icon_font()).text_size(crate::controls::text(13.0)).text_color(rgba(SECONDARY)).child(glyph))
                 .child(div().flex_1().truncate().child(label))
                 .child(div().text_size(crate::controls::text(11.0)).text_color(rgba(TERTIARY)).child(hint))
         };
@@ -478,7 +478,7 @@ impl NabyTune {
                     .items_center()
                     .justify_center()
                     .rounded(px(6.0))
-                    .font_family(ICONS)
+                    .font_family(icon_font())
                     .text_size(crate::controls::text(12.0))
                     .text_color(rgba(SECONDARY))
                     .opacity(0.0)
@@ -542,7 +542,7 @@ impl NabyTune {
     }
 
     pub(crate) fn heading(text: impl Into<SharedString>, size_px: f32) -> gpui::Div {
-        div().font_family(DISPLAY).text_size(px(size_px)).font_weight(FontWeight::SEMIBOLD).child(text.into())
+        div().font_family(display_font()).text_size(px(size_px)).font_weight(FontWeight::SEMIBOLD).child(text.into())
     }
 
     pub(super) fn home_row(&mut self, row: discovery::HomeRow, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {

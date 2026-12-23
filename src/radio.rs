@@ -9,7 +9,7 @@ use gpui::{div, prelude::*, px, rgb, rgba, Context, SharedString};
 use crate::appearance::{accent, accent_wash};
 use crate::i18n::{t, tf};
 use crate::youtube::RadioChip;
-use crate::{NabyTune, Track, ICONS, SECONDARY, STROKE, SUBTLE, SUBTLE_STRONG};
+use crate::{NabyTune, Track, icon_font, SECONDARY, STROKE, SUBTLE, SUBTLE_STRONG};
 
 /// Below this many songs left after the one playing, the radio fetches more.
 const LOW: usize = 5;
@@ -245,7 +245,7 @@ impl NabyTune {
                         .flex()
                         .items_center()
                         .gap_2()
-                        .child(div().font_family(ICONS).text_size(crate::controls::text(12.0)).text_color(rgb(accent())).child("\u{EC05}"))
+                        .child(div().font_family(icon_font()).text_size(crate::controls::text(12.0)).text_color(rgb(accent())).child("\u{EC05}"))
                         .child(
                             div()
                                 .flex_1()

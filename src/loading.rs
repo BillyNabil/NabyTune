@@ -16,8 +16,18 @@ pub const ALTERNATE: u8 = 2;
 pub const AUDIO: u8 = 3;
 pub const DECODE: u8 = 4;
 
+/// Public-facing categories only. Never expose signed playback URLs in logs or UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetworkFault {
+    Denied,
+    Limited,
+    Timeout,
+    Interrupted,
+}
+
 #[derive(Debug)]
 pub struct Progress {
+    network: std::sync::Mutex<Option<NetworkFault>>,
     since: Instant,
     stage: AtomicU8,
     stopped: Arc<AtomicBool>,
@@ -25,10 +35,17 @@ pub struct Progress {
 impl Progress {
     pub fn new(stopped: Arc<AtomicBool>) -> Self {
         Self {
+            network: std::sync::Mutex::default(),
             since: Instant::now(),
             stage: AtomicU8::new(SOURCE),
             stopped,
         }
+    }
+    pub fn set_network_fault(&self, fault: Option<NetworkFault>) {
+        *self.network.lock().unwrap_or_else(|e| e.into_inner()) = fault;
+    }
+    pub fn network_fault(&self) -> Option<NetworkFault> {
+        *self.network.lock().unwrap_or_else(|e| e.into_inner())
     }
     pub fn expired(&self) -> bool {
         self.since.elapsed() >= MAX_WAIT

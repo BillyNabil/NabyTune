@@ -1174,7 +1174,7 @@ impl NabyTune {
                         .justify_center()
                         .rounded(px(6.0))
                         .cursor_pointer()
-                        .font_family(ICONS)
+                        .font_family(icon_font())
                         .text_size(px(10.0))
                         .hover(|s| s.bg(rgba(SUBTLE)))
                         .child(glyph)

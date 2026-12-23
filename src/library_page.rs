@@ -6,7 +6,7 @@ use gpui_ce_motion::MotionState;
 
 use crate::appearance::{accent, on_accent};
 use crate::i18n::{songs, t};
-use crate::{artwork, brand_mark, NabyTune, Source, Track, ICONS, SECONDARY, STROKE, SUBTLE, SUBTLE_STRONG, TERTIARY};
+use crate::{artwork, brand_mark, NabyTune, Source, Track, icon_font, SECONDARY, STROKE, SUBTLE, SUBTLE_STRONG, TERTIARY};
 
 /// A pill button: accent-filled for the main action, quiet for the rest.
 pub(crate) fn button(id: &'static str, glyph: &'static str, label: impl Into<SharedString>, primary: bool) -> gpui::Stateful<gpui::Div> {
@@ -28,7 +28,7 @@ pub(crate) fn button(id: &'static str, glyph: &'static str, label: impl Into<Sha
                 d.bg(rgba(SUBTLE_STRONG)).border_1().border_color(rgba(STROKE)).hover(|s| s.bg(rgba(0xffffff26)))
             }
         })
-        .child(div().font_family(ICONS).text_size(crate::controls::text(12.0)).child(glyph))
+        .child(div().font_family(icon_font()).text_size(crate::controls::text(12.0)).child(glyph))
         .child(label)
 }
 
@@ -148,7 +148,7 @@ impl NabyTune {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .font_family(ICONS)
+                        .font_family(icon_font())
                         .text_size(px(44.0))
                         .text_color(rgb(on_accent()))
                         .child(crate::track_menu::HEART_FILLED),
@@ -209,7 +209,7 @@ impl NabyTune {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .font_family(ICONS)
+                        .font_family(icon_font())
                         .text_size(px(28.0))
                         .text_color(rgba(SECONDARY))
                         .hover(|s| s.bg(rgba(SUBTLE)).text_color(rgb(0xffffff)))
@@ -253,7 +253,7 @@ impl NabyTune {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .font_family(ICONS)
+                    .font_family(icon_font())
                     .text_size(px(44.0))
                     .text_color(rgb(on_accent()))
                     .child("\u{EB52}")
@@ -304,7 +304,7 @@ impl NabyTune {
         let title = if self.renaming {
             div().child(self.name_field.clone()).into_any_element()
         } else {
-            div().font_family(crate::DISPLAY).text_size(px(34.0)).font_weight(FontWeight::BOLD).child(playlist.name.clone()).into_any_element()
+            div().font_family(crate::display_font()).text_size(px(34.0)).font_weight(FontWeight::BOLD).child(playlist.name.clone()).into_any_element()
         };
         let empty = total == 0;
         let header = div()
@@ -388,7 +388,7 @@ impl NabyTune {
                     .text_size(crate::controls::text(13.0))
                     .text_color(rgba(SECONDARY))
                     .hover(|s| s.text_color(rgb(0xffffff)))
-                    .child(div().font_family(ICONS).text_size(crate::controls::text(11.0)).child("\u{E72B}"))
+                    .child(div().font_family(icon_font()).text_size(crate::controls::text(11.0)).child("\u{E72B}"))
                     .child(t("Library"))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.open_playlist = None;

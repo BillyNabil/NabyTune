@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use gpui::{div, prelude::*, px, rgb, rgba, ClipboardItem, Context, SharedString};
 
 use crate::i18n::{t, tf};
-use crate::{NabyTune, Track, ICONS, SECONDARY, SUBTLE_STRONG};
+use crate::{NabyTune, Track, icon_font, SECONDARY, SUBTLE_STRONG};
 
 /// How long a note stays in the dock.
 const NOTE: Duration = Duration::from_secs(4);
@@ -116,7 +116,7 @@ impl NabyTune {
             .justify_center()
             .rounded_full()
             .cursor_pointer()
-            .font_family(ICONS)
+            .font_family(icon_font())
             .text_size(px(size_px))
             .text_color(rgba(SECONDARY))
             .hover(|s| s.bg(rgba(SUBTLE_STRONG)).text_color(rgb(0xffffff)))

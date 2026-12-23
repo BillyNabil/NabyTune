@@ -22,7 +22,7 @@ impl NabyTune {
                 .flex()
                 .items_center()
                 .justify_center()
-                .font_family(ICONS)
+                .font_family(icon_font())
                 .text_size(crate::controls::text(10.0))
                 .window_control_area(area)
                 .hover(move |s| if close { s.bg(rgb(0xc42b1c)) } else { s.bg(rgba(SUBTLE_STRONG)) })
@@ -80,7 +80,7 @@ impl NabyTune {
                             .flex()
                             .items_baseline()
                             .text_size(crate::controls::text(15.0))
-                            .child(div().font_family(DISPLAY).font_weight(FontWeight::SEMIBOLD).child("Naby"))
+                            .child(div().font_family(display_font()).font_weight(FontWeight::SEMIBOLD).child("Naby"))
                             .child(div().font_family("Georgia").italic().text_size(crate::controls::text(16.0)).text_color(rgba(0xffffffb3)).child("Tune")),
                     ),
             )
@@ -113,11 +113,15 @@ impl NabyTune {
                     .items_center()
                     .justify_center()
                     .cursor_pointer()
-                    .font_family(ICONS)
+                    .font_family(icon_font())
                     .text_size(crate::controls::text(13.0))
                     .when(self.tab == Tab::Settings, |d| d.bg(rgba(SUBTLE_STRONG)))
                     .hover(|s| s.bg(rgba(SUBTLE_STRONG)))
                     .child("\u{E713}")
+                    .relative()
+                    .when(self.update_badge(), |d| {
+                        d.child(div().absolute().top(px(5.0)).right(px(7.0)).size(px(6.0)).rounded_full().bg(rgb(accent())))
+                    })
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.tab = if this.tab == Tab::Settings { Tab::Home } else { Tab::Settings };
                         this.settings_motion.clear();
@@ -452,7 +456,7 @@ impl NabyTune {
             .justify_center()
             .rounded_full()
             .cursor_pointer()
-            .font_family(ICONS)
+            .font_family(icon_font())
             .text_size(px(size_px))
             .text_color(if liked { rgb(accent()) } else { rgba(SECONDARY) })
             .hover(|s| s.bg(rgba(SUBTLE_STRONG)).text_color(rgb(0xffffff)))
@@ -680,7 +684,7 @@ pub(crate) fn clock(t: Duration) -> String {
 }
 
 pub(crate) fn icon(glyph: &'static str, size_px: f32) -> gpui::Div {
-    div().font_family(ICONS).text_size(px(size_px)).flex().items_center().justify_center().child(glyph)
+    div().font_family(icon_font()).text_size(px(size_px)).flex().items_center().justify_center().child(glyph)
 }
 
 /// Seconds in a "3:33" or "1:02:03" length, if it is one.
@@ -766,7 +770,7 @@ pub(crate) fn action(id: &'static str, glyph: &'static str, on: bool) -> gpui::S
         .justify_center()
         .rounded(px(6.0))
         .cursor_pointer()
-        .font_family(ICONS)
+        .font_family(icon_font())
         .text_size(crate::controls::text(15.0))
         .text_color(if on { rgb(accent()) } else { rgba(SECONDARY) })
         .hover(|s| s.bg(rgba(SUBTLE_STRONG)).text_color(rgb(0xffffff)))

@@ -18,7 +18,7 @@ use crate::floating_window;
 use crate::i18n::t;
 use crate::lyrics_view::LyricLanguage;
 use crate::sleeve::{mix, Inks};
-use crate::{settings, track_menu, Lyrics, NabyTune, DISPLAY, ICONS, SECONDARY, TEXT};
+use crate::{display_font, icon_font, settings, text_font, track_menu, Lyrics, NabyTune, SECONDARY};
 
 const WIDTH: f32 = 420.0;
 const HEIGHT: f32 = 152.0;
@@ -122,7 +122,7 @@ fn button(id: &'static str, label: &'static str, side: f32, color: Palette) -> g
         .justify_center()
         .rounded_full()
         .cursor_pointer()
-        .font_family(ICONS)
+        .font_family(icon_font())
         .text_size(px(if side < 30. { 11. } else { 14. }))
         .when(id != "mini-play", |d| d.hover(move |s| s.bg(rgba((color.ink << 8) | 0x1c))))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -291,7 +291,7 @@ impl Render for MiniPlayer {
             .relative()
             .size_full()
             .overflow_hidden()
-            .font_family(TEXT)
+            .font_family(text_font())
             .text_color(rgb(color.ink))
             .bg(rgba(color.paper))
             .cursor_move()
@@ -363,7 +363,7 @@ impl Render for MiniPlayer {
             Preset::Type => (63., 11., 53., 208., 103.),
             Preset::Frame => (166., 14., 59., 161., 101.),
         };
-        let title_font = if paper { "Georgia" } else { DISPLAY };
+        let title_font = if paper { "Georgia" } else { display_font() };
         let title_size = if wide {
             22.
         } else if paper {
@@ -412,7 +412,7 @@ impl Render for MiniPlayer {
                 .flex_col()
                 .child(
                     div()
-                        .font_family(if typographic { "Georgia" } else { TEXT })
+                        .font_family(if typographic { "Georgia" } else { text_font() })
                         .font_weight(if typographic { FontWeight::NORMAL } else { FontWeight::SEMIBOLD })
                         .text_color(if typographic || frame { accent } else { rgb(color.ink) })
                         .text_size(px(lyric_size))
@@ -512,7 +512,7 @@ impl Render for MiniPlayer {
                     button("mini-romaji", mode.next().label(), 32., color)
                         .w(px(38.))
                         .h(px(26.))
-                        .font_family(DISPLAY)
+                        .font_family(display_font())
                         .text_size(px(11.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .map(|d| {

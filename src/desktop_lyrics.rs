@@ -15,7 +15,7 @@ use gpui::{
 
 use crate::i18n::t;
 use crate::sleeve::{mix, Inks};
-use crate::{settings, Lyrics, NabyTune, DISPLAY, ICONS, TEXT};
+use crate::{display_font, icon_font, settings, text_font, Lyrics, NabyTune};
 
 const WIDTH: f32 = 980.0;
 /// The words' size: the listener's, between these.
@@ -202,8 +202,8 @@ impl Preset {
 
     fn style(self, inks: Inks, backdrop: Backdrop) -> LyricStyle {
         let (radius, font, weight) = match self {
-            Self::Subtitle => (8., DISPLAY, FontWeight::SEMIBOLD),
-            Self::Sleeve => (9., TEXT, FontWeight::SEMIBOLD),
+            Self::Subtitle => (8., display_font(), FontWeight::SEMIBOLD),
+            Self::Sleeve => (9., text_font(), FontWeight::SEMIBOLD),
             Self::Paper => (3., "Georgia", FontWeight::NORMAL),
             Self::Book => (4., "Georgia", FontWeight::NORMAL),
         };
@@ -816,7 +816,7 @@ impl Render for DesktopLyrics {
                 d.child(
                     div()
                         .max_w_full()
-                        .font_family(TEXT)
+                        .font_family(text_font())
                         .font_weight(FontWeight::MEDIUM)
                         .text_size(px(text * 0.62))
                         .line_height(px(text * 0.62 * 1.3))
@@ -910,7 +910,7 @@ impl Render for DesktopLyrics {
         div()
             .id("desk-lyrics")
             .size_full()
-            .font_family(TEXT)
+            .font_family(text_font())
             .relative()
             .child(drag_area)
             .when_some(controls, |d, controls| {
@@ -949,7 +949,7 @@ impl DesktopLyrics {
             .bg(rgba(if hot { 0x3a3a_3af0 } else { 0x1414_14d0 }))
             .border_1()
             .border_color(rgba(0xffffff26))
-            .child(div().font_family(ICONS).text_size(px(12.0)).child("\u{E785}"))
+            .child(div().font_family(icon_font()).text_size(px(12.0)).child("\u{E785}"))
             .child(t("Unlock"))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.app.update(cx, |app, cx| app.set_desktop_lyrics_locked(false, cx));
@@ -985,7 +985,7 @@ impl DesktopLyrics {
         };
         let icon = |glyph: &'static str| {
             div()
-                .font_family(ICONS)
+                .font_family(icon_font())
                 .font_weight(FontWeight::NORMAL)
                 .text_size(px(13.))
                 .flex_none()

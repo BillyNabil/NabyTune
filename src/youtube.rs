@@ -1,9 +1,5 @@
-//! YouTube, the way NabyTune's web player asks it (web/app/src/playback/youtube/resolver.ts):
-//! the VISIONOS InnerTube client, which needs no PO token and answers with plain stream URLs.
-//!
-//! - A visitor ID first. Without one VISIONOS answers "Sign in to confirm you're not a bot".
-//! - No `adPlaybackContext`: with it, googlevideo cuts streams off after ~1.3 MB.
-//! - googlevideo requires byte ranges. Playback requests them only as the decoder reads.
+//! YouTube Music navigation and playback metadata. Stream URLs are temporary.
+//! Keep transfer state and bounded reconnects on the decoder worker (delivery.rs).
 
 use std::sync::Mutex;
 use std::time::Duration;
@@ -422,6 +418,8 @@ pub struct Stream {
     pub video_id: String,
     pub url: String,
     pub content_length: u64,
+    // A refreshed URL must still refer to the exact same encoded representation.
+    pub rendition: Option<(u64, String)>,
     pub bitrate: Option<u64>,
     pub length: Duration,
     /// How much louder than YouTube's reference the track is; NabyTune turns it down by as much.
@@ -605,6 +603,7 @@ fn quick_results(tracks: &Value, artists: &Value) -> (Vec<SearchItem>, Vec<Card>
 impl YouTube {
     pub fn new() -> Self {
         let http = reqwest::blocking::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(20))
             .build()
             .expect("HTTP client");
@@ -722,6 +721,7 @@ impl YouTube {
             video_id: video_id.to_owned(),
             url: format["url"].as_str().unwrap().to_string(),
             content_length,
+            rendition: format["itag"].as_u64().zip(format["lastModified"].as_str().filter(|v| !v.is_empty()).map(str::to_owned)),
             bitrate: format["averageBitrate"].as_u64().or_else(|| format["bitrate"].as_u64()).filter(|n| *n > 0),
             length,
             loudness_db: player["playerConfig"]["audioConfig"]["loudnessDb"].as_f64().unwrap_or(0.0) as f32,
@@ -1361,7 +1361,7 @@ impl YouTube {
         Ok(image::load_from_memory(&bytes)?.to_rgba8())
     }
 
-    /// For the command-line examples. Playback normally uses Stream::range.
+    /// For the command-line examples. Playback uses the progressive reader.
     #[allow(dead_code)]
     pub fn download(&self, stream: &Stream) -> Result<Vec<u8>> {
         stream.download(&self.http, &std::sync::atomic::AtomicBool::new(false))
@@ -1410,7 +1410,11 @@ impl Stream {
             read_audio(response, count, cancel)
         };
         check_cancelled(cancel)?;
-        request(true).or_else(|_| {
+        request(true).or_else(|e| {
+            // A different range syntax cannot fix a rejected or rate-limited request.
+            if access_denied(&e) {
+                return Err(e);
+            }
             check_cancelled(cancel)?;
             request(false)
         })
@@ -1425,7 +1429,7 @@ impl Stream {
             let end = (start + CHUNK).min(self.content_length) - 1;
             match self.range(http, start, end, cancel) {
                 Ok(chunk) => bytes.extend_from_slice(&chunk),
-                Err(_) if start == 0 => {
+                Err(e) if start == 0 && !access_denied(&e) => {
                     // A server ignoring Range may still provide the whole object.
                     check_cancelled(cancel)?;
                     let response = http.get(&self.url).header("user-agent", self.user_agent)
@@ -1438,6 +1442,11 @@ impl Stream {
         }
         Ok(bytes)
     }
+}
+
+fn access_denied(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<reqwest::Error>().and_then(|e| e.status())
+        .is_some_and(|s| matches!(s.as_u16(), 401 | 403 | 410 | 429))
 }
 
 fn check_cancelled(cancel: &std::sync::atomic::AtomicBool) -> Result<()> {

@@ -11,11 +11,11 @@ use symphonia::core::io::MediaSource;
 use crate::decoder::AudioSource;
 use crate::youtube::Stream;
 
-/// About eight seconds at 128 kbps. A skip wastes at most one in-flight window.
-const WINDOW: u64 = 128 * 1024;
+/// About two seconds at 128 kbps. These are cache blocks, not HTTP requests.
+const WINDOW: u64 = 32 * 1024;
 // One MiB per input. A short rewind should not require contacting the host
 // again, especially while the decoder is already reading the next window.
-const KEEP: usize = 8;
+const KEEP: usize = 32;
 
 struct Window<F> {
     length: u64,
@@ -110,14 +110,23 @@ where
     Ok(decoder)
 }
 
-pub fn open(http: &reqwest::blocking::Client, stream: &Stream, cancel: &Arc<AtomicBool>) -> Result<AudioSource, String> {
-    let (client, item, stop) = (http.clone(), stream.clone(), cancel.clone());
-    let window = Window::new(item.content_length, stop.clone(), move |start, end| {
-        item.range(&client, start, end, &stop).map_err(io::Error::other)
+pub fn open(
+    http: &reqwest::blocking::Client,
+    stream: &Stream,
+    cancel: &Arc<AtomicBool>,
+    provider: &Arc<crate::youtube::YouTube>,
+    progress: &Arc<nabytune::loading::Progress>,
+) -> Result<AudioSource, String> {
+    let reader = std::sync::Mutex::new(crate::delivery::Delivery::new(http.clone(), stream.clone(), progress.clone()));
+    let (stop, provider) = (cancel.clone(), provider.clone());
+    progress.set_network_fault(None);
+    let window = Window::new(stream.content_length, stop.clone(), move |start, end| {
+        let mut reader = reader.lock().unwrap_or_else(|e| e.into_inner());
+        reader.block(start, end, &stop, |id| provider.resolve(id))
     });
     let mut source = match probe(window) {
         Ok(source) => source,
-        Err(e) if nabytune::loading::stopped() || cancel.load(Ordering::Acquire) => return Err(e),
+        Err(e) if progress.network_fault().is_some() || nabytune::loading::stopped() || cancel.load(Ordering::Acquire) => return Err(e),
         Err(_) => {
             // Missing early metadata, or a host that ignored byte ranges.
             let bytes = stream.download(http, cancel).map_err(|e| e.to_string())?;

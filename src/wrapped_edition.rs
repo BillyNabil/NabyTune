@@ -39,7 +39,7 @@ impl Print<'_> {
             .left(px(x))
             .top(px(y))
             .w(px(w))
-            .font_family(crate::TEXT)
+            .font_family(crate::text_font())
             .text_size(px(size))
             .line_height(px(size * 1.22))
             .truncate()
@@ -63,7 +63,7 @@ impl Print<'_> {
             })
             .sum();
         let size = (pos.2 / units.max(1.)).clamp(14., size);
-        self.line(pos, size, s).font_family(DISPLAY).font_weight(FontWeight::BOLD)
+        self.line(pos, size, s).font_family(display_font()).font_weight(FontWeight::BOLD)
     }
 
     fn art(&self, n: usize, x: f32, y: f32, w: f32, h: f32) -> gpui::Div {

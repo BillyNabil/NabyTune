@@ -341,7 +341,7 @@ impl NabyTune {
                             .child(
                                 div()
                                     .min_w_0()
-                                    .font_family(DISPLAY)
+                                    .font_family(display_font())
                                     .text_size(px(title_size))
                                     .font_weight(FontWeight::BOLD)
                                     .truncate()
@@ -431,7 +431,7 @@ impl NabyTune {
                 .flex()
                 .items_center()
                 .justify_center()
-                .font_family(ICONS)
+                .font_family(icon_font())
                 .text_size(px(10.0))
                 .window_control_area(area)
                 .hover(move |s| if close { s.bg(rgb(0xc42b1c)) } else { s.bg(rgba(SUBTLE_STRONG)) })
@@ -463,7 +463,7 @@ impl NabyTune {
                             .flex()
                             .items_baseline()
                             .text_size(px(15.0))
-                            .child(div().font_family(DISPLAY).font_weight(FontWeight::SEMIBOLD).child("Naby"))
+                            .child(div().font_family(display_font()).font_weight(FontWeight::SEMIBOLD).child("Naby"))
                             .child(
                                 div()
                                     .font_family("Georgia")
@@ -612,7 +612,7 @@ impl NabyTune {
                             .child(
                                 div()
                                     .text_center()
-                                    .font_family(DISPLAY)
+                                    .font_family(display_font())
                                     .text_size(px(title))
                                     .line_height(px(title * 1.08))
                                     .font_weight(FontWeight::BLACK)

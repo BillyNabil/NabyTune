@@ -11,7 +11,7 @@ impl Render for Preview {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div()
             .size_full()
-            .font_family(crate::TEXT)
+            .font_family(crate::text_font())
             .text_color(rgb(0xffffff))
             .child(draw_card(self.0, &self.1))
     }

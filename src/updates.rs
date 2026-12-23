@@ -1,6 +1,5 @@
-//! Updates: NabyTune asks its GitHub releases (updater.rs) once a day, quietly, and Settings ›
-//! About offers the new version; one click downloads it, checks it, and lets the installer
-//! put it in place and start it again. A copy run from a build folder only links to the page.
+//! Check at startup and while open. Only official installed copies can stage an
+//! update. A verified installer can wait for normal exit without interrupting audio.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -8,25 +7,28 @@ use gpui::{div, prelude::*, px, rgb, rgba, Context, FontWeight, SharedString};
 
 use crate::appearance::{accent, on_accent};
 use crate::i18n::{t, tf};
-use crate::{settings, updater, NabyTune, ICONS, SECONDARY, STROKE, SUBTLE_STRONG};
+use crate::{settings, updater, NabyTune, icon_font, SECONDARY, STROKE, SUBTLE_STRONG};
 
 /// Where NabyTune's releases are published ("owner/name" on GitHub). Settings' `update_repo`
 /// takes over when set; empty means updates aren't set up yet.
-pub(crate) const REPO: &str = "BillyNabil/NabyTune";
+const REPO: &str = updater::OFFICIAL_REPO;
 
 /// How long between quiet checks.
 const EVERY: u64 = 24 * 3600;
-fn success_due(now: u64, last: u64) -> bool {
-    last == 0 || last > now || now - last >= EVERY
+fn check_delay(now: u64, last: u64, attempt: u64) -> u64 {
+    let remaining = |time: u64, interval: u64| {
+        if time == 0 || time > now { 0 } else { interval.saturating_sub(now - time) }
+    };
+    remaining(last, EVERY).max(remaining(attempt, 300))
 }
-fn due(now: u64, success: u64, attempt: u64) -> bool {
-    (success == 0 || success > now || now - success >= EVERY) && (attempt == 0 || attempt > now || now - attempt >= 300)
-}
+
 #[test]
-fn failed_update_check_does_not_suppress_the_next_day() {
-    assert!(due(100_000, 0, 99_700));
-    assert!(!due(100_000, 0, 99_950));
-    assert!(!due(100_000, 99_000, 99_000));
+fn quiet_checks_continue_across_midnight_and_after_restarts() {
+    assert_eq!(check_delay(100_000, 0, 99_700), 0);
+    assert_eq!(check_delay(100_000, 0, 99_950), 250);
+    assert_eq!(check_delay(100_000, 99_000, 99_000), EVERY - 1_000);
+    assert_eq!(check_delay(100_000, 100_001, 100_001), 0);
+    assert_eq!(check_delay(100_000, 100_000 - EVERY, 0), 0);
 }
 
 pub(crate) enum Update {
@@ -35,11 +37,20 @@ pub(crate) enum Update {
     Latest,
     Available(updater::Release),
     Downloading { done: u64, total: u64 },
+    Ready(updater::Staged),
     Failed(String),
 }
 
-fn repo() -> Option<String> {
-    settings::get("update_repo").filter(|r| r.contains('/')).or_else(|| Some(REPO.to_string()).filter(|r| r.contains('/')))
+fn repo() -> String {
+    settings::get("update_repo").filter(|r| r.contains('/')).unwrap_or_else(|| REPO.into())
+}
+
+pub(crate) fn can_install() -> bool {
+    updater::is_installed() && repo() == REPO
+}
+
+fn automatic() -> bool {
+    can_install() && settings::get("auto_update").is_none_or(|s| s != "0")
 }
 
 fn unix_now() -> u64 {
@@ -52,107 +63,148 @@ impl NabyTune {
         updater::clean_downloads();
         let last = settings::get("update_checked").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
         let attempt = settings::get("update_attempt").and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-        if repo().is_some() && due(unix_now(), last, attempt) {
+        let delay = check_delay(unix_now(), last, attempt);
+        if delay == 0 {
             self.check_updates(true, cx);
-        } else if success_due(unix_now(), last) && repo().is_some() {
-            self.retry_update = Some(std::time::Instant::now() + std::time::Duration::from_secs(300));
+        } else {
+            self.schedule_check(delay);
         }
     }
 
-    /// Asks GitHub for a newer release. `quiet`: a failure says nothing.
+    fn schedule_check(&mut self, seconds: u64) {
+        self.retry_update = Some(std::time::Instant::now() + std::time::Duration::from_secs(seconds));
+    }
+
+    fn update_failure(&mut self, error: anyhow::Error, quiet: bool) {
+        self.schedule_check(300u64 << self.update_failures.min(4));
+        self.update_failures = self.update_failures.saturating_add(1);
+        // A signed asset URL or a private staging path must not reach the status row.
+        crate::audio::log(format!("update failed: {}", if error.is::<reqwest::Error>() { "network" } else { "validation or installer" }));
+        self.update = if quiet { Update::Idle } else { Update::Failed(t("Update failed. Try again later.").into()) };
+    }
+
     pub(crate) fn check_updates(&mut self, quiet: bool, cx: &mut Context<Self>) {
-        let Some(repo) = repo() else {
-            self.update = Update::Failed(t("Updates aren't set up for this copy yet").into());
-            cx.notify();
-            return;
-        };
-        if matches!(self.update, Update::Checking | Update::Downloading { .. }) {
+        if matches!(self.update, Update::Checking | Update::Downloading { .. } | Update::Ready(_)) {
             return;
         }
+        let source = repo();
         self.retry_update = None;
         self.update = Update::Checking;
         settings::set("update_attempt", &unix_now().to_string());
         let http = self.youtube.client();
         cx.spawn(async move |this, cx| {
-            let result = cx.background_executor().spawn(async move { updater::check(&http, &repo, env!("CARGO_PKG_VERSION")) }).await;
+            let result = cx.background_executor().spawn(async move {
+                updater::check(&http, &source, env!("CARGO_PKG_VERSION"))
+            }).await;
             let _ = this.update(cx, |app, cx| {
-                if result.is_ok() {
-                    app.update_failures = 0;
-                    settings::set("update_checked", &unix_now().to_string());
-                } else {
-                    let delay = 300u64 << app.update_failures.min(4);
-                    app.update_failures = app.update_failures.saturating_add(1);
-                    app.retry_update = Some(std::time::Instant::now() + std::time::Duration::from_secs(delay));
-                }
-                app.update = match result {
-                    Ok(Some(release)) => Update::Available(release),
-                    Ok(None) => if quiet { Update::Idle } else { Update::Latest },
-                    Err(e) => {
-                        crate::audio::log(format!("update check failed: {e:#}"));
-                        if quiet { Update::Idle } else { Update::Failed(format!("{e:#}")) }
+                match result {
+                    Ok(Some(release)) => {
+                        // A pending update should be rediscovered after an interrupted download.
+                        settings::remove("update_checked");
+                        app.update = Update::Available(release);
+                        if automatic() {
+                            app.download_update(true, cx);
+                        } else {
+                            app.schedule_check(EVERY);
+                            app.note(t("New version available in Settings → About"), cx);
+                        }
                     }
-                };
+                    Ok(None) => {
+                        app.update_failures = 0;
+                        settings::set("update_checked", &unix_now().to_string());
+                        app.schedule_check(EVERY);
+                        app.update = if quiet { Update::Idle } else { Update::Latest };
+                    }
+                    Err(e) => app.update_failure(e, quiet),
+                }
                 cx.notify();
             });
-        })
-        .detach();
+        }).detach();
         cx.notify();
     }
 
-    /// Downloads the release, checks it, and hands over to its installer, which closes this
-    /// copy, puts the new one in place and starts it.
-    pub(crate) fn install_update(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn download_update(&mut self, background: bool, cx: &mut Context<Self>) {
         let Update::Available(release) = &self.update else { return };
         let release = release.clone();
-        if !updater::is_installed() {
-            let _ = std::process::Command::new("explorer").arg(&release.page).spawn();
+        if !can_install() {
+            if !background {
+                let _ = std::process::Command::new("explorer").arg(&release.page).spawn();
+            }
             return;
         }
         self.update = Update::Downloading { done: 0, total: release.size };
+        self.retry_update = None;
         cx.notify();
         let http = self.youtube.client();
         let progress = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         let seen = progress.clone();
-        // The bar moves while it downloads.
         cx.spawn(async move |this, cx| loop {
-            cx.background_executor().timer(std::time::Duration::from_millis(200)).await;
-            let going = this
-                .update(cx, |app, cx| match &mut app.update {
-                    Update::Downloading { done, .. } => {
-                        *done = seen.load(std::sync::atomic::Ordering::Relaxed);
+            cx.background_executor().timer(std::time::Duration::from_millis(300)).await;
+            let going = this.update(cx, |app, cx| match &mut app.update {
+                Update::Downloading { done, .. } => {
+                    let new = seen.load(std::sync::atomic::Ordering::Relaxed);
+                    if *done != new {
+                        *done = new;
                         cx.notify();
-                        true
                     }
-                    _ => false,
-                })
-                .unwrap_or(false);
-            if !going {
-                break;
-            }
-        })
-        .detach();
+                    true
+                }
+                _ => false,
+            }).unwrap_or(false);
+            if !going { break; }
+        }).detach();
         cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move { updater::download(&http, &release, |done, _| progress.store(done, std::sync::atomic::Ordering::Relaxed)) })
-                .await
-                .and_then(|path| updater::install_and_restart(&path));
-            let _ = this.update(cx, |app, cx| match result {
-                Ok(()) => {
-                    // The installer takes it from here: it waits for this copy to go.
-                    app.save_session();
-                    app.listen_flush();
-                    app.retry_listens(true);
-                    crate::writer::disk().flush();
-                    cx.quit();
+            let result = cx.background_executor().spawn(async move {
+                let path = updater::download(&http, &release, |done, _| progress.store(done, std::sync::atomic::Ordering::Relaxed))?;
+                updater::stage(path, &release)
+            }).await;
+            let _ = this.update(cx, |app, cx| {
+                match result {
+                    Ok(staged) => {
+                        app.update_failures = 0;
+                        app.update = Update::Ready(staged);
+                        if background {
+                            app.note(t("Update ready in Settings → About"), cx);
+                        } else {
+                            app.restart_for_update(cx);
+                        }
+                    }
+                    Err(e) => app.update_failure(e, false),
                 }
-                Err(e) => {
-                    app.update = Update::Failed(format!("{e:#}"));
-                    cx.notify();
-                }
+                cx.notify();
             });
-        })
-        .detach();
+        }).detach();
+    }
+
+    fn restart_for_update(&mut self, cx: &mut Context<Self>) {
+        let Update::Ready(staged) = &self.update else { return };
+        match updater::install(staged, true) {
+            Ok(()) => {
+                self.update = Update::Idle;
+                self.save_session();
+                self.listen_flush();
+                self.retry_listens(true);
+                crate::writer::disk().flush();
+                cx.quit();
+            }
+            Err(e) => self.update_failure(e, false),
+        }
+    }
+
+    /// Called only on an explicit quit, never on minimize-to-tray or song changes.
+    pub(crate) fn install_on_exit(&mut self) {
+        if automatic() {
+            if let Update::Ready(staged) = &self.update {
+                if let Err(e) = updater::install(staged, false) {
+                    crate::audio::log(format!("could not start update: {e}"));
+                }
+                self.update = Update::Idle;
+            }
+        }
+    }
+
+    pub(crate) fn update_badge(&self) -> bool {
+        matches!(self.update, Update::Available(_) | Update::Ready(_))
     }
 
     /// Settings › About's row for updates: what's known, and the button for the next step.
@@ -172,7 +224,7 @@ impl NabyTune {
                     true => d.bg(rgb(accent())).text_color(rgb(on_accent())).font_weight(FontWeight::SEMIBOLD).hover(|s| s.opacity(0.9)),
                     false => d.border_1().border_color(rgba(STROKE)).bg(rgba(SUBTLE_STRONG)).hover(|s| s.bg(rgba(0xffffff26))),
                 })
-                .child(div().font_family(ICONS).text_size(crate::controls::text(12.0)).child(glyph))
+                .child(div().font_family(icon_font()).text_size(crate::controls::text(12.0)).child(glyph))
                 .child(label)
         };
         let check = || button("update-check", "\u{E72C}", t("Check for updates").into(), false).on_click(cx.listener(|this, _, _, cx| this.check_updates(false, cx)));
@@ -180,12 +232,20 @@ impl NabyTune {
             Update::Idle => (t("Updates come from NabyTune's releases on GitHub").into(), check().into_any_element()),
             Update::Checking => (t("Checking…").into(), div().text_size(crate::controls::text(12.0)).text_color(rgba(SECONDARY)).child("…").into_any_element()),
             Update::Latest => (t("You have the newest version").into(), check().into_any_element()),
-            Update::Failed(e) => (tf("Couldn't check: {}", &[e]).into(), check().into_any_element()),
+            Update::Failed(e) => (e.clone().into(), check().into_any_element()),
             Update::Available(r) => {
-                let label: SharedString = if updater::is_installed() { tf("Update to {}", &[&r.version]).into() } else { t("Open the release").into() };
+                let label: SharedString = if can_install() { tf("Update to {}", &[&r.version]).into() } else { t("Open the release").into() };
                 (
                     format!("{}{}", tf("Version {} is out", &[&r.version]), if r.notes.is_empty() { String::new() } else { format!(": {}", first_line(&r.notes)) }).into(),
-                    button("update-install", "\u{E896}", label, true).on_click(cx.listener(|this, _, _, cx| this.install_update(cx))).into_any_element(),
+                    button("update-install", "\u{E896}", label, true).on_click(cx.listener(|this, _, _, cx| this.download_update(false, cx))).into_any_element(),
+                )
+            }
+            Update::Ready(staged) => {
+                let hint = if automatic() { "Version {} will install on exit" } else { "Version {} is ready" };
+                (
+                    tf(hint, &[&staged.version]).into(),
+                    button("update-restart", "\u{E72C}", t("Restart and update").into(), true)
+                        .on_click(cx.listener(|app, _, _, cx| app.restart_for_update(cx))).into_any_element(),
                 )
             }
             Update::Downloading { done, total } => {

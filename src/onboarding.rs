@@ -8,7 +8,7 @@ use gpui_ce_motion::{Motion, Target, Transition};
 use crate::appearance::{self, accent, on_accent, Material, PRESETS};
 use crate::i18n::{t, tf};
 use crate::settings_page::support_buttons;
-use crate::{brand_mark, settings, Look, NabyTune, DISPLAY, ICONS, SECONDARY, STROKE, SUBTLE_STRONG, TERTIARY};
+use crate::{brand_mark, settings, Look, NabyTune, display_font, icon_font, SECONDARY, STROKE, SUBTLE_STRONG, TERTIARY};
 
 const STEPS: usize = 5;
 
@@ -117,7 +117,7 @@ impl NabyTune {
             .border_color(rgba(STROKE))
             .shadow_lg()
             .child(dots)
-            .child(div().font_family(DISPLAY).text_size(px(28.0)).font_weight(FontWeight::BOLD).child(title))
+            .child(div().font_family(display_font()).text_size(px(28.0)).font_weight(FontWeight::BOLD).child(title))
             .child(body)
             .child(footer);
         Some(
@@ -185,7 +185,7 @@ impl NabyTune {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .when(key == "cover", |d| d.child(div().font_family(ICONS).text_size(crate::controls::text(13.0)).text_color(rgba(0x000000aa)).child("\u{EB9F}"))),
+                            .when(key == "cover", |d| d.child(div().font_family(icon_font()).text_size(crate::controls::text(13.0)).text_color(rgba(0x000000aa)).child("\u{EB9F}"))),
                     )
                     .child(div().text_size(crate::controls::text(11.0)).text_color(if on { rgb(0xffffff) } else { rgba(TERTIARY) }).child(t(name)))
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -222,7 +222,7 @@ impl NabyTune {
                 .flex()
                 .items_center()
                 .gap_3()
-                .child(div().font_family(ICONS).text_size(px(18.0)).text_color(rgb(accent())).child("\u{E73E}"))
+                .child(div().font_family(icon_font()).text_size(px(18.0)).text_color(rgb(accent())).child("\u{E73E}"))
                 .child(div().text_size(crate::controls::text(14.0)).child(tf("Signed in as {}", &[&account.name])))
                 .into_any_element(),
             (None, true) => div().flex().items_center().gap_3()

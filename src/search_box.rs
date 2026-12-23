@@ -718,7 +718,7 @@ impl Render for SearchBox {
             .border_color(if focused { rgba((accent() << 8) | 0x99) } else { rgba(0xffffff14) })
             .text_size(px(13.0))
             .line_height(px(18.0))
-            .when(self.shortcut, |d| d.child(div().font_family(crate::ICONS).text_size(px(13.0)).text_color(rgba(0xffffff99)).child("\u{E721}")))
+            .when(self.shortcut, |d| d.child(div().font_family(crate::icon_font()).text_size(px(13.0)).text_color(rgba(0xffffff99)).child("\u{E721}")))
             .child(div().flex_1().min_w_0().h(px(18.0)).child(Field { box_: cx.entity() }))
             .map(|d| {
                 if has_text {
@@ -732,7 +732,7 @@ impl Render for SearchBox {
                             .justify_center()
                             .rounded(px(4.0))
                             .cursor_pointer()
-                            .font_family(crate::ICONS)
+                            .font_family(crate::icon_font())
                             .text_size(px(10.0))
                             .text_color(rgba(0xffffff99))
                             .hover(|s| s.bg(rgba(0xffffff1a)).text_color(rgb(0xffffff)))
@@ -780,7 +780,7 @@ impl Render for SearchBox {
                     Suggestion::Song(tr) => (art(&tr.video_id), tr.artist.to_string(), "\u{E768}", tr.duration.to_string(), false),
                     Suggestion::Artist(card) => (art(&card_key(card)), t("Artist").to_owned(), "\u{E76C}", String::new(), true),
                 };
-                let icon = |code: &'static str| div().font_family(crate::ICONS).text_size(px(13.)).child(code);
+                let icon = |code: &'static str| div().font_family(crate::icon_font()).text_size(px(13.)).child(code);
                 let placeholder = image.is_none();
                 let tile = artwork(image, 38., if round { 19. } else { 6. }).when(placeholder, |d| {
                     d.flex()

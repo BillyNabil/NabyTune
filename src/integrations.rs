@@ -35,6 +35,7 @@ impl NabyTune {
                     self.listen_flush();
                     self.retry_listens(true);
                     crate::writer::disk().flush();
+                    self.install_on_exit();
                     cx.quit();
                 }
             }
@@ -135,6 +136,7 @@ impl NabyTune {
                     let _ = this.update(cx, |app, _| {
                         app.listen_flush();
                         app.retry_listens(true);
+                        app.install_on_exit();
                     });
                     crate::writer::disk().flush();
                     cx.quit();

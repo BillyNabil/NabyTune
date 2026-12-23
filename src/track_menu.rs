@@ -9,7 +9,7 @@ use gpui::{deferred, div, prelude::*, px, rgb, rgba, AnyElement, Context, FontWe
 use crate::appearance::accent;
 use crate::i18n::{t, tf};
 use crate::youtube::Rating;
-use crate::{library, NabyTune, PlaylistMenu, Track, GLASS, ICONS, SECONDARY, STROKE, SUBTLE, TERTIARY};
+use crate::{library, NabyTune, PlaylistMenu, Track, GLASS, icon_font, SECONDARY, STROKE, SUBTLE, TERTIARY};
 
 pub(crate) struct TrackMenu {
     pub track: Track,
@@ -308,7 +308,7 @@ impl NabyTune {
                 .child(
                     div()
                         .w(px(16.0))
-                        .font_family(ICONS)
+                        .font_family(icon_font())
                         .text_size(crate::controls::text(13.0))
                         .text_color(rgba(SECONDARY))
                         .child(glyph),

@@ -8,7 +8,7 @@ use gpui::{div, prelude::*, px, rgba, Context, FontWeight, PathPromptOptions, Sh
 
 use crate::i18n::{songs, t, tf};
 use crate::local_files::{self, LocalTrack};
-use crate::{ambient, settings, Art, NabyTune, Source, Track, ICONS, SECONDARY, STROKE, SUBTLE, SUBTLE_STRONG, TERTIARY};
+use crate::{ambient, settings, Art, NabyTune, Source, Track, icon_font, SECONDARY, STROKE, SUBTLE, SUBTLE_STRONG, TERTIARY};
 
 /// Rows shown before "Show all".
 const SHOWN: usize = 30;
@@ -161,7 +161,7 @@ impl NabyTune {
                 .border_1()
                 .border_color(rgba(STROKE))
                 .hover(|s| s.bg(rgba(0xffffff26)))
-                .child(div().font_family(ICONS).text_size(crate::controls::text(11.0)).child(glyph))
+                .child(div().font_family(icon_font()).text_size(crate::controls::text(11.0)).child(glyph))
                 .child(label)
         };
         let mut folders = div().flex().flex_wrap().gap_2();
@@ -169,7 +169,7 @@ impl NabyTune {
             let name = folder.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| folder.display().to_string());
             folders = folders.child(
                 pill(("local-folder", i), "\u{E8B7}", name.into())
-                    .child(div().font_family(ICONS).text_size(px(9.0)).text_color(rgba(TERTIARY)).child("\u{E8BB}"))
+                    .child(div().font_family(icon_font()).text_size(px(9.0)).text_color(rgba(TERTIARY)).child("\u{E8BB}"))
                     .on_click(cx.listener(move |this, _, _, cx| this.remove_local_folder(i, cx))),
             );
         }

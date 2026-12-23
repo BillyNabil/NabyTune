@@ -15,6 +15,7 @@ pub(crate) struct Playback {
     terminal: bool,
     media_playing: bool,
     restoring: bool,
+    retry_from: Option<Duration>,
     autoplay_revision: u64,
     covers: HashSet<String>,
 }
@@ -37,6 +38,7 @@ impl Playback {
             *resume_at = None;
         }
         self.restoring = resume_at.is_some();
+        self.retry_from = *resume_at;
         self.progress = None;
         self.upcoming = None;
         self.started = false;
@@ -413,6 +415,7 @@ impl NabyTune {
             self.playback_failed(t("Couldn’t load this song. Press Play to retry."), cx);
             return;
         };
+        self.playback.progress = Some(loaded.progress);
         self.length = loaded.length;
         self.track_gain = loaded.volume;
         self.quality = loaded.quality;
@@ -442,6 +445,20 @@ impl NabyTune {
             Some(audio::Fault::Decode) => "playback error decode",
             _ => "playback error load",
         });
+        let fault = self.playback.progress.as_ref().and_then(|p| p.network_fault());
+        let message = match fault {
+            Some(loading::NetworkFault::Denied) => t("YouTube denied this stream. Retry later or open YouTube Music."),
+            Some(loading::NetworkFault::Limited) => t("YouTube is limiting requests. Please retry later."),
+            Some(loading::NetworkFault::Timeout) => t("The music server timed out. Press Play to retry."),
+            Some(loading::NetworkFault::Interrupted) => t("Audio connection interrupted. Press Play to resume."),
+            None => message,
+        };
+        let status = self.audio.status();
+        if status.generation == self.generation && status.error == Some(audio::Fault::Decode) && !status.position.is_zero() {
+            self.playback.retry_from = Some(status.position);
+        } else if status.error == Some(audio::Fault::Seek) {
+            self.playback.retry_from = None;
+        }
         self.playback_error = Some(message.to_owned());
         self.playing = false;
         self.playback.progress = None;
@@ -486,7 +503,9 @@ impl NabyTune {
         }
         if self.playing && !self.playback.started && !status.progress.is_zero() {
             self.playback.started = true;
-            if let Some(p) = self.playback.progress.take() {
+            if let Some(p) = self.playback.progress.as_ref() {
+                // The deadline is only for startup. Retain the per-track diagnostic
+                // channel so an HTTP refusal later in the song is not a generic decoder error.
                 p.report("first-samples");
             }
             if let Some(song) = self.index.and_then(|i| self.queue.get(i)) {
@@ -545,6 +564,10 @@ impl NabyTune {
             return;
         }
         if self.playback.terminal {
+            if self.retryable_error() {
+                self.playback.restoring = false;
+                self.resume_at = self.playback.retry_from.take();
+            }
             self.playing = true;
             self.start(cx);
             return;

@@ -20,7 +20,7 @@ use crate::appearance::{accent, accent_wash, on_accent};
 use crate::i18n::{self, plural, t, tf};
 use crate::stats::{self, ArtistStat, Hidden, Listen, Period, SongStat, Summary};
 use crate::{
-    artwork, brand_mark, local, settings, snapshot, NabyTune, Tab, Track, DISPLAY, ICONS, SECONDARY, STROKE, SUBTLE, SUBTLE_STRONG,
+    artwork, brand_mark, local, settings, snapshot, NabyTune, Tab, Track, display_font, icon_font, SECONDARY, STROKE, SUBTLE, SUBTLE_STRONG,
     TERTIARY,
 };
 
@@ -509,7 +509,7 @@ impl NabyTune {
                 .border_1()
                 .border_color(rgba(STROKE))
                 .bg(rgba(SUBTLE))
-                .font_family(ICONS)
+                .font_family(icon_font())
                 .text_size(crate::controls::text(11.0))
                 .when(enabled, |d| d.cursor_pointer().hover(|s| s.bg(rgba(SUBTLE_STRONG))))
                 .when(!enabled, |d| d.opacity(0.3))
@@ -598,7 +598,7 @@ impl NabyTune {
                     .flex_col()
                     .gap(px(6.0))
                     .child(div().text_size(crate::controls::text(12.0)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(accent())).child(s.label.to_uppercase()))
-                    .child(div().font_family(DISPLAY).text_size(px(30.0)).line_height(px(36.0)).font_weight(FontWeight::BOLD).child(headline(s, self.stats.back)))
+                    .child(div().font_family(display_font()).text_size(px(30.0)).line_height(px(36.0)).font_weight(FontWeight::BOLD).child(headline(s, self.stats.back)))
                     .child(div().text_size(crate::controls::text(14.0)).text_color(rgba(SECONDARY)).child(facts))
                     .when_some(top, |d, song| {
                         d.child(
@@ -634,7 +634,7 @@ impl NabyTune {
             .border_1()
             .border_color(rgba(STROKE))
             .child(brand_mark(40.0))
-            .child(div().font_family(DISPLAY).text_size(px(22.0)).font_weight(FontWeight::SEMIBOLD).child(t("No music here yet")))
+            .child(div().font_family(display_font()).text_size(px(22.0)).font_weight(FontWeight::SEMIBOLD).child(t("No music here yet")))
             .child(div().text_size(crate::controls::text(14.0)).text_color(rgba(SECONDARY)).text_center().child(t("Nothing was played in this stretch. Pick another one above, or see everything at once.")))
             .when(s.period != Period::All, |d| {
                 d.child(div().pt_2().child(pill_button("stats-see-all", "\u{E81C}", t("See all time"), true).on_click(cx.listener(|this, _, _, cx| {
@@ -663,7 +663,7 @@ impl NabyTune {
                 .bg(rgba(SUBTLE_STRONG))
                 .border_1()
                 .border_color(rgba(STROKE))
-                .child(div().font_family(ICONS).text_size(crate::controls::text(14.0)).text_color(rgba(SECONDARY)).child("\u{ED1A}"))
+                .child(div().font_family(icon_font()).text_size(crate::controls::text(14.0)).text_color(rgba(SECONDARY)).child("\u{ED1A}"))
                 .child(div().flex_1().min_w_0().text_size(crate::controls::text(13.0)).child(what))
                 .child(
                     div()
@@ -698,7 +698,7 @@ impl NabyTune {
                         .justify_center()
                         .rounded_full()
                         .cursor_pointer()
-                        .font_family(ICONS)
+                        .font_family(icon_font())
                         .text_size(crate::controls::text(10.0))
                         .text_color(rgba(SECONDARY))
                         .hover(|s| s.bg(rgba(SUBTLE_STRONG)))
@@ -992,7 +992,7 @@ impl NabyTune {
                 .flex()
                 .items_center()
                 .gap_4()
-                .child(div().w(px(20.0)).flex_none().font_family(ICONS).text_size(crate::controls::text(16.0)).text_color(rgba(SECONDARY)).child(glyph))
+                .child(div().w(px(20.0)).flex_none().font_family(icon_font()).text_size(crate::controls::text(16.0)).text_color(rgba(SECONDARY)).child(glyph))
                 .child(
                     div()
                         .flex_1()
@@ -1037,7 +1037,7 @@ impl NabyTune {
                         .items_center()
                         .gap_3()
                         .rounded(px(8.0))
-                        .child(div().font_family(ICONS).text_size(crate::controls::text(13.0)).text_color(rgba(TERTIARY)).child(if song { "\u{E8D6}" } else { "\u{E77B}" }))
+                        .child(div().font_family(icon_font()).text_size(crate::controls::text(13.0)).text_color(rgba(TERTIARY)).child(if song { "\u{E8D6}" } else { "\u{E77B}" }))
                         .child(div().flex_1().min_w_0().truncate().text_size(crate::controls::text(13.0)).child(name))
                         .child(div().flex_none().text_size(crate::controls::text(12.0)).text_color(rgba(TERTIARY)).child(if song { t("Song") } else { t("Artist") }))
                         .child(pill_button(("stats-unhide", n), "\u{E890}", t("Show again"), false).on_click(cx.listener(move |this, _, _, cx| {
@@ -1091,7 +1091,7 @@ impl NabyTune {
                                 .flex()
                                 .items_center()
                                 .gap_3()
-                                .child(div().font_family(ICONS).text_size(px(18.0)).text_color(rgb(0xff99a4)).child("\u{E7BA}"))
+                                .child(div().font_family(icon_font()).text_size(px(18.0)).text_color(rgb(0xff99a4)).child("\u{E7BA}"))
                                 .child(
                                     div()
                                         .flex()
@@ -1179,7 +1179,7 @@ fn pill_button(id: impl Into<gpui::ElementId>, glyph: &'static str, label: impl 
                 d.bg(rgba(SUBTLE_STRONG)).border_1().border_color(rgba(STROKE)).hover(|s| s.bg(rgba(0xffff_ff26)))
             }
         })
-        .child(div().font_family(ICONS).text_size(crate::controls::text(12.0)).child(glyph))
+        .child(div().font_family(icon_font()).text_size(crate::controls::text(12.0)).child(glyph))
         .child(label.into())
 }
 
@@ -1199,7 +1199,7 @@ fn danger_button(id: &'static str, label: SharedString) -> gpui::Stateful<gpui::
         .bg(rgb(0xc42b1c))
         .text_color(rgb(0xffffff))
         .hover(|s| s.bg(rgb(0xd83b2c)))
-        .child(div().font_family(ICONS).text_size(crate::controls::text(12.0)).child("\u{E74D}"))
+        .child(div().font_family(icon_font()).text_size(crate::controls::text(12.0)).child("\u{E74D}"))
         .child(label)
 }
 
@@ -1221,7 +1221,7 @@ fn hide_button(id: impl Into<gpui::ElementId>, group: SharedString) -> gpui::Sta
         .opacity(0.0)
         .group_hover(group, |s| s.opacity(1.0))
         .hover(|s| s.bg(rgba(0xffff_ff26)).text_color(rgb(0xffffff)))
-        .child(div().font_family(ICONS).text_size(crate::controls::text(11.0)).child("\u{ED1A}"))
+        .child(div().font_family(icon_font()).text_size(crate::controls::text(11.0)).child("\u{ED1A}"))
         .child(t("Hide"))
         .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
 }
@@ -1252,7 +1252,7 @@ fn welcome() -> gpui::Div {
         .border_1()
         .border_color(rgba(STROKE))
         .child(brand_mark(48.0))
-        .child(div().font_family(DISPLAY).text_size(px(24.0)).font_weight(FontWeight::SEMIBOLD).child(t("Your stats start here")))
+        .child(div().font_family(display_font()).text_size(px(24.0)).font_weight(FontWeight::SEMIBOLD).child(t("Your stats start here")))
         .child(
             div()
                 .max_w(px(520.0))
@@ -1358,10 +1358,10 @@ fn numbers(s: &Summary) -> gpui::Div {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(div().font_family(ICONS).text_size(crate::controls::text(14.0)).text_color(rgb(accent())).child(glyph))
+                    .child(div().font_family(icon_font()).text_size(crate::controls::text(14.0)).text_color(rgb(accent())).child(glyph))
                     .child(div().text_size(crate::controls::text(13.0)).text_color(rgba(SECONDARY)).child(t(label))),
             )
-            .child(div().font_family(DISPLAY).text_size(px(32.0)).line_height(px(38.0)).font_weight(FontWeight::BOLD).child(value))
+            .child(div().font_family(display_font()).text_size(px(32.0)).line_height(px(38.0)).font_weight(FontWeight::BOLD).child(value))
             .when_some(note, |d, n| d.child(div().text_size(crate::controls::text(12.0)).text_color(rgba(TERTIARY)).child(n)))
     };
     let busiest = s.busiest_day.as_ref().map(|b| tf("Most on {} ({} min)", &[&b.date.label(), &b.minutes]));

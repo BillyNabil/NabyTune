@@ -15,6 +15,7 @@ mod appearance;
 mod audio;
 mod blend;
 mod decoder;
+mod delivery;
 mod desktop_lyrics;
 mod floating_window;
 mod fluid;
@@ -87,9 +88,8 @@ use chrome::{action, artwork, brand_mark, clock_seconds, icon, short_error, volu
 use search_box::{Dismissed, SearchBox, Submitted};
 
 // ---- NabyTune's desktop tokens (web/app/src/styles/desktop.css, dark) ---------------------
-pub const ICONS: &str = "Segoe Fluent Icons";
-const TEXT: &str = "Segoe UI Variable Text";
-const DISPLAY: &str = "Segoe UI Variable Display";
+mod fonts;
+use fonts::{display_font, icon_font, text_font};
 /// The page's layer over the backdrop: rgb(58 58 58 / 0.3).
 const LAYER: u32 = 0x3a3a_3a4d;
 /// Hairlines: white at 6%.
@@ -498,6 +498,7 @@ fn fetch_in_budget(youtube: &Arc<youtube::YouTube>, request: &LoadRequest) -> an
             decoder::AudioSource::open(Box::new(file))
         }).map_err(anyhow::Error::msg)?;
         return Ok(Loaded {
+            progress: request.progress.clone(),
             length: input.duration.unwrap_or_else(|| length(request.seconds)),
             quality: tf("{} · on this PC", &[&input.quality]).into(),
             input,
@@ -519,6 +520,7 @@ fn fetch_in_budget(youtube: &Arc<youtube::YouTube>, request: &LoadRequest) -> an
             request.progress.at(loading::DECODE);
             let input = audio::Input::prepare(request.cancel.clone(), move || decoder::AudioSource::new(bytes.clone())).map_err(anyhow::Error::msg)?;
             Ok(Some(Loaded {
+                progress: request.progress.clone(),
                 length: input.duration.unwrap_or_else(|| length(hit.duration.or(request.seconds))),
                 quality: input.quality.clone().into(),
                 input,
@@ -534,6 +536,19 @@ fn fetch_in_budget(youtube: &Arc<youtube::YouTube>, request: &LoadRequest) -> an
     request.progress.at(loading::SOURCE);
     let (stream, alternate) = match youtube.resolve(&request.video_id) {
         Ok(stream) => (stream, false),
+        Err(e) if !cancelled() && e.is::<reqwest::Error>() => {
+            // Searching for another upload cannot fix an API timeout or rate limit.
+            if let Some(http) = e.downcast_ref::<reqwest::Error>() {
+                let issue = match http.status().map(|s| s.as_u16()) {
+                    Some(401 | 403) => loading::NetworkFault::Denied,
+                    Some(429) => loading::NetworkFault::Limited,
+                    _ if http.is_timeout() => loading::NetworkFault::Timeout,
+                    _ => loading::NetworkFault::Interrupted,
+                };
+                request.progress.set_network_fault(Some(issue));
+            }
+            return Err(e);
+        }
         Err(e) if !cancelled() => match stand_in(youtube, request) {
             Some(stream) => (stream, true),
             None => return Err(e),
@@ -551,6 +566,7 @@ fn fetch_in_budget(youtube: &Arc<youtube::YouTube>, request: &LoadRequest) -> an
     let id = stream.video_id.clone();
     let first = std::sync::Mutex::new(Some(stream));
     let provider = youtube.clone();
+    let progress = request.progress.clone();
     let input = audio::Input::prepare(cancel.clone(), move || {
         use std::sync::atomic::Ordering;
         if cancel.load(Ordering::Acquire) {
@@ -561,9 +577,9 @@ fn fetch_in_budget(youtube: &Arc<youtube::YouTube>, request: &LoadRequest) -> an
             Some(stream) => stream,
             None => provider.resolve(&id).map_err(|_| "could not renew audio stream")?,
         };
-        streaming::open(&http, &stream, &cancel)
+        streaming::open(&http, &stream, &cancel, &provider, &progress)
     }).map_err(anyhow::Error::msg)?;
-    Ok(Loaded { length: input.duration.unwrap_or(length), input, volume, quality: quality.into(), lossless_from: None })
+    Ok(Loaded { progress: request.progress.clone(), length: input.duration.unwrap_or(length), input, volume, quality: quality.into(), lossless_from: None })
 }
 
 // Substrings such as "One" in "Someone" or "The" in another band's
@@ -619,6 +635,7 @@ struct LoadRequest {
 
 /// A track ready to hand to the engine.
 struct Loaded {
+    progress: Arc<loading::Progress>,
     input: audio::Input,
     length: Duration,
     volume: f32,
@@ -1656,7 +1673,7 @@ impl Render for NabyTune {
             .relative()
             .flex()
             .flex_col()
-            .font_family(TEXT)
+            .font_family(text_font())
             .text_color(rgb(0xffffff))
             .child(backdrop)
             .children(titlebar)
@@ -1795,6 +1812,7 @@ fn run() -> anyhow::Result<()> {
     let seeds = load_seeds();
 
     gpui_platform::application().run(move |cx: &mut App| {
+        fonts::initialize(&cx.text_system().all_font_names());
         search_box::bind_keys(cx);
         cx.bind_keys([
             KeyBinding::new("tab", NextControl, Some("NabyTune")),

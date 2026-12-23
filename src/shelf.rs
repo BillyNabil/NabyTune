@@ -12,7 +12,7 @@ use gpui::{
     ScrollWheelEvent, SharedString, Window,
 };
 
-use crate::{NabyTune, ICONS, SECONDARY, TERTIARY};
+use crate::{NabyTune, icon_font, SECONDARY, TERTIARY};
 
 /// How fast a row closes on where it's going (per second; higher is snappier).
 const GLIDE: f32 = 14.0;
@@ -98,7 +98,7 @@ impl NabyTune {
                 .items_center()
                 .justify_center()
                 .rounded_full()
-                .font_family(ICONS)
+                .font_family(icon_font())
                 .text_size(px(12.0))
                 .bg(rgba(0xffff_ff0f))
                 .text_color(rgba(if live { SECONDARY } else { TERTIARY }))

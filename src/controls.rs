@@ -21,7 +21,7 @@ impl Render for Hint {
             .rounded_md()
             .bg(rgb(0x25252b))
             .text_color(rgb(0xffffff))
-            .font_family(TEXT)
+            .font_family(text_font())
             .text_size(text(13.0))
             .border_1()
             .border_color(rgba(STROKE))

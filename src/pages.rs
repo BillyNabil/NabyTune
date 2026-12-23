@@ -7,7 +7,7 @@ use gpui::{div, prelude::*, px, rgb, rgba, AnyElement, Context, FontWeight, Shar
 use crate::appearance::{accent, on_accent};
 use crate::i18n::{songs, t, tf};
 use crate::youtube::{self, ArtistPage, Card, Header};
-use crate::{artwork, card_key, NabyTune, Source, Tab, Track, CARD_FETCH, CARD_KEEP, DISPLAY, ICONS, SECONDARY, STROKE, SUBTLE_STRONG, TERTIARY};
+use crate::{artwork, card_key, NabyTune, Source, Tab, Track, CARD_FETCH, CARD_KEEP, display_font, icon_font, SECONDARY, STROKE, SUBTLE_STRONG, TERTIARY};
 
 /// An artist's page, as it loads.
 pub(crate) struct ArtistView {
@@ -263,7 +263,7 @@ impl NabyTune {
             .justify_center()
             .rounded_full()
             .cursor_pointer()
-            .font_family(ICONS)
+            .font_family(icon_font())
             .text_size(crate::controls::text(12.0))
             .text_color(rgba(SECONDARY))
             .bg(rgba(SUBTLE_STRONG))
@@ -296,7 +296,7 @@ impl NabyTune {
                         d.bg(rgba(SUBTLE_STRONG)).border_1().border_color(rgba(STROKE)).hover(|s| s.bg(rgba(0xffffff26)))
                     }
                 })
-                .child(div().font_family(ICONS).text_size(crate::controls::text(12.0)).child(glyph))
+                .child(div().font_family(icon_font()).text_size(crate::controls::text(12.0)).child(glyph))
                 .child(label)
         };
         div()
@@ -355,7 +355,7 @@ impl NabyTune {
                         .flex_col()
                         .gap_2()
                         .child(div().text_size(crate::controls::text(12.0)).font_weight(FontWeight::SEMIBOLD).text_color(rgba(TERTIARY)).child(t("ARTIST")))
-                        .child(div().font_family(DISPLAY).text_size(px(40.0)).font_weight(FontWeight::BOLD).child(view.name.clone()))
+                        .child(div().font_family(display_font()).text_size(px(40.0)).font_weight(FontWeight::BOLD).child(view.name.clone()))
                         .child(div().text_size(crate::controls::text(13.0)).text_color(rgba(SECONDARY)).child(subtitle))
                         .when(!view.songs.is_empty(), |d| {
                             let radio = view.page.as_ref().and_then(|p| p.radio.clone());
@@ -377,7 +377,7 @@ impl NabyTune {
                                         .border_1()
                                         .border_color(rgba(STROKE))
                                         .hover(|s| s.bg(rgba(0xffffff26)))
-                                        .child(div().font_family(ICONS).text_size(crate::controls::text(12.0)).child("\u{EC05}"))
+                                        .child(div().font_family(icon_font()).text_size(crate::controls::text(12.0)).child("\u{EC05}"))
                                         .child(t("Radio"))
                                         .on_click(cx.listener(move |this, _, _, cx| this.start_artist_radio(playlist.clone(), name.clone(), cx))),
                                 )
@@ -460,7 +460,7 @@ impl NabyTune {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .font_family(ICONS)
+                        .font_family(icon_font())
                         .text_size(px(56.0))
                         .text_color(rgb(on_accent()))
                         .child(crate::track_menu::HEART_FILLED)
@@ -475,7 +475,7 @@ impl NabyTune {
                         .flex_col()
                         .gap_2()
                         .child(div().text_size(crate::controls::text(12.0)).font_weight(FontWeight::SEMIBOLD).text_color(rgba(TERTIARY)).child(kind))
-                        .child(div().font_family(DISPLAY).text_size(px(34.0)).line_height(px(40.0)).font_weight(FontWeight::BOLD).child(title))
+                        .child(div().font_family(display_font()).text_size(px(34.0)).line_height(px(40.0)).font_weight(FontWeight::BOLD).child(title))
                         .when(!byline.is_empty(), |d| d.child(div().text_size(crate::controls::text(14.0)).font_weight(FontWeight::SEMIBOLD).child(byline)))
                         .child(div().text_size(crate::controls::text(13.0)).text_color(rgba(SECONDARY)).child(status.unwrap_or(summary)))
                         .when(count > 0, |d| d.child(

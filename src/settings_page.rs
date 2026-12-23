@@ -9,7 +9,7 @@ use gpui_ce_motion::MotionState;
 
 use crate::appearance::{self, accent, on_accent, Material, PRESETS};
 use crate::i18n::{self, plural, t, tf};
-use crate::{eq, settings, Look, NabyTune, Sleep, ICONS, SECONDARY, STROKE, SUBTLE, SUBTLE_STRONG, TERTIARY};
+use crate::{eq, settings, Look, NabyTune, Sleep, icon_font, SECONDARY, STROKE, SUBTLE, SUBTLE_STRONG, TERTIARY};
 
 /// Settings' two colour strips: which way along the colour wheel, and how light.
 #[derive(Clone, Copy)]
@@ -59,7 +59,7 @@ fn link_button(id: &'static str, label: &'static str, url: &'static str, cx: &mu
         .border_color(rgba(STROKE))
         .bg(rgba(SUBTLE_STRONG))
         .hover(|s| s.bg(rgba(0xffffff26)))
-        .child(div().font_family(ICONS).text_size(crate::controls::text(12.0)).child("\u{E8A7}"))
+        .child(div().font_family(icon_font()).text_size(crate::controls::text(12.0)).child("\u{E8A7}"))
         .child(t(label))
         .on_click(cx.listener(move |_, _, _, cx| cx.open_url(url)))
 }
@@ -85,7 +85,7 @@ pub(crate) fn support_buttons(cx: &mut Context<NabyTune>) -> gpui::Div {
                     d.bg(rgba(SUBTLE_STRONG)).border_1().border_color(rgba(STROKE)).hover(|s| s.bg(rgba(0xffffff26)))
                 }
             })
-            .child(div().font_family(ICONS).text_size(crate::controls::text(12.0)).child("\u{E8A7}"))
+            .child(div().font_family(icon_font()).text_size(crate::controls::text(12.0)).child("\u{E8A7}"))
             .child(label)
             .on_click(cx.listener(move |_, _, _, cx| cx.open_url(url)))
     };
@@ -223,7 +223,7 @@ impl NabyTune {
             sections.push(self.shortcuts_section());
             sections.push(self.support_section(cx));
         }
-        if show(11, &["About","Version","Check for updates"]) { sections.push(self.about_section(cx)); }
+        if show(11, &["About","Version","Check for updates","Automatic updates"]) { sections.push(self.about_section(cx)); }
         if self.settings_motion.len() < sections.len() {
             self.settings_motion.resize_with(sections.len(), MotionState::default);
         }
@@ -273,6 +273,7 @@ impl NabyTune {
                         app.retry_lyrics(cx);
                     }
                 }
+                "auto_update" if !on => app.download_update(true, cx),
                 "reduce_motion" => app.reduced_motion = !on,
                 "high_contrast" => app.high_contrast = !on,
                 "home_picks" if !on => app.recommend(false, cx),
@@ -443,7 +444,7 @@ impl NabyTune {
                 gpui::linear_color_stop(rgba(appearance::accent_wash(0x2a)), 0.0),
                 gpui::linear_color_stop(rgba(0xffff_ff08), 1.0),
             ))
-            .child(div().font_family(ICONS).text_size(px(26.0)).text_color(rgb(accent())).child("\u{EB51}"))
+            .child(div().font_family(icon_font()).text_size(px(26.0)).text_color(rgb(accent())).child("\u{EB51}"))
             .child(
                 div()
                     .flex_1()
@@ -639,7 +640,7 @@ impl NabyTune {
                     .flex()
                     .items_center()
                     .gap_4()
-                    .child(div().font_family(ICONS).text_size(crate::controls::text(16.0)).text_color(if found.is_some() { rgb(accent()) } else { rgba(TERTIARY) }).child("\u{E8D6}"))
+                    .child(div().font_family(icon_font()).text_size(crate::controls::text(16.0)).text_color(if found.is_some() { rgb(accent()) } else { rgba(TERTIARY) }).child("\u{E8D6}"))
                     .child(
                         div()
                             .flex_1()
@@ -659,7 +660,7 @@ impl NabyTune {
                             .justify_center()
                             .rounded(px(6.0))
                             .cursor_pointer()
-                            .font_family(ICONS)
+                            .font_family(icon_font())
                             .text_size(crate::controls::text(11.0))
                             .text_color(rgba(SECONDARY))
                             .hover(|s| s.bg(rgba(SUBTLE_STRONG)).text_color(rgb(0xffffff)))
@@ -735,7 +736,7 @@ impl NabyTune {
                     .border_2()
                     .border_color(if on { rgb(0xffffff) } else { rgba(0x0000_0000) })
                     .hover(|s| s.border_color(rgba(0xffffff80)))
-                    .when(key == "system", |d| d.child(div().font_family(ICONS).text_size(crate::controls::text(11.0)).text_color(rgba(0x000000aa)).child("\u{E7F4}")))
+                    .when(key == "system", |d| d.child(div().font_family(icon_font()).text_size(crate::controls::text(11.0)).text_color(rgba(0x000000aa)).child("\u{E7F4}")))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.pick_accent(&key);
                         cx.notify();
@@ -1342,7 +1343,7 @@ impl NabyTune {
                         .border_color(rgba(STROKE))
                         .bg(rgba(SUBTLE_STRONG))
                         .hover(|s| s.bg(rgba(0xffffff26)))
-                        .child(div().font_family(ICONS).text_size(crate::controls::text(12.0)).child("\u{E8A7}"))
+                        .child(div().font_family(icon_font()).text_size(crate::controls::text(12.0)).child("\u{E8A7}"))
                         .child(t("Open"))
                         .on_click(cx.listener(|this, _, _, cx| this.open_mini_player(cx))),
                 ),
@@ -1468,6 +1469,11 @@ impl NabyTune {
                     div().text_size(crate::controls::text(12.0)).text_color(rgba(TERTIARY)).child(t("YouTube Music, your way")),
                 ),
                 row("Updates", update_hint, update_control),
+                if crate::updates::can_install() {
+                    self.preference("auto_update", "Automatic updates", "Download verified updates in the background and install when you quit", true, cx)
+                } else {
+                    row("Automatic updates", t("Only available for installations from the official setup"), div())
+                },
                 // GPL v3 asks for these to show in the app: where it comes from, the licence,
                 // no warranty, and where the source is.
                 row(
@@ -1497,7 +1503,7 @@ impl NabyTune {
                         .border_color(rgba(STROKE))
                         .bg(rgba(SUBTLE_STRONG))
                         .hover(|s| s.bg(rgba(0xffffff26)))
-                        .child(div().font_family(ICONS).text_size(crate::controls::text(12.0)).child("\u{E838}"))
+                        .child(div().font_family(icon_font()).text_size(crate::controls::text(12.0)).child("\u{E838}"))
                         .child(t("Open folder"))
                         .on_click(cx.listener(move |_, _, _, _| {
                             if let Some(folder) = &folder {
