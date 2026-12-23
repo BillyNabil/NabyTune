@@ -41,7 +41,7 @@ Serve only `dist/`. In Vercel, select the directory that contains this README as
 - `src/catalog.js` is the track list. `src/stream.js` keeps one visible YouTube iframe mounted as it moves between sections. `src/music.js` coordinates playback, seek, the queue, the highlighted text and the desktop widgets.
 - `src/lyrics.js` fetches line timings from LRCLIB. `src/reading-data.js` supplies a small token dictionary and segmentation hints. Original text stays available if a reading is missing. The lyric fill interpolates within each line. Kaiju includes an offset for the official video's intro.
 - `src/chapters.js` handles the feature controls, Windows screenshots and gallery. `src/equalizer.js` handles the five Web Audio filters and live meter.
-- `build.mjs` renders the HTML, inlines SVG controls, bundles scripts and CSS with esbuild and copies the media. When updating a Windows release, update the links and version in the build and template together.
+- `build.mjs` renders the HTML, inlines SVG controls, bundles scripts and CSS with esbuild and copies the media. Set the Windows release version once in `build.mjs`. Both download links, the release notes and the page metadata use it.
 
 ## Media and privacy
 

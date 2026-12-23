@@ -57,6 +57,9 @@ for(const src of [html,css,await text('dist/app.js'),await text('dist/instrument
 }
 const meta=JSON.parse(html.match(/<script type="application\/ld\+json">([^<]+)<\/script>/)[1]);
 assert.equal(meta.name,'NabyTune');
+assert.equal(meta.downloadUrl,'https://github.com/BillyNabil/NabyTune/releases/tag/v'+meta.softwareVersion);
+assert.ok(html.includes('href="'+meta.downloadUrl+'"'));
+assert.ok(html.includes('class="version">v'+meta.softwareVersion+' '));
 assert.ok(html.includes('download/v'+meta.softwareVersion+'/NabyTune-Setup.exe'));
 assert.ok(html.includes('download/v'+meta.softwareVersion+'/NabyTune-portable.zip'));
 assert.equal(clock(128.8),'2:08');assert.equal(clock(0),'0:00');

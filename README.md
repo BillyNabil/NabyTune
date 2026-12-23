@@ -145,16 +145,21 @@ on top songs and artists to leave specific items off a shared card.
 **No installer?** Download **`NabyTune-portable.zip`** from the same release instead, extract it
 anywhere (keep the files together), and open `NabyTune.exe`.
 
+### Updates
+
+**Coming from 0.4.1?** Open **Settings › About › Check for updates** and choose
+**Update to 0.4.2**, or run the new installer over your current installation.
+
+Starting with 0.4.2, the installed app checks for new releases daily, downloads and verifies
+the installer in the background, and applies it when you quit the app completely. You can
+restart to update sooner or turn off **Automatic updates** in **Settings › About**.
+If you use the portable version, quit NabyTune and extract the new ZIP to update manually.
+
 > [!NOTE]
-> NabyTune isn't code-signed yet, so Windows and your browser don't recognise it at first and may hold it back:
->
-> - **Edge**: the download shows as blocked. Click **…** next to it, then **Keep**, then **Show more › Keep anyway**.
-> - **Chrome**: open the downloads list (**Ctrl + J**) and choose **Keep** (or **Download suspicious file**).
-> - **Windows SmartScreen** ("Windows protected your PC"): choose **More info › Run anyway**.
-> - **Microsoft Defender** removing the file: that's a false alarm on a new, unsigned app. Restore it from
->   **Windows Security › Virus & threat protection › Protection history**, or use the portable zip.
->
-> You can check the download is the real one: its SHA-256 is listed on the release page (`NabyTune-Setup.exe.sha256`).
+> NabyTune is not code-signed yet. Windows or your browser may show a warning.
+> Download from the [official releases](https://github.com/BillyNabil/NabyTune/releases)
+> and compare the SHA-256 of your download with the matching entry in `SHA256SUMS.txt`.
+> If the hashes differ, do not run the file.
 
 ### Keyboard shortcuts
 

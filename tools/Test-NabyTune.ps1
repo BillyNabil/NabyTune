@@ -46,7 +46,7 @@ try {
         [Environment]::SetEnvironmentVariable($key,$qa,'Process')
     }
     $env:NABYTUNE_PROTO_MUTE = '1'
-    # Preview builds run the full application tests in the parallel Windows checks workflow.
+    # CI pushes run the full application tests in the parallel Windows checks workflow.
     if (!$InstallerOnly) {
         Invoke-NabyCargo @('check','--locked','--all-targets')
         Invoke-NabyCargo @('test','--locked','--lib','--bins','--tests','--','--test-threads=1')

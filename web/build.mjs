@@ -12,13 +12,17 @@ await Promise.all([
 await writeFile('dist/site.css',(await read('dist/site.css')).replaceAll('../assets/','assets/'));
 const domain=process.env.VERCEL_PROJECT_PRODUCTION_URL;
 const origin=domain&&/^[a-z0-9.-]+$/i.test(domain)?'https://'+domain+'/':'';
+const source='https://github.com/BillyNabil/NabyTune';
+const version='0.4.2';
+const notes=source+'/releases/tag/v'+version;
+const download=source+'/releases/download/v'+version+'/';
 const product={
   '@context':'https://schema.org','@type':'SoftwareApplication',
   name:'NabyTune',operatingSystem:'Windows 11',applicationCategory:'MultimediaApplication',
-  softwareVersion:'0.4.1',isAccessibleForFree:true,
+  softwareVersion:version,isAccessibleForFree:true,
   offers:{'@type':'Offer',price:'0',priceCurrency:'USD'},
   ...(origin?{url:origin,image:origin+'assets/film/poster.jpg'}:{}),
-  downloadUrl:'https://github.com/BillyNabil/NabyTune/releases/tag/v0.4.1',
+  downloadUrl:notes,
   author:{'@type':'Person',name:'BillyNabil',url:'https://github.com/BillyNabil'}
 };
 const inserts={
@@ -30,9 +34,9 @@ const inserts={
   views:appViews.map(([file,name],i)=>'<button type="button" data-view="'+i+'" aria-pressed="'+(!i)+'">'+name+'</button>').join(''),
   controls:'<div class="transport"><button type="button" data-skip="-1" aria-label="Previous track">'+icons.prev+'</button><button type="button" data-play aria-label="Play">'+icons.play+'</button><button type="button" data-skip="1" aria-label="Next track">'+icons.next+'</button></div>',
   clock:'<span class="elapsed" data-elapsed>0:00</span><input type="range" min="0" max="1000" step="1" value="0" aria-label="Seek in track" class="seek"><span class="duration" data-duration>3:56</span>',
-  installer:'https://github.com/BillyNabil/NabyTune/releases/download/v0.4.1/NabyTune-Setup.exe',
-  portable:'https://github.com/BillyNabil/NabyTune/releases/download/v0.4.1/NabyTune-portable.zip',
-  source:'https://github.com/BillyNabil/NabyTune',
+  installer:download+'NabyTune-Setup.exe',
+  portable:download+'NabyTune-portable.zip',
+  source,version,notes,
 };
 const html=(await read('src/index.html')).replace(/\{\{(\w+)\}\}/g,(_,key)=>{
   if (key in inserts) return inserts[key];
