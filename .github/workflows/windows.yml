@@ -28,7 +28,7 @@ jobs:
       - name: Check formatting of new modules
         run: >-
           rustfmt --edition 2021 --config max_width=140,skip_children=true --check
-          src/delivery.rs src/fonts.rs src/loading.rs
+          src/delivery.rs src/fonts.rs src/loading.rs src/readahead.rs
           src/controls.rs src/discovery.rs src/lyric_tools.rs src/queue.rs
           src/search.rs src/snapshot.rs src/streaming.rs src/wrapped.rs
           src/lyric_layout.rs src/lyric_match.rs src/lyric_sync.rs src/wrapped_edition.rs

@@ -19,6 +19,17 @@ impl<'a> VideoId<'a> {
     pub fn get(self) -> &'a str { self.0 }
 }
 
+/// A playback decision is distinct from a server timeout or a damaged file.
+#[derive(Debug)]
+pub struct PlaybackDenied;
+
+impl std::fmt::Display for PlaybackDenied {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("YouTube did not grant playback for this track")
+    }
+}
+impl std::error::Error for PlaybackDenied {}
+
 fn require_id(id: &str) -> Result<()> {
     anyhow::ensure!(VideoId::parse(id).is_some(), "This song has no YouTube Music ID");
     Ok(())
@@ -677,7 +688,8 @@ impl YouTube {
             match self.resolve_as(client, video_id, &visitor) {
                 Ok(stream) => return Ok(stream),
                 Err(e) => {
-                    crate::audio::log(format!("resolve {video_id} as {}: {e:#}", client.name));
+                    let code = e.downcast_ref::<reqwest::Error>().and_then(|e| e.status()).map(|s| s.as_u16());
+                    crate::audio::log(format!("player lookup failed status={code:?} denied={}", e.is::<PlaybackDenied>()));
                     failed.push(e);
                 }
             }
@@ -706,8 +718,10 @@ impl YouTube {
 
         let status = player["playabilityStatus"]["status"].as_str().unwrap_or("?");
         if status != "OK" {
-            let reason = player["playabilityStatus"]["reason"].as_str().unwrap_or("");
-            bail!("YouTube: {status} {reason}");
+            if matches!(status, "LOGIN_REQUIRED" | "AGE_CHECK_REQUIRED" | "CONTENT_CHECK_REQUIRED" | "UNPLAYABLE" | "RESTRICTED") {
+                return Err(PlaybackDenied.into());
+            }
+            bail!("YouTube player unavailable: {status}");
         }
         let formats = player["streamingData"]["adaptiveFormats"].as_array().context("no adaptiveFormats")?;
         let format = [140, 139]

@@ -28,6 +28,7 @@ pub enum NetworkFault {
 #[derive(Debug)]
 pub struct Progress {
     network: std::sync::Mutex<Option<NetworkFault>>,
+    standby: AtomicBool,
     since: Instant,
     stage: AtomicU8,
     stopped: Arc<AtomicBool>,
@@ -36,6 +37,7 @@ impl Progress {
     pub fn new(stopped: Arc<AtomicBool>) -> Self {
         Self {
             network: std::sync::Mutex::default(),
+            standby: AtomicBool::new(false),
             since: Instant::now(),
             stage: AtomicU8::new(SOURCE),
             stopped,
@@ -46,6 +48,16 @@ impl Progress {
     }
     pub fn network_fault(&self) -> Option<NetworkFault> {
         *self.network.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    pub fn set_standby(&self, value: bool) {
+        self.standby.store(value, Ordering::Release);
+    }
+    pub fn standby(&self) -> bool {
+        self.standby.load(Ordering::Acquire)
+    }
+    /// The initial load has a deadline. An active stream can play for hours.
+    pub fn aborted(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
     }
     pub fn expired(&self) -> bool {
         self.since.elapsed() >= MAX_WAIT

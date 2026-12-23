@@ -555,6 +555,11 @@ impl NabyTune {
                             Some((text, color)) => div().flex().items_center().gap_2().min_w_0().text_size(crate::controls::text(12.0))
                                 .text_color(rgba(*color))
                                 .child(div().min_w_0().truncate().child(text.clone()))
+                                .when_some(self.official_playback(), |d, url| d.child(
+                                    crate::controls::control(div().id("open-official-track"), t("Open in YouTube Music"))
+                                        .flex_none().cursor_pointer().underline().child("YT Music")
+                                        .on_click(move |_, _, cx| cx.open_url(&url))
+                                ))
                                 .when(self.retryable_error(), |d| d.child(crate::controls::control(div().id("retry-track"), t("Try again"))
                                     .flex_none().cursor_pointer().underline().child(t("Try again"))
                                     .on_click(cx.listener(|app, _, _, cx| {

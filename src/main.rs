@@ -16,6 +16,7 @@ mod audio;
 mod blend;
 mod decoder;
 mod delivery;
+mod readahead;
 mod desktop_lyrics;
 mod floating_window;
 mod fluid;
@@ -536,6 +537,10 @@ fn fetch_in_budget(youtube: &Arc<youtube::YouTube>, request: &LoadRequest) -> an
     request.progress.at(loading::SOURCE);
     let (stream, alternate) = match youtube.resolve(&request.video_id) {
         Ok(stream) => (stream, false),
+        Err(e) if e.is::<youtube::PlaybackDenied>() => {
+            request.progress.set_network_fault(Some(loading::NetworkFault::Denied));
+            return Err(e);
+        }
         Err(e) if !cancelled() && e.is::<reqwest::Error>() => {
             // Searching for another upload cannot fix an API timeout or rate limit.
             if let Some(http) = e.downcast_ref::<reqwest::Error>() {
@@ -575,7 +580,16 @@ fn fetch_in_budget(youtube: &Arc<youtube::YouTube>, request: &LoadRequest) -> an
         let original = first.lock().unwrap_or_else(|e| e.into_inner()).take();
         let stream = match original {
             Some(stream) => stream,
-            None => provider.resolve(&id).map_err(|_| "could not renew audio stream")?,
+            None if matches!(progress.network_fault(), Some(loading::NetworkFault::Denied | loading::NetworkFault::Limited)) => {
+                return Err("audio is unavailable".into());
+            }
+            None => provider.resolve(&id).map_err(|e| {
+                if e.is::<youtube::PlaybackDenied>() || e.downcast_ref::<reqwest::Error>()
+                    .and_then(|e| e.status()).is_some_and(|s| matches!(s.as_u16(), 401 | 403 | 410)) {
+                    progress.set_network_fault(Some(loading::NetworkFault::Denied));
+                }
+                "could not renew audio stream"
+            })?,
         };
         streaming::open(&http, &stream, &cancel, &provider, &progress)
     }).map_err(anyhow::Error::msg)?;
@@ -1702,6 +1716,8 @@ impl Render for NabyTune {
                 d.child(div().absolute().top(px(52.0)).left_4().max_w(px(480.0)).rounded_lg().bg(rgb(0x25252b))
                     .flex().gap_2().items_center().py_2().px_3().text_size(controls::text(14.0))
                     .child(div().flex_1().child(error))
+                    .when_some(self.official_playback(), |d, url| d.child(library_page::button("stage-youtube", "\u{E8A7}", "YouTube Music", false)
+                        .on_click(move |_, _, cx| cx.open_url(&url))))
                     .when(self.retryable_error(), |d| d.child(library_page::button("stage-retry", "\u{E72C}", t("Try again"), false)
                         .on_click(cx.listener(|app, _, _, cx| {
                             if app.retryable_error() { app.toggle(cx); }

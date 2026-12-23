@@ -1,12 +1,9 @@
 //! Sequential HTTP audio input. A cache miss does not normally cost a round trip.
-//! The decoder owns the body, never the audio callback. A seek drops the old
+//! The read-ahead worker owns the body, never the audio callback. A seek drops the old
 //! connection, validates the server's offset and starts a new response there.
 use std::io::{self, Read};
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
-};
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use nabytune::loading::{self, NetworkFault};
 use reqwest::blocking::{Client, Response};
@@ -24,9 +21,8 @@ pub(crate) struct Delivery {
     client: Client,
     item: Stream,
     body: Option<Body>,
-    progress: Arc<loading::Progress>,
-    renewed: bool,
-    retried: bool,
+    last_refresh: Option<Instant>,
+    failures: Vec<Instant>,
     explicit_ranges: bool,
 }
 
@@ -75,14 +71,13 @@ fn limit(header: &str, start: u64, length: u64) -> Option<u64> {
 }
 
 impl Delivery {
-    pub(crate) fn new(client: Client, item: Stream, progress: Arc<loading::Progress>) -> Self {
+    pub(crate) fn new(client: Client, item: Stream) -> Self {
         Self {
             client,
             item,
             body: None,
-            progress,
-            renewed: false,
-            retried: false,
+            last_refresh: None,
+            failures: Vec::new(),
             explicit_ranges: false,
         }
     }
@@ -164,54 +159,96 @@ impl Delivery {
         end: u64,
         stop: &AtomicBool,
         mut renew: impl FnMut(&str) -> anyhow::Result<Stream>,
-    ) -> io::Result<Vec<u8>> {
+    ) -> Result<Vec<u8>, NetworkFault> {
         if start > end || end >= self.item.content_length || end - start >= 1024 * 1024 {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid audio block"));
+            return Err(NetworkFault::Interrupted);
         }
         let since = Instant::now();
+        let mut retries = 0usize;
+        let mut refreshed = false;
         loop {
             let err = match self.fetch(start, end, stop) {
                 Ok(bytes) => {
-                    self.progress.set_network_fault(None);
+                    if retries != 0 || refreshed {
+                        crate::audio::log(format!("audio recovered offset={start} elapsed_ms={}", since.elapsed().as_millis()));
+                    }
                     return Ok(bytes);
                 }
                 Err(e) => e,
             };
             self.body = None;
             if err == Problem::Cancelled || check(stop).is_err() {
-                return Err(io::Error::other("playback cancelled"));
+                return Err(NetworkFault::Interrupted);
             }
             crate::audio::log(format!(
                 "audio transfer {err:?} offset={start} elapsed_ms={}",
                 since.elapsed().as_millis()
             ));
             match err {
-                // A stale link after a pause may need refreshing. Never splice
-                // data from a different upload, bitrate, or encoding revision.
-                Problem::Status(401 | 403 | 410) if !self.renewed && self.item.rendition.is_some() => {
-                    self.renewed = true;
-                    if let Ok(new) = renew(&self.item.video_id) {
-                        if new.video_id == self.item.video_id
-                            && new.content_length == self.item.content_length
-                            && new.rendition == self.item.rendition
-                            && new.url != self.item.url
+                // One fresh metadata lookup for a potentially stale URL. No
+                // credential changes, client rotation, or replay of a denied URL.
+                Problem::Status(403 | 410)
+                    if !refreshed
+                        && self.item.rendition.is_some()
+                        && self.last_refresh.is_none_or(|t| t.elapsed() >= Duration::from_secs(120)) =>
+                {
+                    if !backoff(stop, 1500) {
+                        return Err(NetworkFault::Interrupted);
+                    }
+                    self.last_refresh = Some(Instant::now());
+                    refreshed = true;
+                    match renew(&self.item.video_id) {
+                        Ok(new)
+                            if new.video_id == self.item.video_id
+                                && new.content_length == self.item.content_length
+                                && new.rendition == self.item.rendition
+                                && new.url != self.item.url =>
                         {
                             self.item = new;
                             self.explicit_ranges = false;
                             continue;
                         }
+                        Err(e)
+                            if e.downcast_ref::<reqwest::Error>()
+                                .and_then(|e| e.status())
+                                .is_some_and(|s| s.as_u16() == 429) =>
+                        {
+                            return Err(NetworkFault::Limited);
+                        }
+                        _ => {}
                     }
                 }
-                Problem::Interrupted | Problem::Timeout | Problem::Status(408 | 500 | 502..=504) if !self.retried => {
-                    self.retried = true;
-                    continue;
+                // A new interruption later in the song gets its own budget,
+                // with a sliding cap to protect slow or overloaded servers.
+                Problem::Interrupted | Problem::Timeout | Problem::Status(408 | 500 | 502..=504) => {
+                    self.failures.retain(|t| t.elapsed() < Duration::from_secs(60));
+                    if retries < 3 && self.failures.len() < 6 && since.elapsed() < Duration::from_secs(24) {
+                        let delay = [250, 900, 2200][retries];
+                        if !backoff(stop, delay) {
+                            return Err(NetworkFault::Interrupted);
+                        }
+                        self.failures.push(Instant::now());
+                        retries += 1;
+                        continue;
+                    }
                 }
                 _ => {}
             }
-            self.progress.set_network_fault(Some(err.fault()));
-            return Err(io::Error::other(format!("audio transfer failed: {err:?}")));
+            return Err(err.fault());
         }
     }
+}
+
+// A skip, seek or shutdown can interrupt a pending recovery.
+fn backoff(stop: &AtomicBool, millis: u64) -> bool {
+    let end = Instant::now() + Duration::from_millis(millis);
+    while let Some(left) = end.checked_duration_since(Instant::now()) {
+        if check(stop).is_err() {
+            return false;
+        }
+        std::thread::sleep(left.min(Duration::from_millis(25)));
+    }
+    check(stop).is_ok()
 }
 
 #[cfg(test)]
@@ -267,7 +304,7 @@ mod tests {
             user_agent: "NabyTune-Test",
         };
         let http = Client::builder().no_proxy().timeout(Duration::from_secs(4)).build().unwrap();
-        Delivery::new(http, item, Arc::new(loading::Progress::new(Arc::default())))
+        Delivery::new(http, item)
     }
 
     #[test]
@@ -302,7 +339,55 @@ mod tests {
         assert_eq!(d.block(4, 7, &stop, |_| panic!()).unwrap(), b"efgh");
         let requests = worker.join().unwrap();
         assert!(requests[1].contains("range: bytes=4-"));
-        assert_eq!(d.progress.network_fault(), None);
+    }
+
+    #[test]
+    fn consecutive_interruptions_are_recoverable_without_jumping_bytes() {
+        let (url, worker) = origin(vec![
+            ("503 Service Unavailable\r\nContent-Length: 0".into(), vec![]),
+            ("200 OK\r\nContent-Length: 12".into(), b"abcd!".to_vec()),
+            (
+                "206 Partial Content\r\nContent-Range: bytes 4-11/12\r\nContent-Length: 8".into(),
+                b"efgh!".to_vec(),
+            ),
+            (
+                "206 Partial Content\r\nContent-Range: bytes 8-11/12\r\nContent-Length: 4".into(),
+                b"ijkl".to_vec(),
+            ),
+        ]);
+        let mut d = fixture(url, 12);
+        let mut bytes = Vec::new();
+        for start in [0, 4, 8] {
+            bytes.extend(d.block(start, start + 3, &AtomicBool::new(false), |_| panic!()).unwrap());
+        }
+        assert_eq!(bytes, b"abcdefghijkl");
+        let requests = worker.join().unwrap();
+        assert_eq!(requests.len(), 4);
+        assert!(requests[2].contains("range: bytes=4-"));
+        assert!(requests[3].contains("range: bytes=8-"));
+    }
+
+    #[test]
+    fn fresh_metadata_can_recover_an_expired_start_link() {
+        let (url, worker) = origin(vec![
+            ("403 Forbidden\r\nContent-Length: 0".into(), vec![]),
+            ("200 OK\r\nContent-Length: 4".into(), b"abcd".to_vec()),
+        ]);
+        let mut d = fixture(url, 4);
+        let mut next = d.item.clone();
+        next.url.push_str("?fresh");
+        let data = d.block(0, 3, &AtomicBool::new(false), |_| Ok(next.clone())).unwrap();
+        assert_eq!(data, b"abcd");
+        assert_eq!(worker.join().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn authorization_errors_and_cancelled_waits_do_not_issue_more_requests() {
+        let (url, worker) = origin(vec![("401 Unauthorized\r\nContent-Length: 0".into(), vec![])]);
+        let mut d = fixture(url, 8);
+        assert_eq!(d.block(0, 7, &AtomicBool::new(false), |_| panic!()), Err(NetworkFault::Denied));
+        assert_eq!(worker.join().unwrap().len(), 1);
+        assert!(!backoff(&AtomicBool::new(true), 1500));
     }
 
     #[test]
@@ -344,8 +429,7 @@ mod tests {
                 fresh.rendition = Some((139, "other".into()));
             }
             let error = d.block(4, 7, &AtomicBool::new(false), |_| Ok(fresh.clone())).unwrap_err();
-            assert_eq!(d.progress.network_fault(), Some(NetworkFault::Denied));
-            assert!(!error.to_string().contains("secret"));
+            assert_eq!(error, NetworkFault::Denied);
             worker.join().unwrap();
         }
     }
@@ -359,9 +443,7 @@ mod tests {
         let (url, worker) = origin(vec![("429 Too Many Requests\r\nContent-Length: 0".into(), vec![])]);
         let mut d = fixture(url, 8);
         assert!(d.block(4, 7, &AtomicBool::new(true), |_| panic!()).is_err());
-        assert_eq!(d.progress.network_fault(), None);
-        assert!(d.block(4, 7, &AtomicBool::new(false), |_| panic!()).is_err());
-        assert_eq!(d.progress.network_fault(), Some(NetworkFault::Limited));
+        assert_eq!(d.block(4, 7, &AtomicBool::new(false), |_| panic!()), Err(NetworkFault::Limited));
         worker.join().unwrap();
     }
 }

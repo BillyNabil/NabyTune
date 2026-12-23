@@ -16,6 +16,7 @@ pub(crate) struct Playback {
     media_playing: bool,
     restoring: bool,
     retry_from: Option<Duration>,
+    access_denied: bool,
     autoplay_revision: u64,
     covers: HashSet<String>,
 }
@@ -39,6 +40,7 @@ impl Playback {
         }
         self.restoring = resume_at.is_some();
         self.retry_from = *resume_at;
+        self.access_denied = false;
         self.progress = None;
         self.upcoming = None;
         self.started = false;
@@ -274,6 +276,7 @@ impl NabyTune {
         }
         if let Some((ticket, progress)) = promoted {
             self.playback.load = ticket;
+            if let Some(p) = &progress { p.set_standby(false); }
             self.playback.progress = progress;
             audio::log("load promoted in-flight request");
             cx.notify();
@@ -364,6 +367,7 @@ impl NabyTune {
         self.prefetched = None;
         let Some(next) = next else { return };
         let request = self.load_request(&next);
+        request.progress.set_standby(true);
         let ticket = request.cancel.clone();
         self.playback.upcoming = Some(request.progress.clone());
         self.playback.ahead = Some(ticket.clone());
@@ -415,6 +419,7 @@ impl NabyTune {
             self.playback_failed(t("Couldn’t load this song. Press Play to retry."), cx);
             return;
         };
+        loaded.progress.set_standby(false);
         self.playback.progress = Some(loaded.progress);
         self.length = loaded.length;
         self.track_gain = loaded.volume;
@@ -446,8 +451,9 @@ impl NabyTune {
             _ => "playback error load",
         });
         let fault = self.playback.progress.as_ref().and_then(|p| p.network_fault());
+        self.playback.access_denied = fault == Some(loading::NetworkFault::Denied);
         let message = match fault {
-            Some(loading::NetworkFault::Denied) => t("YouTube denied this stream. Retry later or open YouTube Music."),
+            Some(loading::NetworkFault::Denied) => t("Playback denied by YouTube."),
             Some(loading::NetworkFault::Limited) => t("YouTube is limiting requests. Please retry later."),
             Some(loading::NetworkFault::Timeout) => t("The music server timed out. Press Play to retry."),
             Some(loading::NetworkFault::Interrupted) => t("Audio connection interrupted. Press Play to resume."),
@@ -551,6 +557,13 @@ impl NabyTune {
         if status.generation == self.generation && !self.loading { status.position } else { Duration::ZERO }
     }
 
+    // Only an explicit click can leave the app. Never send a signed URL.
+    pub(crate) fn official_playback(&self) -> Option<String> {
+        if !self.playback.access_denied || !self.retryable_error() { return None; }
+        let id = youtube::VideoId::parse(&self.current()?.video_id)?;
+        Some(crate::share::song_link(id.get()))
+    }
+
     pub(crate) fn retryable_error(&self) -> bool {
         self.index.is_some() && self.playback.terminal && self.playback_error.is_some()
     }
@@ -576,6 +589,9 @@ impl NabyTune {
         self.sync_gapless();
         if self.playing {
             self.audio.play();
+            if self.playback.started && self.prefetched.is_none() && self.prefetching.is_none() {
+                self.prefetch_next(cx);
+            }
         } else {
             self.audio.pause();
         }

@@ -12,10 +12,10 @@ use crate::decoder::AudioSource;
 use crate::youtube::Stream;
 
 /// About two seconds at 128 kbps. These are cache blocks, not HTTP requests.
-const WINDOW: u64 = 32 * 1024;
-// One MiB per input. A short rewind should not require contacting the host
-// again, especially while the decoder is already reading the next window.
-const KEEP: usize = 32;
+const WINDOW: u64 = crate::readahead::BLOCK;
+// Half a MiB of compressed history (about 32 s at 128 kbps). The independent
+// forward buffer uses at most one MiB, even for a multi-hour recording.
+const KEEP: usize = 16;
 
 struct Window<F> {
     length: u64,
@@ -117,13 +117,18 @@ pub fn open(
     provider: &Arc<crate::youtube::YouTube>,
     progress: &Arc<nabytune::loading::Progress>,
 ) -> Result<AudioSource, String> {
-    let reader = std::sync::Mutex::new(crate::delivery::Delivery::new(http.clone(), stream.clone(), progress.clone()));
-    let (stop, provider) = (cancel.clone(), provider.clone());
+    let mut reader = crate::delivery::Delivery::new(http.clone(), stream.clone());
+    let provider = provider.clone();
     progress.set_network_fault(None);
-    let window = Window::new(stream.content_length, stop.clone(), move |start, end| {
-        let mut reader = reader.lock().unwrap_or_else(|e| e.into_inner());
-        reader.block(start, end, &stop, |id| provider.resolve(id))
-    });
+    let ahead = crate::readahead::Ahead::start(
+        stream.content_length,
+        stream.bitrate,
+        stream.length,
+        progress.clone(),
+        move |start, end, stop| reader.block(start, end, stop, |id| provider.resolve(id)),
+    )
+    .map_err(|e| e.to_string())?;
+    let window = Window::new(stream.content_length, cancel.clone(), move |start, _| ahead.block(start));
     let mut source = match probe(window) {
         Ok(source) => source,
         Err(e) if progress.network_fault().is_some() || nabytune::loading::stopped() || cancel.load(Ordering::Acquire) => return Err(e),
@@ -254,6 +259,34 @@ mod tests {
         let checks = AtomicUsize::new(0);
         let cancelled = || checks.fetch_add(1, Ordering::Relaxed) >= 3;
         assert_eq!(audio.seek_to(Duration::from_secs(3), &cancelled), Err("superseded seek".into()));
+    }
+
+    #[test]
+    fn five_minutes_reach_the_decoder_through_the_bounded_worker() {
+        let size = 300 * 8000 * 2;
+        let mut header = wav_header(size);
+        header[24..28].copy_from_slice(&8000_u32.to_le_bytes());
+        header[28..32].copy_from_slice(&16000_u32.to_le_bytes());
+        let total = u64::from(size) + 44;
+        let stop = Arc::new(AtomicBool::new(false));
+        let load = Arc::new(nabytune::loading::Progress::new(stop.clone()));
+        let ahead = crate::readahead::Ahead::start(total, Some(128_000), Duration::from_secs(300), load, move |start, end, _| {
+            let mut bytes = vec![0; (end + 1 - start) as usize];
+            if start == 0 {
+                bytes[..44].copy_from_slice(&header);
+            }
+            Ok(bytes)
+        })
+        .unwrap();
+        let mut decoder = probe(Window::new(total, stop, move |a, _| ahead.block(a))).unwrap();
+        let mut packet = Vec::new();
+        let mut samples = 0;
+        while decoder.read_into(&mut packet) {
+            samples += packet.len();
+            packet.clear();
+        }
+        assert_eq!(decoder.failure(), None);
+        assert_eq!(samples, 300 * 8000);
     }
 
     #[test]

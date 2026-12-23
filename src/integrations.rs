@@ -16,7 +16,17 @@ impl NabyTune {
     pub(crate) fn on_track_changed(&mut self, cx: &mut Context<Self>) {
         self.listen_start();
         self.update_home_history(cx);
-        self.prefetch_next(cx);
+        // Give the current stream a head start. A skip during this grace period
+        // must not open a speculative transfer for the previous queue.
+        let generation = self.generation;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(1500)).await;
+            let _ = this.update(cx, |app, cx| {
+                if app.generation == generation && app.playing && !app.loading && !app.retryable_error() {
+                    app.prefetch_next(cx);
+                }
+            });
+        }).detach();
         self.radio_top_up(cx);
         self.save_session();
         self.update_tray();
