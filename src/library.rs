@@ -27,6 +27,7 @@ pub struct Playlist {
 }
 #[derive(Clone, Default)]
 pub struct Library {
+    pub(crate) scope: String,
     pub recovery_needed: bool,
     pub save_failed: bool,
     /// Most recent first, each song once.
@@ -57,23 +58,11 @@ pub struct Session {
     pub repeat: String,
 }
 
-fn session_path() -> Option<PathBuf> {
-    Some(PathBuf::from(std::env::var_os("APPDATA")?).join("NabyTune").join("session.json"))
+fn session_path(scope: &str) -> Option<PathBuf> {
+    Some(path(scope)?.with_file_name("session.json"))
 }
 
-/// Write beside the target. Never truncate a working copy in place.
-pub(crate) fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-    if let Some(dir) = path.parent() { std::fs::create_dir_all(dir)?; }
-    let mut name = path.as_os_str().to_owned();
-    name.push(format!(".{}.tmp", std::process::id()));
-    let tmp = PathBuf::from(name);
-    let mut file = std::fs::OpenOptions::new().create(true).write(true).truncate(true).open(&tmp)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    drop(file);
-    std::fs::rename(&tmp, path)
-}
+pub(crate) use nabytune::writer::atomic_write;
 
 fn write_json(path: &std::path::Path, v: &Value) -> std::io::Result<()> {
     atomic_write(path, &serde_json::to_vec(v)?)
@@ -83,15 +72,15 @@ impl Session {
     fn parse(text: &str) -> Option<Self> {
         Self::from_json(&serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?)
     }
-    pub fn load() -> Option<Self> {
-        let path = session_path()?;
+    pub fn load(scope: &str) -> Option<Self> {
+        let path = session_path(scope)?;
         [path.clone(), path.with_extension("json.bak")]
             .into_iter()
             .find_map(|p| std::fs::read_to_string(p).ok().and_then(|s| Self::parse(&s)))
     }
-    pub fn save(self) {
+    pub fn save(self, scope: String) {
         nabytune::writer::disk().push(nabytune::writer::SESSION, move || {
-            let path = session_path().ok_or(std::io::ErrorKind::NotFound)?;
+            let path = session_path(&scope).ok_or(std::io::ErrorKind::NotFound)?;
             match std::fs::read_to_string(&path) {
                 Ok(text) if Self::parse(&text).is_some() => {
                     atomic_write(&path.with_extension("json.bak"), text.as_bytes())?;
@@ -133,8 +122,10 @@ impl Session {
     }
 }
 
-fn path() -> Option<PathBuf> {
-    Some(PathBuf::from(std::env::var_os("APPDATA")?).join("NabyTune").join("library.json"))
+fn path(scope: &str) -> Option<PathBuf> {
+    let root = PathBuf::from(std::env::var_os("APPDATA")?).join("NabyTune");
+    let dir = if scope.is_empty() { root } else { root.join("profiles").join(scope) };
+    Some(dir.join("library.json"))
 }
 
 impl Saved {
@@ -197,8 +188,10 @@ impl Library {
         lib
     }
 
-    pub fn load() -> Self {
-        path().map(|p| Self::read_at(&p)).unwrap_or_else(|| Self { recovery_needed: true, ..Self::default() })
+    pub fn load(scope: &str) -> Self {
+        let mut lib = path(scope).map(|p| Self::read_at(&p)).unwrap_or_else(|| Self { recovery_needed: true, ..Self::default() });
+        lib.scope = scope.to_owned();
+        lib
     }
 
     fn restore_at(&mut self, p: &std::path::Path) -> std::io::Result<()> {
@@ -217,6 +210,7 @@ impl Library {
             atomic_write(&p.with_extension(format!("{stamp}.original")), &data)?;
         }
         write_json(p, &restored.to_json())?;
+        restored.scope.clone_from(&self.scope);
         *self = restored;
         Ok(())
     }
@@ -224,7 +218,7 @@ impl Library {
     pub fn restore(&mut self) -> std::io::Result<()> {
         nabytune::writer::disk().flush();
         let _ = nabytune::writer::disk().result(nabytune::writer::LIBRARY);
-        self.restore_at(&path().ok_or(std::io::ErrorKind::NotFound)?)
+        self.restore_at(&path(&self.scope).ok_or(std::io::ErrorKind::NotFound)?)
     }
 
     pub fn export(&self, dest: &std::path::Path) -> std::io::Result<()> {
@@ -238,6 +232,7 @@ impl Library {
         let songs = |v: &Value| v.as_array().map(|a| a.iter().filter_map(Saved::from_json).collect()).unwrap_or_default();
         let ids = |v: &Value| v.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
         Self {
+            scope: String::new(),
             recovery_needed: false,
             save_failed: false,
             sent_during_read: None,
@@ -279,7 +274,7 @@ impl Library {
         if self.recovery_needed { return; }
         let snapshot = self.clone();
         nabytune::writer::disk().push(nabytune::writer::LIBRARY, move || {
-            let p = path().ok_or(std::io::ErrorKind::NotFound)?;
+            let p = path(&snapshot.scope).ok_or(std::io::ErrorKind::NotFound)?;
             snapshot.persist(&p)
         });
     }
@@ -462,6 +457,22 @@ mod tests {
 
     fn song(id: &str) -> Saved {
         Saved { video_id: id.into(), title: id.into(), artist: "A".into(), detail: "A".into(), duration: "3:00".into(), thumbnail: None }
+    }
+
+    #[test]
+    fn account_files_are_separate() {
+        let root = std::env::temp_dir().join(format!("naby-scopes-{}", std::process::id()));
+        let a = root.join("a/library.json");
+        let b = root.join("b/library.json");
+        let mut lib = Library::default();
+        lib.played(song("private"));
+        lib.set_liked(song("private"), true);
+        lib.queue_rating("private", "like");
+        lib.persist(&a).unwrap();
+        let other = Library::read_at(&b);
+        assert!(other.history.is_empty() && other.liked.is_empty() && other.pending_ratings.is_empty());
+        assert!(Library::read_at(&a).is_liked("private"));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

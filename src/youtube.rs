@@ -443,7 +443,7 @@ pub struct YouTube {
     http: reqwest::blocking::Client,
     visitor: Mutex<Option<String>>,
     /// The signed-in session's cookies (account.rs), when there is one.
-    account: Mutex<Option<String>>,
+    account: Mutex<Option<nabytune::profile::Profile>>,
 }
 
 /// The signed-in account, as YouTube Music's menu names it.
@@ -786,7 +786,7 @@ impl YouTube {
     }
 
     /// Signs requests with this session from now on (None: as a visitor again).
-    pub fn set_account(&self, cookie: Option<String>) {
+    pub fn set_account(&self, cookie: Option<nabytune::profile::Profile>) {
         *self.account.lock().unwrap() = cookie;
     }
 
@@ -821,9 +821,14 @@ impl YouTube {
             .header("origin", "https://music.youtube.com")
             .header("x-origin", "https://music.youtube.com")
             .header("referer", "https://music.youtube.com/");
-        if let Some(cookie) = self.account.lock().unwrap().clone() {
+        if let Some(profile) = self.account.lock().unwrap().clone() {
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-            post = post.header("cookie", cookie.as_str()).header("x-goog-authuser", "0");
+            let cookie = profile.cookie;
+            post = post.header("cookie", cookie.as_str()).header("x-goog-authuser", profile.index);
+            if !profile.page.is_empty() {
+                post = post.header("x-goog-pageid", &profile.page);
+                request["context"]["user"]["onBehalfOfUser"] = json!(profile.page);
+            }
             if let Some(auth) = crate::account::authorization(&cookie, now) {
                 post = post.header("authorization", auth);
             }

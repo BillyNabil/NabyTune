@@ -5,16 +5,33 @@ on:
     branches: [feature/profile-locales]
 permissions:
   contents: read
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_BUILD_JOBS: "4"
+  CARGO_PROFILE_TEST_DEBUG: "0"
 jobs:
+  tests:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked --all-targets --no-fail-fast
   package:
     runs-on: windows-latest
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
       - uses: Swatinem/rust-cache@v2
-      - run: ./package.ps1
+      - run: ./tools/Test-NabyTune.ps1 -InstallerOnly
+        env:
+          CARGO_PROFILE_RELEASE_LTO: "false"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
       - run: ./scripts/check-package.ps1
       - name: Calculate both checksums
         working-directory: target/package
@@ -22,7 +39,7 @@ jobs:
           Get-FileHash -Algorithm SHA256 NabyTune-Setup.exe,NabyTune-portable.zip |
             ForEach-Object { "$($_.Hash.ToLowerInvariant())  $(Split-Path $_.Path -Leaf)" } |
             Set-Content -Encoding ascii SHA256SUMS.txt
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: NabyTune-Windows
           if-no-files-found: error
@@ -31,6 +48,3 @@ jobs:
             target/package/NabyTune-Setup.exe.sha256
             target/package/NabyTune-portable.zip
             target/package/SHA256SUMS.txt
-      - run: cargo test --locked --all-targets --no-fail-fast
-        env:
-          CARGO_PROFILE_TEST_DEBUG: "0"

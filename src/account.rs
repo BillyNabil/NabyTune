@@ -54,8 +54,8 @@ impl std::error::Error for SignInIssue {}
 
 /// Opens the sign-in window and waits for it: the session's cookies, or None if the
 /// window was closed first.
-pub fn sign_in(cancel: &AtomicBool) -> Result<Option<String>> {
-    let mut child = Command::new(helper()?).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().context("starting the sign-in window")?;
+pub fn sign_in(cancel: &AtomicBool, language: &str) -> Result<Option<String>> {
+    let mut child = Command::new(helper()?).arg(language).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().context("starting the sign-in window")?;
     let mut stdout = child.stdout.take().context("opening the sign-in response")?;
     let reader = std::thread::spawn(move || {
         let mut response = String::new();
@@ -85,7 +85,13 @@ pub fn sign_in(cancel: &AtomicBool) -> Result<Option<String>> {
     if cookie.is_empty() || cancel.load(Ordering::Relaxed) {
         return Ok(None);
     }
-    anyhow::ensure!(authorization(cookie, 0).is_some(), SignInIssue::MissingSession);
+    let profile = nabytune::profile::Profile::parse(cookie).context(SignInIssue::MissingSession)?;
+    anyhow::ensure!(!profile.key.is_empty() && authorization(&profile.cookie, 0).is_some(), SignInIssue::MissingSession);
+    let expected = serde_json::from_str::<serde_json::Value>(cookie)?["handle"].as_str().unwrap_or_default().to_owned();
+    let client = crate::youtube::YouTube::new();
+    client.set_account(Some(profile));
+    let actual = client.account_info().map_err(|_| SignInIssue::MissingSession)?;
+    anyhow::ensure!(!expected.is_empty() && actual.handle == expected, SignInIssue::MissingSession);
     Ok(Some(cookie.to_owned()))
 }
 
@@ -110,13 +116,13 @@ pub fn save(cookie: &str) -> Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    std::fs::write(path, protect(cookie.as_bytes(), true)?)?;
+    nabytune::writer::atomic_write(&path, &protect(cookie.as_bytes(), true)?)?;
     Ok(())
 }
 
-pub fn load() -> Option<String> {
+pub fn load() -> Option<nabytune::profile::Profile> {
     let sealed = std::fs::read(path()?).ok()?;
-    String::from_utf8(protect(&sealed, false).ok()?).ok()
+    nabytune::profile::Profile::parse(&String::from_utf8(protect(&sealed, false).ok()?).ok()?)
 }
 
 /// DPAPI: seals bytes so only this Windows user can open them (`seal` false opens them).

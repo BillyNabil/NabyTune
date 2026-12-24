@@ -226,7 +226,7 @@ impl NabyTune {
 
     /// Opens Google's sign-in window; once signed in, everything reloads as the account.
     pub(crate) fn sign_in(&mut self, cx: &mut Context<Self>) {
-        if self.sign_in_cancel.is_some() || self.youtube.signed_in() {
+        if self.sign_in_cancel.is_some() {
             return;
         }
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -235,7 +235,7 @@ impl NabyTune {
         cx.notify();
         cx.spawn(async move |this, cx| {
             let worker_cancel = cancel.clone();
-            let result = cx.background_executor().spawn(async move { account::sign_in(&worker_cancel) }).await;
+            let result = cx.background_executor().spawn(async move { account::sign_in(&worker_cancel, i18n::language()) }).await;
             let _ = this.update(cx, |app, cx| {
                 app.sign_in_cancel = None;
                 if cancel.load(std::sync::atomic::Ordering::Relaxed) {
@@ -249,9 +249,8 @@ impl NabyTune {
                     Ok(cookie)
                 }) {
                     Ok(Some(cookie)) => {
-                        app.account_revision += 1;
-                        app.youtube.set_account(Some(cookie));
-                        app.queue_edited();
+                        let Some(profile) = profile::Profile::parse(&cookie) else { return };
+                        app.change_profile(Some(profile), cx);
                         app.load_account(cx);
                         app.load_feed(cx);
                     }
@@ -274,35 +273,51 @@ impl NabyTune {
     }
 
     pub(crate) fn sign_out(&mut self, cx: &mut Context<Self>) {
+        self.cancel_sign_in(cx);
         if let Err(error) = account::sign_out() {
             self.note(tf("Couldn't sign out: {}", &[&format!("{error:#}")]), cx);
             return;
         }
         cx.background_executor().spawn(async { account::clear_legacy_browser_data() }).detach();
+        self.change_profile(None, cx);
+        self.load_feed(cx);
+        cx.notify();
+    }
+
+    fn change_profile(&mut self, next: Option<profile::Profile>, cx: &mut Context<Self>) {
+        if self.youtube.signed_in() {
+            self.library.forget_account();
+            self.library.save();
+        }
+        self.close_profile_queue();
+        self.track_menu = None;
+        self.open_playlist = None;
+        self.delete_armed = None;
+        self.renaming = false;
+        self.artist_view = None;
+        // Drain the coalescing writer before changing its library destination.
+        nabytune::writer::disk().flush();
+        let _ = nabytune::writer::disk().result(nabytune::writer::LIBRARY);
+        self.library = library::Library::load(next.as_ref().map_or("", |p| p.key.as_str()));
+        self.home = Listing::new(self.library.history.iter().take(8).map(Track::from).collect());
+        self.playlist_menu = None;
         self.art.remove(&format!("account:{}", self.account_revision));
         self.account_revision += 1;
-        self.youtube.set_account(None);
-        self.queue_edited();
+        self.youtube.set_account(next);
+        self.restore_session(cx);
         self.back_stack.clear();
         self.discard_blend_preview();
         self.reset_search(cx);
         self.account = None;
-        if self.collection_view.as_ref().is_some_and(|view| self.account_playlists.iter().any(|card| card.browse_id == view.card.browse_id)) {
-            self.collection_view = None;
-            if self.tab == Tab::Collection {
-                self.tab = Tab::Library;
-            }
+        self.collection_view = None;
+        if matches!(self.tab, Tab::Collection | Tab::Artist) {
+            self.tab = Tab::Library;
         }
         self.account_playlists.clear();
         self.likes_error = false;
-        // Another account signing in starts afresh: no hearts taken away for this one's.
-        self.library.forget_account();
-        self.library.save();
         self.likes_read = false;
         self.like_progress = None;
         self.account_error = None;
-        self.load_feed(cx);
-        cx.notify();
     }
 
     /// Adds `track` to one of the account's playlists on YouTube Music; the menu closes.

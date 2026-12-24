@@ -59,6 +59,35 @@ impl Playback {
 }
 
 impl NabyTune {
+    pub(crate) fn close_profile_queue(&mut self) {
+        self.save_session();
+        self.listen_flush();
+        self.queue_edited();
+        self.resume_at = None;
+        self.playback.begin(&mut self.resume_at);
+        self.generation += 1;
+        self.audio.reset(self.generation);
+        self.queue.clear();
+        self.queue_undo = None;
+        self.radio = None;
+        self.shuffle_next = None;
+        self.playback.order = transport::Order::default();
+        self.prefetching = None;
+        self.prefetched = None;
+        self.index = None;
+        self.loading = false;
+        self.playing = false;
+        self.playback_error = None;
+        self.cover = None;
+        self.cover_large = None;
+        self.ambient = None;
+        self.stage_art = None;
+        self.lyrics = Lyrics::Idle;
+        self.lyric_options.clear();
+        self.lyric_tools.reset();
+        self.report_media(Duration::ZERO);
+    }
+
     pub(crate) fn tracks_of(&self, source: Source) -> Vec<Track> {
         match (source, &self.feed) {
             (Source::Seeds, _) => self.home.tracks.clone(),

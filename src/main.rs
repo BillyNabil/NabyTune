@@ -9,6 +9,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod account;
+use nabytune::profile;
 mod addon;
 mod ambient;
 mod appearance;
@@ -1255,6 +1256,8 @@ impl NabyTune {
         }
         let root = cx.focus_handle();
         root.focus(window, cx);
+        let session = account::load();
+        let scope = session.as_ref().map_or("", |p| p.key.as_str());
         let mut app = Self {
             root,
             search,
@@ -1387,7 +1390,7 @@ impl NabyTune {
             eq_gains: settings::get("eq_gains").and_then(|v| eq::parse(&v)).unwrap_or([0.0; 5]),
             eq_bars: Rc::new(RefCell::new(Vec::new())),
             lyric_offset: 0,
-            library: library::Library::load(),
+            library: library::Library::load(scope),
             recommended: Vec::new(),
             open_playlist: None,
             name_field,
@@ -1467,7 +1470,7 @@ impl NabyTune {
         app.refresh_lyrics_cache(false, cx);
         app.connect_addons(cx);
         // A session kept from last time: Home, library and requests as that account.
-        if let Some(cookie) = account::load() {
+        if let Some(cookie) = session {
             app.youtube.set_account(Some(cookie));
             app.load_account(cx);
         }

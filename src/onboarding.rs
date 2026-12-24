@@ -146,7 +146,7 @@ impl NabyTune {
             .gap_4()
             .child(div().flex().items_center().justify_between()
                 .child(brand_mark(44.0))
-                .child(self.segmented("setup-language", vec![("en", "English".into()), ("id", "Bahasa Indonesia".into())],
+                .child(self.segmented("setup-language", vec![("en", "English".into()), ("id", "Bahasa Indonesia".into()), ("ru", "Русский".into()), ("uk", "Українська".into())],
                     crate::i18n::language(), |_, code, _, _| {
                         crate::i18n::set_language(code);
                         crate::settings::set("language", code);

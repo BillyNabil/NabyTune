@@ -237,7 +237,7 @@ pub(super) fn render(style: WrappedStyle, d: &CardData, small: bool) -> gpui::Di
                         .font_family(SERIF)
                         .font_weight(FontWeight::NORMAL),
                 )
-                .child(p.line((28., 149., 222.), 16., t("minutes of music")))
+                .child(p.line((28., 149., 222.), 16., crate::i18n::minute_label(d.minutes as usize, true)))
                 .child(p.art(0, 283., 78., 171., 171.))
                 .child(p.mark((28., 212., 222.), t("TOP SONGS")));
             for (n, s) in d.songs_top.iter().enumerate() {
@@ -358,7 +358,7 @@ pub(super) fn render(style: WrappedStyle, d: &CardData, small: bool) -> gpui::Di
             .child(p.line((26., 492., 428.), 20., artist).text_color(rgb(inks.accent)))
             .child(p.rule(26., 537., 428.))
             .child(p.mark((26., 555., 198.), d.label.to_uppercase()))
-            .child(p.mark((238., 555., 216.), format!("{} {}", minutes, t("minutes"))).text_right()),
+            .child(p.mark((238., 555., 216.), format!("{} {}", minutes, crate::i18n::minute_label(d.minutes as usize, false))).text_right()),
         Poster => p
             .sheet()
             .child(
@@ -490,7 +490,7 @@ pub(super) fn render(style: WrappedStyle, d: &CardData, small: bool) -> gpui::Di
                     .font_weight(FontWeight::NORMAL),
             )
             .child(p.line((28., 523., 417.), 17., artist))
-            .child(p.mark((28., 563., 200.), format!("{} {}", minutes, t("minutes"))))
+            .child(p.mark((28., 563., 200.), format!("{} {}", minutes, crate::i18n::minute_label(d.minutes as usize, false))))
             .child(p.mark((231., 563., 221.), d.label.to_uppercase()).text_right()),
         Numbers => {
             let mut page = p
@@ -530,7 +530,7 @@ pub(super) fn render(style: WrappedStyle, d: &CardData, small: bool) -> gpui::Di
             .child(p.title((25., 453., 432.), 40., artist).font_family(SERIF))
             .child(p.rule(26., 515., 428.))
             .child(p.line((26., 536., 244.), 19., song))
-            .child(p.mark((272., 541., 182.), format!("{} {}", minutes, t("minutes"))).text_right()),
+            .child(p.mark((272., 541., 182.), format!("{} {}", minutes, crate::i18n::minute_label(d.minutes as usize, false))).text_right()),
     }
 }
 
