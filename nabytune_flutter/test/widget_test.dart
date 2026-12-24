@@ -1,6 +1,9 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:nabytune_flutter/models/playlist.dart';
 import 'package:nabytune_flutter/models/track.dart';
+import 'package:nabytune_flutter/services/library_service.dart';
 import 'package:nabytune_flutter/utils/romaji.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
   test('RomajiConverter converts Japanese kana and Korean hangul', () {
@@ -35,5 +38,64 @@ void main() {
 
     final roundTrip = Track.fromJson(track.toJson());
     expect(roundTrip, track);
+  });
+
+  test('UserPlaylist serializes and deserializes cleanly', () {
+    const track = Track(
+      videoId: 'dQw4w9WgXcQ',
+      title: 'Test Song',
+      artist: 'Test Artist',
+      duration: '3:32',
+    );
+    final now = DateTime(2026, 1, 1, 12, 0);
+    final playlist = UserPlaylist(
+      id: 'pl_1',
+      name: 'Chill Vibes',
+      tracks: const [track],
+      createdAt: now,
+      updatedAt: now,
+    );
+
+    final decoded = UserPlaylist.fromJson(playlist.toJson());
+    expect(decoded.id, 'pl_1');
+    expect(decoded.name, 'Chill Vibes');
+    expect(decoded.tracks.length, 1);
+    expect(decoded.tracks.first.videoId, 'dQw4w9WgXcQ');
+    expect(decoded.coverUrl, isNotNull);
+  });
+
+  test('LibraryService manages user playlists and autoPlay persistence', () async {
+    SharedPreferences.setMockInitialValues({});
+    final lib = LibraryService.instance;
+    await lib.init();
+
+    expect(lib.autoPlay, isTrue);
+    await lib.setAutoPlay(false);
+    expect(lib.autoPlay, isFalse);
+    await lib.setAutoPlay(true);
+
+    const t1 = Track(videoId: 'aaaaaaaaaaa', title: 'One', artist: 'Artist A');
+    const t2 = Track(videoId: 'bbbbbbbbbbb', title: 'Two', artist: 'Artist B');
+
+    final pl = await lib.createPlaylist('Roadtrip', initialTrack: t1);
+    expect(lib.playlists.any((p) => p.id == pl.id && p.name == 'Roadtrip'), isTrue);
+
+    final added = await lib.addTrackToPlaylist(pl.id, t2);
+    expect(added, isTrue);
+    final duplicate = await lib.addTrackToPlaylist(pl.id, t2);
+    expect(duplicate, isFalse);
+    expect(lib.playlistById(pl.id)?.tracks.length, 2);
+
+    await lib.reorderPlaylistTrack(pl.id, 1, 0);
+    expect(lib.playlistById(pl.id)?.tracks.first.videoId, t2.videoId);
+
+    await lib.renamePlaylist(pl.id, 'Night Drive');
+    expect(lib.playlistById(pl.id)?.name, 'Night Drive');
+
+    await lib.removeTrackFromPlaylist(pl.id, t1.videoId);
+    expect(lib.playlistById(pl.id)?.tracks.length, 1);
+
+    await lib.deletePlaylist(pl.id);
+    expect(lib.playlistById(pl.id), isNull);
   });
 }

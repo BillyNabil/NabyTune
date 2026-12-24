@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import '../models/track.dart';
 import '../services/library_service.dart';
 import '../services/player_service.dart';
+import 'playlist_sheets.dart';
 import 'theme.dart';
 
 class NowPlayingSheet extends StatefulWidget {
@@ -414,6 +415,16 @@ class _NowPlayingSheetState extends State<NowPlayingSheet> {
                   ],
                 ),
               ),
+              _GlassIconButton(
+                icon: Icons.playlist_add_rounded,
+                iconColor: Colors.white.withValues(alpha: 0.85),
+                tooltip: 'Add to playlist',
+                onTap: () {
+                  HapticFeedback.selectionClick();
+                  showAddToPlaylistSheet(context, track);
+                },
+              ),
+              const SizedBox(width: 8),
               _GlassIconButton(
                 icon: liked ? Icons.favorite_rounded : Icons.favorite_border_rounded,
                 iconColor: liked ? accent : Colors.white.withValues(alpha: 0.85),
@@ -872,6 +883,55 @@ class _NowPlayingSheetState extends State<NowPlayingSheet> {
                 ),
               ),
               const Spacer(),
+              Tooltip(
+                message: 'Autoplay similar songs when queue ends',
+                child: InkWell(
+                  borderRadius: BorderRadius.circular(999),
+                  onTap: () {
+                    HapticFeedback.selectionClick();
+                    final lib = LibraryService.instance;
+                    lib.setAutoPlay(!lib.autoPlay);
+                  },
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                    decoration: BoxDecoration(
+                      color: LibraryService.instance.autoPlay
+                          ? accent.withValues(alpha: 0.18)
+                          : Colors.white.withValues(alpha: 0.06),
+                      borderRadius: BorderRadius.circular(999),
+                      border: Border.all(
+                        color: LibraryService.instance.autoPlay
+                            ? accent.withValues(alpha: 0.5)
+                            : Colors.white.withValues(alpha: 0.12),
+                      ),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          Icons.all_inclusive_rounded,
+                          size: 15,
+                          color: LibraryService.instance.autoPlay
+                              ? accent
+                              : Colors.white.withValues(alpha: 0.6),
+                        ),
+                        const SizedBox(width: 5),
+                        Text(
+                          'Autoplay',
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                            color: LibraryService.instance.autoPlay
+                                ? accent
+                                : Colors.white.withValues(alpha: 0.6),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 4),
               if (queue.length > 1)
                 TextButton.icon(
                   onPressed: player.clearUpcomingQueue,

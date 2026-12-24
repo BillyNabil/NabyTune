@@ -80,8 +80,24 @@ class AudioProxyServer {
     final totalLen = info.contentLength;
 
     if (totalLen != null && totalLen > 0 && totalLen <= _maxDirectFileBytes) {
-      final file = await _downloadFullTrack(dir, videoId, info);
-      return Uri.file(file.path);
+      try {
+        final file = await _downloadFullTrack(dir, videoId, info);
+        return Uri.file(file.path);
+      } catch (_) {
+        try {
+          final refreshed = await YouTubeService.instance.resolveStream(videoId);
+          final refreshedLen = refreshed.contentLength;
+          if (refreshedLen != null &&
+              refreshedLen > 0 &&
+              refreshedLen <= _maxDirectFileBytes) {
+            final file = await _downloadFullTrack(dir, videoId, refreshed);
+            return Uri.file(file.path);
+          }
+          return await registerStream(videoId, refreshed);
+        } catch (_) {
+          return await registerStream(videoId, info);
+        }
+      }
     }
 
     return registerStream(videoId, info);
@@ -505,7 +521,7 @@ class AudioProxyServer {
     int expectedLen,
   ) async {
     Object? lastError;
-    for (var attempt = 0; attempt < 4; attempt++) {
+    for (var attempt = 0; attempt < 5; attempt++) {
       try {
         final info = entry.info;
         final request = http.Request('GET', Uri.parse(info.url))
@@ -533,14 +549,14 @@ class AudioProxyServer {
         }
       } catch (e) {
         lastError = e;
-        if (attempt == 1) {
+        if (attempt >= 1) {
           _resetHttpClient();
           try {
             await _refreshStreamSerialized(videoId, entry);
           } catch (_) {}
         }
       }
-      if (attempt < 3) {
+      if (attempt < 4) {
         await Future.delayed(Duration(milliseconds: 300 * (attempt + 1)));
       }
     }
@@ -549,7 +565,8 @@ class AudioProxyServer {
 
   Future<void> _pipeDirect(HttpRequest req, StreamInfo info) async {
     final request = http.Request('GET', Uri.parse(info.url))
-      ..headers['User-Agent'] = info.userAgent;
+      ..headers['User-Agent'] = info.userAgent
+      ..headers['Connection'] = 'keep-alive';
     final range = req.headers.value(HttpHeaders.rangeHeader);
     if (range != null) {
       request.headers['Range'] = range;

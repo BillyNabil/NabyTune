@@ -32,6 +32,8 @@ class PlayerService extends ChangeNotifier {
 
   final List<Track> _queue = [];
   final List<int> _queueIds = [];
+  final Set<String> _shufflePlayedIds = {};
+  final Random _rng = Random();
   int _nextQueueUid = 1;
   int _currentIndex = -1;
   bool _shuffle = false;
@@ -39,10 +41,15 @@ class PlayerService extends ChangeNotifier {
   bool _isLoading = false;
   bool _isBuffering = false;
   bool _isRecovering = false;
+  bool _shouldBePlaying = false;
+  bool _resumeAfterInterruption = false;
   int _recoveryAttempts = 0;
   String? _error;
   int _loadToken = 0;
   bool _handlingCompletion = false;
+  Future<bool>? _radioAppendFuture;
+  AudioSession? _audioSession;
+  Timer? _bufferingWatchdog;
 
   LyricsData? _lyrics;
   bool _lyricsLoading = false;
@@ -135,6 +142,22 @@ class PlayerService extends ChangeNotifier {
       if (state.processingState == ProcessingState.ready && state.playing) {
         _recoveryAttempts = 0;
         _isRecovering = false;
+        _cancelBufferingWatchdog();
+      } else if (state.processingState == ProcessingState.buffering &&
+          _shouldBePlaying &&
+          !_isLoading &&
+          !_isRecovering) {
+        _startBufferingWatchdog();
+      } else {
+        _cancelBufferingWatchdog();
+      }
+
+      if (state.processingState == ProcessingState.idle &&
+          _shouldBePlaying &&
+          !_isLoading &&
+          !_isRecovering &&
+          currentTrack != null) {
+        unawaited(_handlePlaybackError('Playback interrupted unexpectedly'));
       }
 
       if (state.processingState == ProcessingState.completed && !_handlingCompletion) {
@@ -150,16 +173,65 @@ class PlayerService extends ChangeNotifier {
     });
   }
 
+  void _startBufferingWatchdog() {
+    if (_bufferingWatchdog != null) return;
+    final token = _loadToken;
+    _bufferingWatchdog = Timer(const Duration(seconds: 15), () {
+      _bufferingWatchdog = null;
+      if (token != _loadToken) return;
+      if (_shouldBePlaying && !_isLoading && !_isRecovering && currentTrack != null) {
+        unawaited(_handlePlaybackError('Buffering stalled'));
+      }
+    });
+  }
+
+  void _cancelBufferingWatchdog() {
+    _bufferingWatchdog?.cancel();
+    _bufferingWatchdog = null;
+  }
+
   Future<void> _configureAudioSession() async {
     try {
       final session = await AudioSession.instance;
+      _audioSession = session;
       await session.configure(const AudioSessionConfiguration.music());
       session.becomingNoisyEventStream.listen((_) {
+        _shouldBePlaying = false;
+        _resumeAfterInterruption = false;
         if (_audio.playing) {
           unawaited(_audio.pause());
         }
       });
+      session.interruptionEventStream.listen((event) {
+        if (event.begin) {
+          if (event.type == AudioInterruptionType.duck) {
+            unawaited(_audio.setVolume(0.3));
+          } else {
+            if (_audio.playing || _shouldBePlaying) {
+              _resumeAfterInterruption = true;
+              unawaited(_audio.pause());
+            }
+          }
+        } else {
+          if (event.type == AudioInterruptionType.duck) {
+            unawaited(_audio.setVolume(1.0));
+          } else if (_resumeAfterInterruption) {
+            _resumeAfterInterruption = false;
+            if (event.type == AudioInterruptionType.pause) {
+              _shouldBePlaying = true;
+              unawaited(_playWithSession());
+            }
+          }
+        }
+      });
     } catch (_) {}
+  }
+
+  Future<void> _playWithSession() async {
+    try {
+      await _audioSession?.setActive(true);
+    } catch (_) {}
+    await _audio.play();
   }
 
   Future<void> _handlePlaybackError(Object e) async {
@@ -167,22 +239,32 @@ class PlayerService extends ChangeNotifier {
     final resumeAt = positionNotifier.value;
     final token = _loadToken;
 
-    // Auto-recover mid-song errors up to 3 times by refreshing the stream & resuming
-    if (track != null && _recoveryAttempts < 3) {
+    // Auto-recover mid-song errors up to 5 times by refreshing the stream & resuming
+    if (track != null && _recoveryAttempts < 5 && !_isRecovering) {
       _recoveryAttempts++;
       _isRecovering = true;
       _error = null;
+      _cancelBufferingWatchdog();
       notifyListeners();
 
-      await Future.delayed(Duration(milliseconds: 500 * _recoveryAttempts));
-      if (token != _loadToken) return;
+      await Future.delayed(Duration(milliseconds: 450 * _recoveryAttempts));
+      if (token != _loadToken) {
+        _isRecovering = false;
+        return;
+      }
 
       try {
         final stream = await YouTubeService.instance.resolveStream(track.videoId);
-        if (token != _loadToken) return;
+        if (token != _loadToken) {
+          _isRecovering = false;
+          return;
+        }
 
         final audioUri = await AudioProxyServer.instance.prepareAudioUri(track.videoId, stream);
-        if (token != _loadToken) return;
+        if (token != _loadToken) {
+          _isRecovering = false;
+          return;
+        }
 
         final artUri = Uri.tryParse(track.sizedThumbnail(544));
         final source = AudioSource.uri(
@@ -201,13 +283,19 @@ class PlayerService extends ChangeNotifier {
           source,
           initialPosition: resumeAt > Duration.zero ? resumeAt : null,
         );
-        if (token != _loadToken) return;
+        if (token != _loadToken) {
+          _isRecovering = false;
+          return;
+        }
         _isLoading = false;
         _isRecovering = false;
         notifyListeners();
-        unawaited(_audio.play());
+        if (_shouldBePlaying) {
+          unawaited(_playWithSession());
+        }
         return;
       } catch (_) {
+        _isRecovering = false;
         // Fall through to showing error if all recovery attempts fail
       }
     }
@@ -215,11 +303,13 @@ class PlayerService extends ChangeNotifier {
     if (token != _loadToken) return;
     _isLoading = false;
     _isRecovering = false;
+    _shouldBePlaying = false;
     _error = e.toString().replaceFirst('Exception: ', '');
     notifyListeners();
   }
 
   void _setQueueTracks(List<Track> tracks) {
+    _shufflePlayedIds.clear();
     _queue
       ..clear()
       ..addAll(tracks);
@@ -249,8 +339,8 @@ class PlayerService extends ChangeNotifier {
 
     await _loadCurrentTrack();
 
-    if (_queue.length == 1) {
-      unawaited(_populateRadio(track.videoId));
+    if (_queue.length == 1 && LibraryService.instance.autoPlay) {
+      unawaited(_appendShuffledRadio(track));
     }
   }
 
@@ -258,6 +348,28 @@ class PlayerService extends ChangeNotifier {
     if (index < 0 || index >= _queue.length) return;
     _currentIndex = index;
     await _loadCurrentTrack();
+  }
+
+  void playNext(Track track) {
+    if (_queue.isEmpty || _currentIndex < 0) {
+      unawaited(playTrack(track));
+      return;
+    }
+    if (currentTrack?.videoId == track.videoId) return;
+
+    final existingIdx = _queue.indexWhere((t) => t.videoId == track.videoId);
+    if (existingIdx >= 0) {
+      final insertIdx = existingIdx < _currentIndex ? _currentIndex : _currentIndex + 1;
+      reorderQueue(existingIdx, insertIdx);
+      return;
+    }
+    final targetIdx = (_currentIndex + 1).clamp(0, _queue.length);
+    _queue.insert(targetIdx, track);
+    _queueIds.insert(targetIdx, _nextQueueUid++);
+    notifyListeners();
+    if (targetIdx == _currentIndex + 1) {
+      unawaited(AudioProxyServer.instance.prefetchNextTrack(track.videoId));
+    }
   }
 
   void addToQueue(Track track) {
@@ -324,6 +436,7 @@ class PlayerService extends ChangeNotifier {
       _sleepUntil = DateTime.now().add(duration);
       _sleepTimer = Timer(duration, () async {
         _cancelSleepTimer(notify: false);
+        _shouldBePlaying = false;
         await _audio.pause();
         notifyListeners();
       });
@@ -350,18 +463,47 @@ class PlayerService extends ChangeNotifier {
     if (notify) notifyListeners();
   }
 
-  Future<void> _populateRadio(String videoId) async {
-    try {
-      final radio = await YouTubeService.instance.getUpNextRadio(videoId);
-      if (_queue.isEmpty || _queue.first.videoId != videoId) return;
-      for (final t in radio) {
-        if (!_queue.any((q) => q.videoId == t.videoId)) {
-          _queue.add(t);
-          _queueIds.add(_nextQueueUid++);
+  Future<bool> _appendShuffledRadio(Track seed) {
+    final active = _radioAppendFuture;
+    if (active != null) return active;
+
+    final future = () async {
+      try {
+        final related = await YouTubeService.instance.getRelatedTracks(seed);
+        if (related.isEmpty) return false;
+
+        final existingIds = _queue.map((q) => q.videoId).toSet();
+        var candidates = related.where((t) => !existingIds.contains(t.videoId)).toList();
+        if (candidates.isEmpty) {
+          candidates = related.where((t) => t.videoId != seed.videoId).toList();
         }
+        if (candidates.isEmpty) return false;
+
+        candidates.shuffle(_rng);
+        final wasAtEnd = _currentIndex >= _queue.length - 1;
+        for (final t in candidates) {
+          if (!_queue.any((q) => q.videoId == t.videoId)) {
+            _queue.add(t);
+            _queueIds.add(_nextQueueUid++);
+          }
+        }
+        notifyListeners();
+        if (wasAtEnd && _currentIndex + 1 < _queue.length) {
+          unawaited(AudioProxyServer.instance.prefetchNextTrack(_queue[_currentIndex + 1].videoId));
+        }
+        return true;
+      } catch (_) {
+        return false;
       }
-      notifyListeners();
-    } catch (_) {}
+    }();
+
+    _radioAppendFuture = future;
+    future.whenComplete(() {
+      if (_radioAppendFuture == future) {
+        _radioAppendFuture = null;
+      }
+    });
+    return future;
   }
 
   Future<void> _loadCurrentTrack() async {
@@ -369,8 +511,12 @@ class PlayerService extends ChangeNotifier {
     if (track == null) return;
 
     final token = ++_loadToken;
+    _cancelBufferingWatchdog();
     _recoveryAttempts = 0;
     _isRecovering = false;
+    _shouldBePlaying = true;
+    _resumeAfterInterruption = false;
+    _shufflePlayedIds.add(track.videoId);
     _isLoading = true;
     _error = null;
     _lyricsOffset = Duration.zero;
@@ -386,8 +532,17 @@ class PlayerService extends ChangeNotifier {
     unawaited(LibraryService.instance.updateCoverColorFromUrl(track.sizedThumbnail(180)));
 
     try {
-      await _audio.stop();
-      final stream = await YouTubeService.instance.resolveStream(track.videoId);
+      if (_audio.playing) {
+        await _audio.pause();
+      }
+      StreamInfo stream;
+      try {
+        stream = await YouTubeService.instance.resolveStream(track.videoId);
+      } catch (_) {
+        await Future.delayed(const Duration(milliseconds: 400));
+        if (token != _loadToken) return;
+        stream = await YouTubeService.instance.resolveStream(track.videoId);
+      }
       if (token != _loadToken) return;
 
       var activeTrack = track;
@@ -436,14 +591,17 @@ class PlayerService extends ChangeNotifier {
       }
       _isLoading = false;
       notifyListeners();
-      unawaited(_audio.play());
-      // Prefetch next track in queue so transitions are instant
+      unawaited(_playWithSession());
+      // Prefetch next track in queue, or proactively populate & shuffle YT Music radio when at queue end
       if (_currentIndex + 1 < _queue.length) {
         unawaited(AudioProxyServer.instance.prefetchNextTrack(_queue[_currentIndex + 1].videoId));
+      } else if (_repeat == NabyRepeatMode.off && LibraryService.instance.autoPlay) {
+        unawaited(_appendShuffledRadio(activeTrack));
       }
     } catch (e) {
       if (token != _loadToken) return;
       _isLoading = false;
+      _shouldBePlaying = false;
       _error = e.toString().replaceFirst('Exception: ', '');
       notifyListeners();
     }
@@ -464,9 +622,12 @@ class PlayerService extends ChangeNotifier {
     }
     try {
       if (_audio.playing) {
+        _shouldBePlaying = false;
+        _cancelBufferingWatchdog();
         await _audio.pause();
       } else {
-        await _audio.play();
+        _shouldBePlaying = true;
+        await _playWithSession();
       }
     } catch (e) {
       await _handlePlaybackError(e);
@@ -483,16 +644,49 @@ class PlayerService extends ChangeNotifier {
   Future<void> next() async {
     if (_queue.isEmpty) return;
     if (_shuffle && _queue.length > 1) {
-      final rnd = Random();
-      var nextIdx = _currentIndex;
-      while (nextIdx == _currentIndex) {
-        nextIdx = rnd.nextInt(_queue.length);
+      final unplayed = <int>[];
+      for (var i = 0; i < _queue.length; i++) {
+        if (i != _currentIndex && !_shufflePlayedIds.contains(_queue[i].videoId)) {
+          unplayed.add(i);
+        }
       }
-      _currentIndex = nextIdx;
+      if (unplayed.isNotEmpty) {
+        _currentIndex = unplayed[_rng.nextInt(unplayed.length)];
+      } else if (_repeat == NabyRepeatMode.off &&
+          LibraryService.instance.autoPlay &&
+          currentTrack != null) {
+        final prevLen = _queue.length;
+        final added = await _appendShuffledRadio(currentTrack!);
+        if (added && _queue.length > prevLen) {
+          _currentIndex = prevLen;
+        } else {
+          _shufflePlayedIds.clear();
+          var nextIdx = _currentIndex;
+          while (nextIdx == _currentIndex) {
+            nextIdx = _rng.nextInt(_queue.length);
+          }
+          _currentIndex = nextIdx;
+        }
+      } else {
+        _shufflePlayedIds.clear();
+        var nextIdx = _currentIndex;
+        while (nextIdx == _currentIndex) {
+          nextIdx = _rng.nextInt(_queue.length);
+        }
+        _currentIndex = nextIdx;
+      }
     } else if (_currentIndex + 1 < _queue.length) {
       _currentIndex++;
     } else if (_repeat == NabyRepeatMode.all) {
       _currentIndex = 0;
+    } else if (LibraryService.instance.autoPlay && currentTrack != null) {
+      final prevLen = _queue.length;
+      final added = await _appendShuffledRadio(currentTrack!);
+      if (added && _queue.length > prevLen) {
+        _currentIndex = prevLen;
+      } else {
+        return;
+      }
     } else {
       return;
     }
@@ -517,21 +711,35 @@ class PlayerService extends ChangeNotifier {
   }
 
   Future<void> _handleTrackCompleted() async {
+    // Guard against premature mid-song stream EOF reported as completed by ExoPlayer
+    if (_duration > const Duration(seconds: 15) &&
+        positionNotifier.value < _duration - const Duration(seconds: 5) &&
+        _recoveryAttempts < 5 &&
+        _shouldBePlaying &&
+        currentTrack != null) {
+      await _handlePlaybackError('Stream ended unexpectedly');
+      return;
+    }
+
     if (_sleepEndOfTrack) {
       _cancelSleepTimer();
+      _shouldBePlaying = false;
       await _audio.pause();
       await _audio.seek(Duration.zero);
       return;
     }
     if (_repeat == NabyRepeatMode.one) {
       await _audio.seek(Duration.zero);
-      unawaited(_audio.play());
+      unawaited(_playWithSession());
       return;
     }
     if (_currentIndex + 1 < _queue.length ||
         _repeat == NabyRepeatMode.all ||
-        (_shuffle && _queue.length > 1)) {
+        (_shuffle && _queue.length > 1) ||
+        LibraryService.instance.autoPlay) {
       await next();
+    } else {
+      _shouldBePlaying = false;
     }
   }
 
@@ -552,6 +760,7 @@ class PlayerService extends ChangeNotifier {
   @override
   void dispose() {
     _cancelSleepTimer(notify: false);
+    _cancelBufferingWatchdog();
     positionNotifier.dispose();
     bufferedNotifier.dispose();
     _audio.dispose();

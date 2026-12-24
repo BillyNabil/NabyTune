@@ -12,6 +12,7 @@ import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
 import androidx.core.app.ActivityCompat
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import com.ryanheise.audioservice.AudioServiceActivity
 import io.flutter.embedding.engine.FlutterEngine
@@ -19,7 +20,7 @@ import io.flutter.plugin.common.MethodChannel
 
 class MainActivity : AudioServiceActivity() {
     companion object {
-        private const val CHANNEL_ID = "com.nabytune.nabytune_flutter.media"
+        private const val CHANNEL_ID = "com.nabytune.nabytune_flutter.media_v2"
         private const val CHANNEL_NAME = "NabyTune Playback"
         private const val METHOD_CHANNEL = "com.nabytune/system"
         private const val REQ_NOTIFICATIONS = 1001
@@ -66,6 +67,13 @@ class MainActivity : AudioServiceActivity() {
                         openBatteryOptimizationSettings()
                         result.success(null)
                     }
+                    "areNotificationsEnabled" -> {
+                        result.success(areNotificationsAllowed())
+                    }
+                    "requestNotificationPermission" -> {
+                        requestNotificationPermissionIfNeeded()
+                        result.success(null)
+                    }
                     else -> result.notImplemented()
                 }
             }
@@ -91,6 +99,51 @@ class MainActivity : AudioServiceActivity() {
                 }
             } catch (_: Exception) {
             }
+        }
+    }
+
+    private fun areNotificationsAllowed(): Boolean {
+        val enabled = NotificationManagerCompat.from(this).areNotificationsEnabled()
+        if (!enabled) return false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val manager = getSystemService(NotificationManager::class.java)
+            val channel = manager?.getNotificationChannel(CHANNEL_ID)
+            if (channel != null && channel.importance == NotificationManager.IMPORTANCE_NONE) {
+                return false
+            }
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            return ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) ==
+                PackageManager.PERMISSION_GRANTED
+        }
+        return true
+    }
+
+    private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                if (ActivityCompat.shouldShowRequestPermissionRationale(
+                        this,
+                        Manifest.permission.POST_NOTIFICATIONS
+                    )
+                ) {
+                    ActivityCompat.requestPermissions(
+                        this,
+                        arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                        REQ_NOTIFICATIONS
+                    )
+                } else {
+                    openAppNotificationSettings()
+                }
+                return
+            }
+        }
+        if (!NotificationManagerCompat.from(this).areNotificationsEnabled()) {
+            openAppNotificationSettings()
         }
     }
 

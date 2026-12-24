@@ -1,4 +1,6 @@
+import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'package:http/http.dart' as http;
 import '../models/track.dart';
 
@@ -54,22 +56,61 @@ class YouTubeService {
       'Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15';
   static const String _webRemixVersion = '1.20251020.01.00';
 
-  final http.Client _client = http.Client();
+  http.Client _client = http.Client();
   String? _visitorData;
+
+  void _resetClient() {
+    _client = http.Client();
+  }
+
+  Future<http.Response> _postWithRetry(
+    Uri url, {
+    required Map<String, String> headers,
+    required String body,
+  }) async {
+    Object? lastError;
+    for (var attempt = 0; attempt < 3; attempt++) {
+      try {
+        return await _client
+            .post(url, headers: headers, body: body)
+            .timeout(const Duration(seconds: 15));
+      } catch (e) {
+        lastError = e;
+        _resetClient();
+        if (attempt < 2) {
+          await Future.delayed(Duration(milliseconds: 250 * (attempt + 1)));
+        }
+      }
+    }
+    throw lastError ?? const HttpException('Network request failed');
+  }
 
   Future<String> _ensureVisitorData({bool forceRefresh = false}) async {
     if (!forceRefresh && _visitorData != null && _visitorData!.isNotEmpty) {
       return _visitorData!;
     }
-    final res = await _client
-        .get(
-          Uri.parse('https://music.youtube.com/'),
-          headers: {
-            'User-Agent': _webUa,
-            'Accept-Language': 'en-US,en;q=0.9',
-          },
-        )
-        .timeout(const Duration(seconds: 12));
+    http.Response? res;
+    Object? lastError;
+    for (var attempt = 0; attempt < 2; attempt++) {
+      try {
+        res = await _client
+            .get(
+              Uri.parse('https://music.youtube.com/'),
+              headers: {
+                'User-Agent': _webUa,
+                'Accept-Language': 'en-US,en;q=0.9',
+              },
+            )
+            .timeout(const Duration(seconds: 12));
+        break;
+      } catch (e) {
+        lastError = e;
+        _resetClient();
+      }
+    }
+    if (res == null) {
+      throw lastError ?? const HttpException('Failed to connect to YouTube Music');
+    }
     if (res.statusCode >= 400) {
       throw Exception('Failed to load YouTube Music (${res.statusCode})');
     }
@@ -99,21 +140,19 @@ class YouTubeService {
         },
       },
     };
-    final res = await _client
-        .post(
-          Uri.parse('https://music.youtube.com/youtubei/v1/$endpoint?prettyPrint=false'),
-          headers: {
-            'Content-Type': 'application/json',
-            'User-Agent': _webUa,
-            'X-YouTube-Client-Name': '67',
-            'X-YouTube-Client-Version': _webRemixVersion,
-            'X-Goog-Visitor-Id': vd,
-            'Origin': 'https://music.youtube.com',
-            'Referer': 'https://music.youtube.com/',
-          },
-          body: jsonEncode(body),
-        )
-        .timeout(const Duration(seconds: 15));
+    final res = await _postWithRetry(
+      Uri.parse('https://music.youtube.com/youtubei/v1/$endpoint?prettyPrint=false'),
+      headers: {
+        'Content-Type': 'application/json',
+        'User-Agent': _webUa,
+        'X-YouTube-Client-Name': '67',
+        'X-YouTube-Client-Version': _webRemixVersion,
+        'X-Goog-Visitor-Id': vd,
+        'Origin': 'https://music.youtube.com',
+        'Referer': 'https://music.youtube.com/',
+      },
+      body: jsonEncode(body),
+    );
     if (res.statusCode >= 400) {
       throw Exception('YouTube Music API error (${res.statusCode})');
     }
@@ -144,19 +183,17 @@ class YouTubeService {
           },
         },
       };
-      final res = await _client
-          .post(
-            Uri.parse('https://www.youtube.com/youtubei/v1/player?prettyPrint=false'),
-            headers: {
-              'Content-Type': 'application/json',
-              'User-Agent': _visionOsUa,
-              'X-YouTube-Client-Name': '101',
-              'X-YouTube-Client-Version': '1.02',
-              'X-Goog-Visitor-Id': vd,
-            },
-            body: jsonEncode(body),
-          )
-          .timeout(const Duration(seconds: 15));
+      final res = await _postWithRetry(
+        Uri.parse('https://www.youtube.com/youtubei/v1/player?prettyPrint=false'),
+        headers: {
+          'Content-Type': 'application/json',
+          'User-Agent': _visionOsUa,
+          'X-YouTube-Client-Name': '101',
+          'X-YouTube-Client-Version': '1.02',
+          'X-Goog-Visitor-Id': vd,
+        },
+        body: jsonEncode(body),
+      );
 
       if (res.statusCode >= 400) {
         if (attempt == 0) continue;
@@ -411,6 +448,25 @@ class YouTubeService {
       ));
     }
     return tracks;
+  }
+
+  /// Fetches related/similar tracks for YT Music-style radio & autoplay,
+  /// falling back to a song search if the Up Next panel is empty.
+  Future<List<Track>> getRelatedTracks(Track seed) async {
+    try {
+      final radio = await getUpNextRadio(seed.videoId);
+      if (radio.isNotEmpty) return radio;
+    } catch (_) {}
+
+    try {
+      final query = '${seed.artist} ${seed.title}'.trim();
+      if (query.isNotEmpty) {
+        final res = await search(query, filter: SearchFilter.songs);
+        return res.songs.where((t) => t.videoId != seed.videoId).toList();
+      }
+    } catch (_) {}
+
+    return const [];
   }
 
   /// Fetches synced or plain lyrics directly from YouTube Music's Lyrics tab.

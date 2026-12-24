@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../models/track.dart';
 import '../services/library_service.dart';
 import '../services/player_service.dart';
+import 'playlist_sheets.dart';
 import 'theme.dart';
 
 class TrackTile extends StatelessWidget {
@@ -11,11 +12,13 @@ class TrackTile extends StatelessWidget {
     required this.track,
     required this.onTap,
     this.trailing,
+    this.onRemoveFromPlaylist,
   });
 
   final Track track;
   final VoidCallback onTap;
   final Widget? trailing;
+  final VoidCallback? onRemoveFromPlaylist;
 
   @override
   Widget build(BuildContext context) {
@@ -93,17 +96,13 @@ class TrackTile extends StatelessWidget {
                     onPressed: () => lib.toggleLike(track),
                   ),
                   IconButton(
-                    icon: const Icon(Icons.playlist_add_rounded, color: NabyColors.textTertiary, size: 20),
-                    tooltip: 'Add to queue',
-                    onPressed: () {
-                      player.addToQueue(track);
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        SnackBar(
-                          content: Text('Added "${track.title}" to queue'),
-                          duration: const Duration(seconds: 2),
-                        ),
-                      );
-                    },
+                    icon: const Icon(Icons.more_vert_rounded, color: NabyColors.textTertiary, size: 20),
+                    tooltip: 'More options',
+                    onPressed: () => showTrackOptionsSheet(
+                      context,
+                      track,
+                      onRemoveFromPlaylist: onRemoveFromPlaylist,
+                    ),
                   ),
                 ],
               ),

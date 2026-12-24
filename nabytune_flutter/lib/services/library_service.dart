@@ -3,6 +3,7 @@ import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
+import '../models/playlist.dart';
 import '../models/track.dart';
 
 class LibraryService extends ChangeNotifier {
@@ -10,11 +11,13 @@ class LibraryService extends ChangeNotifier {
   static final LibraryService instance = LibraryService._();
 
   static const _kLiked = 'nabytune_liked';
+  static const _kPlaylists = 'nabytune_playlists';
   static const _kHistory = 'nabytune_history';
   static const _kSearchHistory = 'nabytune_search_history';
   static const _kAccent = 'nabytune_accent';
   static const _kShowRomaji = 'nabytune_show_romaji';
   static const _kFollowCover = 'nabytune_follow_cover';
+  static const _kAutoPlay = 'nabytune_autoplay';
 
   static const List<({String name, int color})> accentPresets = [
     (name: 'Lime', color: 0xFFC6F24E),
@@ -29,21 +32,26 @@ class LibraryService extends ChangeNotifier {
 
   SharedPreferences? _prefs;
   final List<Track> _liked = [];
+  final List<UserPlaylist> _playlists = [];
   final List<Track> _history = [];
   final List<String> _searchHistory = [];
   Color _pickedAccent = const Color(0xFFC6F24E);
   Color? _coverAccent;
   bool _followCover = true;
   bool _showRomaji = true;
+  bool _autoPlay = true;
   String? _lastCoverUrl;
+  int _playlistUidCounter = 0;
 
   List<Track> get liked => List.unmodifiable(_liked);
+  List<UserPlaylist> get playlists => List.unmodifiable(_playlists);
   List<Track> get history => List.unmodifiable(_history);
   List<String> get searchHistory => List.unmodifiable(_searchHistory);
   Color get pickedAccent => _pickedAccent;
   Color? get coverAccent => _coverAccent;
   bool get followCover => _followCover;
   bool get showRomaji => _showRomaji;
+  bool get autoPlay => _autoPlay;
 
   Color get ambientColor => _coverAccent ?? _pickedAccent;
 
@@ -53,6 +61,7 @@ class LibraryService extends ChangeNotifier {
   Future<void> init() async {
     _prefs = await SharedPreferences.getInstance();
     _loadList(_kLiked, _liked);
+    _loadPlaylists();
     _loadList(_kHistory, _history);
     final searches = _prefs?.getStringList(_kSearchHistory);
     if (searches != null) {
@@ -66,7 +75,29 @@ class LibraryService extends ChangeNotifier {
     }
     _followCover = _prefs?.getBool(_kFollowCover) ?? true;
     _showRomaji = _prefs?.getBool(_kShowRomaji) ?? true;
+    _autoPlay = _prefs?.getBool(_kAutoPlay) ?? true;
     notifyListeners();
+  }
+
+  void _loadPlaylists() {
+    final raw = _prefs?.getString(_kPlaylists);
+    if (raw == null || raw.isEmpty) return;
+    try {
+      final list = jsonDecode(raw) as List;
+      _playlists
+        ..clear()
+        ..addAll(list
+            .whereType<Map<String, dynamic>>()
+            .map(UserPlaylist.fromJson)
+            .where((p) => p.id.isNotEmpty));
+    } catch (_) {}
+  }
+
+  Future<void> _savePlaylists() async {
+    await _prefs?.setString(
+      _kPlaylists,
+      jsonEncode(_playlists.map((p) => p.toJson()).toList()),
+    );
   }
 
   void _loadList(String key, List<Track> target) {
@@ -98,6 +129,100 @@ class LibraryService extends ChangeNotifier {
     }
     notifyListeners();
     await _saveList(_kLiked, _liked);
+  }
+
+  UserPlaylist? playlistById(String id) {
+    for (final p in _playlists) {
+      if (p.id == id) return p;
+    }
+    return null;
+  }
+
+  Future<UserPlaylist> createPlaylist(String name, {Track? initialTrack}) async {
+    final cleanName = name.trim().isEmpty ? 'My Playlist' : name.trim();
+    final now = DateTime.now();
+    final id = 'pl_${now.microsecondsSinceEpoch}_${++_playlistUidCounter}';
+    final playlist = UserPlaylist(
+      id: id,
+      name: cleanName,
+      tracks: initialTrack != null ? [initialTrack] : const [],
+      createdAt: now,
+      updatedAt: now,
+    );
+    _playlists.insert(0, playlist);
+    notifyListeners();
+    await _savePlaylists();
+    return playlist;
+  }
+
+  Future<void> renamePlaylist(String playlistId, String newName) async {
+    final clean = newName.trim();
+    if (clean.isEmpty) return;
+    final idx = _playlists.indexWhere((p) => p.id == playlistId);
+    if (idx < 0) return;
+    _playlists[idx] = _playlists[idx].copyWith(
+      name: clean,
+      updatedAt: DateTime.now(),
+    );
+    notifyListeners();
+    await _savePlaylists();
+  }
+
+  Future<void> deletePlaylist(String playlistId) async {
+    final prevLen = _playlists.length;
+    _playlists.removeWhere((p) => p.id == playlistId);
+    if (_playlists.length == prevLen) return;
+    notifyListeners();
+    await _savePlaylists();
+  }
+
+  Future<bool> addTrackToPlaylist(String playlistId, Track track) async {
+    final idx = _playlists.indexWhere((p) => p.id == playlistId);
+    if (idx < 0) return false;
+    final existing = _playlists[idx];
+    if (existing.tracks.any((t) => t.videoId == track.videoId)) {
+      return false;
+    }
+    _playlists[idx] = existing.copyWith(
+      tracks: [...existing.tracks, track],
+      updatedAt: DateTime.now(),
+    );
+    notifyListeners();
+    await _savePlaylists();
+    return true;
+  }
+
+  Future<void> removeTrackFromPlaylist(String playlistId, String videoId) async {
+    final idx = _playlists.indexWhere((p) => p.id == playlistId);
+    if (idx < 0) return;
+    final existing = _playlists[idx];
+    final nextTracks = existing.tracks.where((t) => t.videoId != videoId).toList();
+    if (nextTracks.length == existing.tracks.length) return;
+    _playlists[idx] = existing.copyWith(
+      tracks: nextTracks,
+      updatedAt: DateTime.now(),
+    );
+    notifyListeners();
+    await _savePlaylists();
+  }
+
+  Future<void> reorderPlaylistTrack(String playlistId, int oldIndex, int newIndex) async {
+    final idx = _playlists.indexWhere((p) => p.id == playlistId);
+    if (idx < 0) return;
+    final existing = _playlists[idx];
+    if (oldIndex < 0 || oldIndex >= existing.tracks.length) return;
+    if (newIndex > oldIndex) newIndex--;
+    if (newIndex < 0 || newIndex >= existing.tracks.length || oldIndex == newIndex) return;
+
+    final updated = List<Track>.from(existing.tracks);
+    final item = updated.removeAt(oldIndex);
+    updated.insert(newIndex, item);
+    _playlists[idx] = existing.copyWith(
+      tracks: updated,
+      updatedAt: DateTime.now(),
+    );
+    notifyListeners();
+    await _savePlaylists();
   }
 
   Future<void> addHistory(Track track) async {
@@ -154,10 +279,30 @@ class LibraryService extends ChangeNotifier {
         changed = true;
       }
     }
+    var playlistsChanged = false;
+    for (var pIdx = 0; pIdx < _playlists.length; pIdx++) {
+      final pl = _playlists[pIdx];
+      var plChanged = false;
+      final nextTracks = List<Track>.from(pl.tracks);
+      for (var i = 0; i < nextTracks.length; i++) {
+        if (nextTracks[i].videoId == updated.videoId && nextTracks[i].artist != updated.artist) {
+          nextTracks[i] = updated;
+          plChanged = true;
+        }
+      }
+      if (plChanged) {
+        _playlists[pIdx] = pl.copyWith(tracks: nextTracks);
+        playlistsChanged = true;
+        changed = true;
+      }
+    }
     if (changed) {
       notifyListeners();
       await _saveList(_kHistory, _history);
       await _saveList(_kLiked, _liked);
+      if (playlistsChanged) {
+        await _savePlaylists();
+      }
     }
   }
 
@@ -177,6 +322,12 @@ class LibraryService extends ChangeNotifier {
     _showRomaji = value;
     notifyListeners();
     await _prefs?.setBool(_kShowRomaji, value);
+  }
+
+  Future<void> setAutoPlay(bool value) async {
+    _autoPlay = value;
+    notifyListeners();
+    await _prefs?.setBool(_kAutoPlay, value);
   }
 
   Future<void> updateCoverColorFromUrl(String url) async {

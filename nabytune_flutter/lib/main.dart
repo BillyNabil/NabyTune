@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:ui';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:just_audio_background/just_audio_background.dart';
 import 'services/library_service.dart';
 import 'ui/home_page.dart';
@@ -22,15 +23,15 @@ Future<void> main() async {
 
   try {
     await JustAudioBackground.init(
-      androidNotificationChannelId: 'com.nabytune.nabytune_flutter.media',
+      androidNotificationChannelId: 'com.nabytune.nabytune_flutter.media_v2',
       androidNotificationChannelName: 'NabyTune Playback',
       androidNotificationIcon: 'drawable/ic_stat_nabytune',
       androidNotificationOngoing: true,
-      androidStopForegroundOnPause: true,
+      androidStopForegroundOnPause: false,
       preloadArtwork: true,
     );
-  } catch (_) {
-    // Continue running even if an OEM ROM restricts background service binding on cold start
+  } catch (e, st) {
+    debugPrint('JustAudioBackground.init failed: $e\n$st');
   }
 
   try {
@@ -67,7 +68,40 @@ class _MainShell extends StatefulWidget {
 }
 
 class _MainShellState extends State<_MainShell> {
+  static const MethodChannel _systemChannel = MethodChannel('com.nabytune/system');
   int _index = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      unawaited(_checkNotificationPermission());
+    });
+  }
+
+  Future<void> _checkNotificationPermission() async {
+    await Future.delayed(const Duration(seconds: 2));
+    if (!mounted) return;
+    try {
+      final enabled = await _systemChannel.invokeMethod<bool>('areNotificationsEnabled');
+      if (enabled == false && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: const Text(
+              'Enable notifications to show player controls on status bar & lockscreen',
+            ),
+            duration: const Duration(seconds: 6),
+            action: SnackBarAction(
+              label: 'Enable',
+              onPressed: () {
+                _systemChannel.invokeMethod('requestNotificationPermission').catchError((_) {});
+              },
+            ),
+          ),
+        );
+      }
+    } catch (_) {}
+  }
 
   static const _pages = [
     HomePage(),
