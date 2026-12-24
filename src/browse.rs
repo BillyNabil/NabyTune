@@ -210,7 +210,9 @@ impl NabyTune {
                     (Err(e), playlists) => {
                         // Who it is didn't come (YouTube Music's menu changes now and then), but
                         // the session may still be good: playlists and likes are tried anyway.
-                        app.account_error = Some(format!("{e:#}"));
+                        app.account_error = Some(e.downcast_ref::<account::SignInIssue>()
+                            .map(|issue| t(issue.message()).to_owned())
+                            .unwrap_or_else(|| format!("{e:#}")));
                         if let Ok(playlists) = playlists {
                             app.account_playlists = playlists;
                         }

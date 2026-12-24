@@ -2,6 +2,7 @@
 //! Keep transfer state and bounded reconnects on the decoder worker (delivery.rs).
 
 use std::sync::Mutex;
+use nabytune::i18n;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context as _, Result};
@@ -159,7 +160,7 @@ fn song(item: &Value, card: Option<&Card>) -> Option<SearchItem> {
         .iter()
         .filter(|p| !is_clock(p))
         .enumerate()
-        .filter_map(|(i, p)| (!(i == 0 && parts.len() > 1 && matches!(p.as_str(), "Song" | "Video" | "Lagu" | "Single"))).then_some(p))
+        .filter_map(|(i, p)| (!(i == 0 && parts.len() > 1 && matches!(p.as_str(), "Song" | "Video" | "Lagu" | "Single" | "Трек" | "Песня" | "Пісня" | "Видео" | "Відео" | "Сингл"))).then_some(p))
         .collect();
     let artist = named
         .first()
@@ -180,7 +181,8 @@ fn song(item: &Value, card: Option<&Card>) -> Option<SearchItem> {
 /// The artist out of a card's subtitle ("Single • Nabila Maharani & Tri Suaka • 2026"):
 /// without the kind of release and the year.
 fn card_artist(subtitle: &str) -> String {
-    const KINDS: [&str; 7] = ["Single", "Album", "EP", "Playlist", "Song", "Lagu", "Video"];
+    const KINDS: &[&str] = &["Single", "Album", "EP", "Playlist", "Song", "Lagu", "Video",
+        "Сингл", "Альбом", "Плейлист", "Плейліст", "Трек", "Песня", "Пісня", "Видео", "Відео"];
     subtitle
         .split(" • ")
         .filter(|part| !KINDS.contains(part) && !(part.len() == 4 && part.chars().all(|c| c.is_ascii_digit())))
@@ -611,6 +613,16 @@ fn quick_results(tracks: &Value, artists: &Value) -> (Vec<SearchItem>, Vec<Card>
     (songs, artists)
 }
 
+fn account_header(menu: &Value) -> &Value {
+    let mut headers = Vec::new();
+    find_all(menu, "activeAccountHeaderRenderer", &mut headers);
+    headers.first().copied().unwrap_or(&Value::Null)
+}
+
+fn account_text(value: &Value) -> String {
+    value["simpleText"].as_str().map(str::to_owned).unwrap_or_else(|| runs(value)).trim().to_owned()
+}
+
 impl YouTube {
     pub fn new() -> Self {
         let http = reqwest::blocking::Client::builder()
@@ -809,8 +821,19 @@ impl YouTube {
     }
 
     fn music_with_timeout(&self, endpoint: &str, body: Value, limit: Option<Duration>) -> Result<Value> {
+        let profile = self.account.lock().unwrap().clone();
+        if let Some(active) = &profile {
+            active.verify(|| {
+                let menu = self.music_request("account/account_menu", json!({}), limit, Some(active))?;
+                Ok(account_text(&account_header(&menu)["channelHandle"]))
+            }).map_err(|_| crate::account::SignInIssue::MissingSession)?;
+        }
+        self.music_request(endpoint, body, limit, profile.as_ref())
+    }
+
+    fn music_request(&self, endpoint: &str, body: Value, limit: Option<Duration>, profile: Option<&nabytune::profile::Profile>) -> Result<Value> {
         let mut request = json!({
-            "context": { "client": { "clientName": "WEB_REMIX", "clientVersion": WEB_REMIX_VERSION, "hl": "en", "gl": "ID" } },
+            "context": { "client": { "clientName": "WEB_REMIX", "clientVersion": WEB_REMIX_VERSION, "hl": i18n::language(), "gl": "ID" } },
         });
         if let (Some(target), Some(extra)) = (request.as_object_mut(), body.as_object()) {
             target.extend(extra.clone());
@@ -821,15 +844,15 @@ impl YouTube {
             .header("origin", "https://music.youtube.com")
             .header("x-origin", "https://music.youtube.com")
             .header("referer", "https://music.youtube.com/");
-        if let Some(profile) = self.account.lock().unwrap().clone() {
+        if let Some(profile) = profile {
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-            let cookie = profile.cookie;
-            post = post.header("cookie", cookie.as_str()).header("x-goog-authuser", profile.index);
+            let cookie = &profile.cookie;
+            post = post.header("cookie", cookie.as_str()).header("x-goog-authuser", &profile.index);
             if !profile.page.is_empty() {
                 post = post.header("x-goog-pageid", &profile.page);
                 request["context"]["user"]["onBehalfOfUser"] = json!(profile.page);
             }
-            if let Some(auth) = crate::account::authorization(&cookie, now) {
+            if let Some(auth) = crate::account::authorization(cookie, now) {
                 post = post.header("authorization", auth);
             }
         }
@@ -860,11 +883,15 @@ impl YouTube {
 
     /// Who is signed in: their name, handle and photo.
     pub fn account_info(&self) -> Result<Account> {
-        let menu = self.music("account/account_menu", json!({}))?;
-        let header = &menu["actions"][0]["openPopupAction"]["popup"]["multiPageMenuRenderer"]["header"]["activeAccountHeaderRenderer"];
-        let name = runs(&header["accountName"]);
+        let profile = self.account.lock().unwrap().clone();
+        let menu = self.music_request("account/account_menu", json!({}), None, profile.as_ref())?;
+        let header = account_header(&menu);
+        if let Some(active) = profile {
+            active.verify(|| Ok(account_text(&header["channelHandle"]))).map_err(|_| crate::account::SignInIssue::MissingSession)?;
+        }
+        let name = account_text(&header["accountName"]);
         anyhow::ensure!(!name.is_empty(), "YouTube Music didn't name the account");
-        Ok(Account { name, handle: runs(&header["channelHandle"]), photo: last_thumbnail(&header["accountPhoto"]) })
+        Ok(Account { name, handle: account_text(&header["channelHandle"]), photo: last_thumbnail(&header["accountPhoto"]) })
     }
 
     /// The account's playlists (its own and saved ones), as cards; "Liked music" first.
@@ -936,7 +963,7 @@ impl YouTube {
                 let title = runs(&shelf["header"]["musicCarouselShelfBasicHeaderRenderer"]["title"]);
                 // Podcast shelves ("Shows for you", "Podcasts", episodes): not playable here.
                 let lower = title.to_lowercase();
-                if title.is_empty() || ["podcast", "shows", "episode"].iter().any(|w| lower.contains(w)) {
+                if title.is_empty() || ["podcast", "shows", "episode", "подкаст", "эпизод", "епізод", "шоу"].iter().any(|w| lower.contains(w)) {
                     continue;
                 }
                 let Some(contents) = shelf["contents"].as_array() else { continue };

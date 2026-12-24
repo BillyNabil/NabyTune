@@ -87,11 +87,9 @@ pub fn sign_in(cancel: &AtomicBool, language: &str) -> Result<Option<String>> {
     }
     let profile = nabytune::profile::Profile::parse(cookie).context(SignInIssue::MissingSession)?;
     anyhow::ensure!(!profile.key.is_empty() && authorization(&profile.cookie, 0).is_some(), SignInIssue::MissingSession);
-    let expected = serde_json::from_str::<serde_json::Value>(cookie)?["handle"].as_str().unwrap_or_default().to_owned();
     let client = crate::youtube::YouTube::new();
     client.set_account(Some(profile));
-    let actual = client.account_info().map_err(|_| SignInIssue::MissingSession)?;
-    anyhow::ensure!(!expected.is_empty() && actual.handle == expected, SignInIssue::MissingSession);
+    client.account_info().map_err(|_| SignInIssue::MissingSession)?;
     Ok(Some(cookie.to_owned()))
 }
 

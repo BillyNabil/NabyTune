@@ -7,15 +7,24 @@ use std::fmt::Display;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
 
-const CODES: [&str; 4] = ["en", "id", "ru", "uk"];
 static LANGUAGE: AtomicUsize = AtomicUsize::new(0);
 
+pub const LANGUAGES: [(&str, &str); 4] = [
+    ("en", "English"), ("id", "Bahasa Indonesia"), ("ru", "Русский"), ("uk", "Українська"),
+];
+
+pub fn offset_seconds(ms: i64) -> String {
+    let value = format!("{:+.2}", ms as f64 / 1000.);
+    let value = if matches!(language(), "ru" | "uk") { value.replace('.', ",") } else { value };
+    tf("{} s", &[&value])
+}
+
 pub fn set_language(code: &str) {
-    LANGUAGE.store(CODES.iter().position(|&c| c == code).unwrap_or_default(), Ordering::Relaxed);
+    LANGUAGE.store(LANGUAGES.iter().position(|&(c, _)| c == code).unwrap_or_default(), Ordering::Relaxed);
 }
 
 pub fn language() -> &'static str {
-    CODES[LANGUAGE.load(Ordering::Relaxed)]
+    LANGUAGES[LANGUAGE.load(Ordering::Relaxed)].0
 }
 
 fn translate(english: &'static str, code: &str) -> &'static str {
@@ -115,6 +124,7 @@ fn plural_in(n: usize, one: &'static str, many: &'static str, indonesian: bool) 
 /// Indonesian music apps; brand names, file formats and key names stay as they are, and so
 /// does any word Indonesian says the same way (Karaoke, Crossfade, Equalizer, Lossless…).
 const TABLE: &[(&str, &str)] = &[
+    ("Auto playlist", "Playlist otomatis"),
     ("Switch account", "Ganti akun"),
     ("Choose a Google account or YouTube channel", "Pilih akun Google atau channel YouTube"),
     ("Gallery", "Galeri"),

@@ -144,6 +144,17 @@ pub(crate) fn switch(id: &'static str, on: bool) -> gpui::Stateful<gpui::Div> {
 }
 
 impl NabyTune {
+    pub(crate) fn language_choices(&self, id: &'static str, cx: &mut Context<Self>) -> gpui::Div {
+        let options = i18n::LANGUAGES.iter().map(|&(code, name)| (code, name.into())).collect();
+        self.segmented(id, options, i18n::language(), |app, code, _, cx| {
+            if code != i18n::language() {
+                i18n::set_language(code);
+                settings::set("language", code);
+                app.load_feed(cx);
+            }
+        }, cx)
+    }
+
     pub(crate) fn refresh_lyrics_cache(&mut self, clear: bool, cx: &mut Context<Self>) {
         if self.cache_busy {
             return;
@@ -803,16 +814,7 @@ impl NabyTune {
                 row(
                     "Language",
                     t("Menus, buttons and messages in NabyTune"),
-                    self.segmented(
-                        "language",
-                        vec![("en", SharedString::from("English")), ("id", SharedString::from("Bahasa Indonesia")), ("ru", "Русский".into()), ("uk", "Українська".into())],
-                        i18n::language(),
-                        |_, code, _, _| {
-                            i18n::set_language(code);
-                            settings::set("language", code);
-                        },
-                        cx,
-                    ),
+                    self.language_choices("language", cx),
                 ),
             ],
         )
@@ -1295,7 +1297,7 @@ impl NabyTune {
                 .items_center()
                 .gap(px(6.0))
                 .child(step("timing-earlier", "Earlier", -100))
-                .child(div().w(px(64.0)).text_center().text_size(crate::controls::text(13.0)).font_weight(FontWeight::SEMIBOLD).child(format!("{:+.2} s", offset as f32 / 1000.0)))
+                .child(div().w(px(64.0)).text_center().text_size(crate::controls::text(13.0)).font_weight(FontWeight::SEMIBOLD).child(crate::i18n::offset_seconds(offset)))
                 .child(step("timing-later", "Later", 100))
                 .child(step("timing-reset", "Reset", 0)),
         )

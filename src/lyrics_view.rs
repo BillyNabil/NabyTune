@@ -1199,7 +1199,7 @@ impl NabyTune {
                                 .text_center()
                                 .text_size(px(12.0))
                                 .text_color(rgba(SECONDARY))
-                                .child(format!("{:+.2} s", self.lyric_offset as f32 / 1000.0)),
+                                .child(crate::i18n::offset_seconds(self.lyric_offset)),
                         )
                         .child(nudge("timing-plus", "\u{E710}", 100)),
                 )

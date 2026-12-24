@@ -234,7 +234,7 @@ impl Material {
         match self {
             Material::Mica => "Mica",
             Material::MicaAlt => "Mica Alt",
-            Material::Acrylic => "Acrylic",
+            Material::Acrylic => crate::i18n::t("Acrylic"),
             Material::Solid => crate::i18n::t("Solid"),
         }
     }

@@ -434,7 +434,7 @@ impl Library {
 
     /// A new playlist named "Playlist N" (the first N not taken); its index.
     pub fn new_playlist(&mut self) -> usize {
-        let name = (1..).map(|n| format!("Playlist {n}")).find(|name| !self.playlists.iter().any(|p| &p.name == name)).unwrap();
+        let name = (1..).map(|n| format!("{} {n}", nabytune::i18n::t("Playlist"))).find(|name| !self.playlists.iter().any(|p| &p.name == name)).unwrap();
         self.playlists.push(Playlist { name, tracks: Vec::new() });
         self.playlists.len() - 1
     }

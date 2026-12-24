@@ -22,7 +22,7 @@ mod desktop_lyrics;
 mod floating_window;
 mod fluid;
 mod eq;
-mod i18n;
+use nabytune::i18n;
 mod integrations;
 mod listen_along;
 mod library;
