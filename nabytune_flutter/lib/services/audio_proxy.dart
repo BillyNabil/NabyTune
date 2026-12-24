@@ -8,45 +8,278 @@ import 'youtube_service.dart';
 class _CachedTrack {
   _CachedTrack(this.info);
   StreamInfo info;
-  final Map<int, Uint8List> chunks = {};
   final Map<int, Future<Uint8List>> inFlight = {};
+  Future<StreamInfo>? refreshFuture;
   bool prefetching = false;
+  DateTime lastAccess = DateTime.now();
 }
 
-/// Local loopback HTTP proxy for ExoPlayer (just_audio).
+/// Resilient audio fetcher & cache for ExoPlayer (`just_audio`).
 ///
-/// Serves YouTube audio over `http://127.0.0.1:<port>/audio/<videoId>` while
-/// fetching, caching, and prefetching 512 KB byte-range chunks from
-/// googlevideo.com with `Range: bytes=start-end` and the matching `User-Agent`.
+/// - For normal songs (`<= 25 MB`), downloads all 512 KB byte-range chunks in
+///   parallel (4 workers) into a single local `.m4a`/`.webm` file and returns
+///   `file://` (`AudioSource.file`). Once downloaded, playback is 100% local
+///   with zero network, socket, Doze, or mid-song cutoff risk.
+/// - For very large tracks (`> 25 MB` or unknown length), serves over a local
+///   loopback HTTP proxy (`127.0.0.1`) with `idleTimeout = null` so ExoPlayer
+///   buffer pauses never trigger socket timeouts.
 class AudioProxyServer {
   AudioProxyServer._();
   static final AudioProxyServer instance = AudioProxyServer._();
 
   static const int _chunkSize = 512 * 1024;
+  static const int _maxDirectFileBytes = 25 * 1024 * 1024;
+  static const int _maxDiskTracks = 6;
+  static const int _maxMemChunks = 4;
 
   HttpServer? _server;
-  final Map<String, _CachedTrack> _cache = {};
-  final http.Client _http = http.Client();
+  final Map<String, _CachedTrack> _tracks = {};
+  final Map<String, Uint8List> _memLru = {};
+  final Map<String, Future<File>> _fileDownloads = {};
+  http.Client _http = http.Client();
+  Directory? _cacheDir;
+
+  Future<Directory> _ensureCacheDir() async {
+    final existing = _cacheDir;
+    if (existing != null && await existing.exists()) return existing;
+    final dir = Directory('${Directory.systemTemp.path}/nabytune_audio_cache');
+    if (!await dir.exists()) {
+      await dir.create(recursive: true);
+    }
+    _cacheDir = dir;
+    return dir;
+  }
+
+  File _chunkFile(Directory dir, String videoId, int blockIndex) =>
+      File('${dir.path}/${videoId}_$blockIndex.bin');
+
+  File _fullFile(Directory dir, String videoId, String mimeType) {
+    final ext = mimeType.contains('webm') ? 'webm' : 'm4a';
+    return File('${dir.path}/$videoId.$ext');
+  }
+
+  void _resetHttpClient() {
+    // Swap to a fresh client without closing the previous one while parallel
+    // workers may still have active requests in flight.
+    _http = http.Client();
+  }
+
+  void _putMem(String key, Uint8List bytes) {
+    _memLru.remove(key);
+    _memLru[key] = bytes;
+    while (_memLru.length > _maxMemChunks) {
+      _memLru.remove(_memLru.keys.first);
+    }
+  }
+
+  /// Prepares an audio source URI:
+  /// - Returns `Uri.file(...)` when the track is `<= 25 MB` (fully downloaded & verified).
+  /// - Returns `http://127.0.0.1:<port>/...` for oversized or unknown-length streams.
+  Future<Uri> prepareAudioUri(String videoId, StreamInfo info) async {
+    final dir = await _ensureCacheDir();
+    final totalLen = info.contentLength;
+
+    if (totalLen != null && totalLen > 0 && totalLen <= _maxDirectFileBytes) {
+      final file = await _downloadFullTrack(dir, videoId, info);
+      return Uri.file(file.path);
+    }
+
+    return registerStream(videoId, info);
+  }
+
+  /// Silently prefetches the next track to disk in the background so track
+  /// transitions are instantaneous.
+  Future<void> prefetchNextTrack(String videoId) async {
+    try {
+      final dir = await _ensureCacheDir();
+      final m4a = File('${dir.path}/$videoId.m4a');
+      final webm = File('${dir.path}/$videoId.webm');
+      if (await m4a.exists() || await webm.exists()) return;
+
+      final info = await YouTubeService.instance.resolveStream(videoId);
+      final totalLen = info.contentLength;
+      if (totalLen != null && totalLen > 0 && totalLen <= _maxDirectFileBytes) {
+        await _downloadFullTrack(dir, videoId, info);
+      }
+    } catch (_) {}
+  }
+
+  Future<File> _downloadFullTrack(
+    Directory dir,
+    String videoId,
+    StreamInfo info,
+  ) async {
+    final target = _fullFile(dir, videoId, info.mimeType);
+    final totalLen = info.contentLength!;
+
+    if (await target.exists()) {
+      final existingLen = await target.length();
+      if (existingLen == totalLen) {
+        _tracks[videoId]?.lastAccess = DateTime.now();
+        return target;
+      }
+      await target.delete();
+    }
+
+    final pending = _fileDownloads[videoId];
+    if (pending != null) return pending;
+
+    final future = () async {
+      await _evictOldTracksIfNeeded(keepVideoId: videoId);
+      final entry = _tracks.putIfAbsent(videoId, () => _CachedTrack(info));
+      entry.info = info;
+      entry.lastAccess = DateTime.now();
+
+      final blocks = (totalLen + _chunkSize - 1) ~/ _chunkSize;
+      final parts = List<Uint8List?>.filled(blocks, null);
+      var nextBlock = 0;
+
+      Future<void> worker() async {
+        while (true) {
+          final idx = nextBlock++;
+          if (idx >= blocks) break;
+          final start = idx * _chunkSize;
+          final end = min(start + _chunkSize - 1, totalLen - 1);
+          final expectedLen = end - start + 1;
+          parts[idx] = await _fetchChunkWithRetry(videoId, entry, start, end, expectedLen);
+        }
+      }
+
+      final workers = min(4, blocks);
+      await Future.wait(List.generate(workers, (_) => worker()));
+
+      final tmp = File('${target.path}.tmp');
+      final sink = tmp.openWrite();
+      var written = 0;
+      try {
+        for (final part in parts) {
+          if (part == null) {
+            throw const HttpException('Missing audio chunk');
+          }
+          sink.add(part);
+          written += part.length;
+        }
+        await sink.flush();
+      } finally {
+        await sink.close();
+      }
+
+      if (written != totalLen) {
+        if (await tmp.exists()) await tmp.delete();
+        throw HttpException('Incomplete audio file ($written/$totalLen)');
+      }
+
+      await tmp.rename(target.path);
+      return target;
+    }();
+
+    _fileDownloads[videoId] = future;
+    try {
+      return await future;
+    } finally {
+      if (_fileDownloads[videoId] == future) {
+        _fileDownloads.remove(videoId);
+      }
+    }
+  }
 
   Future<int> ensureStarted() async {
     if (_server != null) return _server!.port;
     _server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0, shared: true);
-    _server!.listen(_handleRequest, onError: (_) {});
+    // Never close an active ExoPlayer connection while its buffer is full
+    _server!.idleTimeout = null;
+    _server!.listen(
+      _handleRequest,
+      onError: (_) {},
+      onDone: () {
+        _server = null;
+      },
+    );
     return _server!.port;
   }
 
   Future<Uri> registerStream(String videoId, StreamInfo info) async {
     final port = await ensureStarted();
-    // Keep cache bounded to 3 most recent tracks (~10-15 MB max)
-    if (!_cache.containsKey(videoId) && _cache.length >= 3) {
-      _cache.remove(_cache.keys.first);
+    await _ensureCacheDir();
+
+    final existing = _tracks[videoId];
+    if (existing != null) {
+      if (existing.info.contentLength != info.contentLength) {
+        await _removeTrackFiles(videoId);
+      }
+      existing.info = info;
+      existing.lastAccess = DateTime.now();
+    } else {
+      await _evictOldTracksIfNeeded(keepVideoId: videoId);
+      _tracks[videoId] = _CachedTrack(info);
     }
-    final entry = _CachedTrack(info);
-    _cache[videoId] = entry;
-    // Start prefetching in the background right away so playback never stalls
+
+    final entry = _tracks[videoId]!;
     unawaited(_prefetchAll(videoId, entry));
     final ext = info.mimeType.contains('webm') ? 'webm' : 'm4a';
     return Uri.parse('http://127.0.0.1:$port/audio/$videoId.$ext');
+  }
+
+  Future<void> _evictOldTracksIfNeeded({String? keepVideoId}) async {
+    while (_tracks.length >= _maxDiskTracks) {
+      String? oldestKey;
+      DateTime? oldestTime;
+      for (final e in _tracks.entries) {
+        if (e.key == keepVideoId) continue;
+        if (oldestTime == null || e.value.lastAccess.isBefore(oldestTime)) {
+          oldestTime = e.value.lastAccess;
+          oldestKey = e.key;
+        }
+      }
+      if (oldestKey == null) break;
+      _tracks.remove(oldestKey);
+      await _removeTrackFiles(oldestKey);
+    }
+  }
+
+  Future<void> _removeTrackFiles(String videoId) async {
+    _memLru.removeWhere((k, _) => k.startsWith('${videoId}_'));
+    try {
+      final dir = await _ensureCacheDir();
+      await for (final entity in dir.list()) {
+        if (entity is File) {
+          final name = entity.uri.pathSegments.last;
+          if (name.startsWith('${videoId}_') || name.startsWith('$videoId.')) {
+            try {
+              await entity.delete();
+            } catch (_) {}
+          }
+        }
+      }
+    } catch (_) {}
+  }
+
+  Future<void> clearCache() async {
+    _memLru.clear();
+    _tracks.clear();
+    _fileDownloads.clear();
+    try {
+      final dir = await _ensureCacheDir();
+      if (await dir.exists()) {
+        await dir.delete(recursive: true);
+      }
+      _cacheDir = null;
+    } catch (_) {}
+  }
+
+  Future<int> getCacheSizeBytes() async {
+    try {
+      final dir = await _ensureCacheDir();
+      var total = 0;
+      await for (final entity in dir.list()) {
+        if (entity is File) {
+          total += await entity.length();
+        }
+      }
+      return total;
+    } catch (_) {
+      return 0;
+    }
   }
 
   Future<void> _prefetchAll(String videoId, _CachedTrack entry) async {
@@ -54,19 +287,56 @@ class AudioProxyServer {
     final totalLen = entry.info.contentLength;
     if (totalLen == null || totalLen <= 0) return;
     entry.prefetching = true;
-    final totalBlocks = (totalLen + _chunkSize - 1) ~/ _chunkSize;
-    for (var i = 0; i < totalBlocks; i++) {
-      // Stop prefetching if this track was evicted from cache
-      if (_cache[videoId] != entry) break;
-      if (entry.chunks.containsKey(i)) continue;
-      final start = i * _chunkSize;
-      final end = min(start + _chunkSize - 1, totalLen - 1);
-      try {
-        await _getOrFetchBlock(videoId, entry, i, start, end);
-      } catch (_) {
-        break;
+    try {
+      final dir = await _ensureCacheDir();
+      final totalBlocks = (totalLen + _chunkSize - 1) ~/ _chunkSize;
+      for (var i = 0; i < totalBlocks; i++) {
+        if (_tracks[videoId] != entry) break;
+        final file = _chunkFile(dir, videoId, i);
+        if (await file.exists()) continue;
+
+        final start = i * _chunkSize;
+        final end = min(start + _chunkSize - 1, totalLen - 1);
+        try {
+          await _getOrFetchBlock(videoId, entry, i, start, end);
+        } catch (_) {
+          await Future.delayed(const Duration(seconds: 2));
+          if (_tracks[videoId] != entry) break;
+          try {
+            await _getOrFetchBlock(videoId, entry, i, start, end);
+          } catch (_) {
+            break;
+          }
+        }
       }
+    } finally {
+      entry.prefetching = false;
     }
+  }
+
+  Future<StreamInfo> _refreshStreamSerialized(String videoId, _CachedTrack entry) {
+    final active = entry.refreshFuture;
+    if (active != null) return active;
+
+    final future = () async {
+      final prevLen = entry.info.contentLength;
+      final refreshed = await YouTubeService.instance.resolveStream(videoId);
+      if (prevLen != null &&
+          refreshed.contentLength != null &&
+          refreshed.contentLength != prevLen) {
+        await _removeTrackFiles(videoId);
+      }
+      entry.info = refreshed;
+      return refreshed;
+    }();
+
+    entry.refreshFuture = future;
+    future.whenComplete(() {
+      if (entry.refreshFuture == future) {
+        entry.refreshFuture = null;
+      }
+    });
+    return future;
   }
 
   Future<Uint8List> _getOrFetchBlock(
@@ -75,15 +345,40 @@ class AudioProxyServer {
     int blockIndex,
     int start,
     int end,
-  ) {
-    final existing = entry.chunks[blockIndex];
-    if (existing != null) return Future.value(existing);
+  ) async {
+    entry.lastAccess = DateTime.now();
+    final key = '${videoId}_$blockIndex';
+    final expectedLen = end - start + 1;
+
+    final mem = _memLru[key];
+    if (mem != null && mem.length == expectedLen) {
+      _putMem(key, mem);
+      return mem;
+    }
+
+    final dir = await _ensureCacheDir();
+    final file = _chunkFile(dir, videoId, blockIndex);
+    if (await file.exists()) {
+      try {
+        final diskBytes = await file.readAsBytes();
+        if (diskBytes.length == expectedLen) {
+          _putMem(key, diskBytes);
+          return diskBytes;
+        }
+        await file.delete();
+      } catch (_) {}
+    }
 
     final pending = entry.inFlight[blockIndex];
     if (pending != null) return pending;
 
-    final future = _fetchChunkWithRetry(videoId, entry, start, end).then((bytes) {
-      entry.chunks[blockIndex] = bytes;
+    final future = _fetchChunkWithRetry(videoId, entry, start, end, expectedLen).then((bytes) async {
+      _putMem(key, bytes);
+      try {
+        final tmp = File('${file.path}.tmp');
+        await tmp.writeAsBytes(bytes, flush: true);
+        await tmp.rename(file.path);
+      } catch (_) {}
       entry.inFlight.remove(blockIndex);
       return bytes;
     }, onError: (Object e) {
@@ -105,13 +400,14 @@ class AudioProxyServer {
       }
 
       final videoId = match.group(1)!;
-      var entry = _cache[videoId];
+      var entry = _tracks[videoId];
       if (entry == null) {
         final info = await YouTubeService.instance.resolveStream(videoId);
         entry = _CachedTrack(info);
-        _cache[videoId] = entry;
+        _tracks[videoId] = entry;
         unawaited(_prefetchAll(videoId, entry));
       }
+      entry.lastAccess = DateTime.now();
 
       final totalLen = entry.info.contentLength;
       if (totalLen == null || totalLen <= 0) {
@@ -155,7 +451,6 @@ class AudioProxyServer {
         return;
       }
 
-      // Fetch first block before writing headers so failures return clean 502
       final firstIdx = start ~/ _chunkSize;
       final firstStart = firstIdx * _chunkSize;
       final firstEnd = min(firstStart + _chunkSize - 1, totalLen - 1);
@@ -207,29 +502,49 @@ class AudioProxyServer {
     _CachedTrack entry,
     int start,
     int end,
+    int expectedLen,
   ) async {
-    for (var attempt = 0; attempt < 3; attempt++) {
+    Object? lastError;
+    for (var attempt = 0; attempt < 4; attempt++) {
       try {
-        final request = http.Request('GET', Uri.parse(entry.info.url))
-          ..headers['User-Agent'] = entry.info.userAgent
-          ..headers['Range'] = 'bytes=$start-$end';
+        final info = entry.info;
+        final request = http.Request('GET', Uri.parse(info.url))
+          ..headers['User-Agent'] = info.userAgent
+          ..headers['Range'] = 'bytes=$start-$end'
+          ..headers['Connection'] = 'keep-alive';
         final streamed = await _http.send(request).timeout(const Duration(seconds: 12));
-        if (streamed.statusCode == 200 || streamed.statusCode == 206) {
-          return await streamed.stream.toBytes().timeout(const Duration(seconds: 15));
-        }
-        if (streamed.statusCode == 403 || streamed.statusCode == 410) {
-          entry.info = await YouTubeService.instance.resolveStream(videoId);
+
+        if (streamed.statusCode == 206 ||
+            (streamed.statusCode == 200 &&
+                start == 0 &&
+                streamed.contentLength == expectedLen)) {
+          final bytes = await streamed.stream.toBytes().timeout(const Duration(seconds: 15));
+          if (bytes.length == expectedLen) {
+            return bytes;
+          }
+          lastError = HttpException('Short chunk ${bytes.length}/$expectedLen');
+        } else if (streamed.statusCode == 403 || streamed.statusCode == 410) {
+          await streamed.stream.drain<void>().catchError((_) {});
+          await _refreshStreamSerialized(videoId, entry);
           continue;
+        } else {
+          await streamed.stream.drain<void>().catchError((_) {});
+          lastError = HttpException('Upstream HTTP ${streamed.statusCode}');
         }
-      } catch (_) {
+      } catch (e) {
+        lastError = e;
         if (attempt == 1) {
+          _resetHttpClient();
           try {
-            entry.info = await YouTubeService.instance.resolveStream(videoId);
+            await _refreshStreamSerialized(videoId, entry);
           } catch (_) {}
         }
       }
+      if (attempt < 3) {
+        await Future.delayed(Duration(milliseconds: 300 * (attempt + 1)));
+      }
     }
-    throw const HttpException('Failed to fetch audio chunk');
+    throw lastError ?? const HttpException('Failed to fetch audio chunk');
   }
 
   Future<void> _pipeDirect(HttpRequest req, StreamInfo info) async {

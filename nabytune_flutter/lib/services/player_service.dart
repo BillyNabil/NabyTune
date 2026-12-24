@@ -19,19 +19,40 @@ class PlayerService extends ChangeNotifier {
 
   static final PlayerService instance = PlayerService._();
 
-  final AudioPlayer _audio = AudioPlayer();
+  final AudioPlayer _audio = AudioPlayer(
+    audioLoadConfiguration: AudioLoadConfiguration(
+      androidLoadControl: AndroidLoadControl(
+        minBufferDuration: const Duration(seconds: 30),
+        maxBufferDuration: const Duration(seconds: 120),
+        bufferForPlaybackDuration: const Duration(milliseconds: 2500),
+        bufferForPlaybackAfterRebufferDuration: const Duration(seconds: 5),
+      ),
+    ),
+  );
+
   final List<Track> _queue = [];
+  final List<int> _queueIds = [];
+  int _nextQueueUid = 1;
   int _currentIndex = -1;
   bool _shuffle = false;
   NabyRepeatMode _repeat = NabyRepeatMode.off;
   bool _isLoading = false;
+  bool _isBuffering = false;
+  bool _isRecovering = false;
+  int _recoveryAttempts = 0;
   String? _error;
   int _loadToken = 0;
+  bool _handlingCompletion = false;
 
   LyricsData? _lyrics;
   bool _lyricsLoading = false;
+  Duration _lyricsOffset = Duration.zero;
 
-  Duration _position = Duration.zero;
+  /// High-frequency notifiers decoupled from `notifyListeners()` so the whole UI
+  /// does not rebuild 5 times per second on budget Android / MIUI devices.
+  final ValueNotifier<Duration> positionNotifier = ValueNotifier(Duration.zero);
+  final ValueNotifier<Duration> bufferedNotifier = ValueNotifier(Duration.zero);
+
   Duration _duration = Duration.zero;
   bool _isPlaying = false;
 
@@ -41,16 +62,21 @@ class PlayerService extends ChangeNotifier {
   bool _sleepEndOfTrack = false;
 
   List<Track> get queue => List.unmodifiable(_queue);
+  int queueItemIdAt(int index) => _queueIds[index];
   int get currentIndex => _currentIndex;
   Track? get currentTrack =>
       (_currentIndex >= 0 && _currentIndex < _queue.length) ? _queue[_currentIndex] : null;
   bool get shuffle => _shuffle;
   NabyRepeatMode get repeat => _repeat;
   bool get isLoading => _isLoading;
+  bool get isBuffering => _isBuffering;
+  bool get isRecovering => _isRecovering;
   String? get error => _error;
   LyricsData? get lyrics => _lyrics;
   bool get lyricsLoading => _lyricsLoading;
-  Duration get position => _position;
+  Duration get lyricsOffset => _lyricsOffset;
+  Duration get position => positionNotifier.value;
+  Duration get bufferedPosition => bufferedNotifier.value;
   Duration get duration => _duration;
   bool get isPlaying => _isPlaying;
 
@@ -62,32 +88,65 @@ class PlayerService extends ChangeNotifier {
     return diff.isNegative ? Duration.zero : diff;
   }
 
+  void adjustLyricsOffset(Duration delta) {
+    final nextMs = (_lyricsOffset.inMilliseconds + delta.inMilliseconds).clamp(-5000, 5000);
+    _lyricsOffset = Duration(milliseconds: nextMs);
+    notifyListeners();
+  }
+
+  void resetLyricsOffset() {
+    if (_lyricsOffset == Duration.zero) return;
+    _lyricsOffset = Duration.zero;
+    notifyListeners();
+  }
+
   void _initListeners() {
     unawaited(_configureAudioSession());
+
     _audio.playbackEventStream.listen(
       (_) {},
       onError: (Object e, StackTrace st) {
-        _isLoading = false;
-        _error = e.toString().replaceFirst('Exception: ', '');
-        notifyListeners();
+        unawaited(_handlePlaybackError(e));
       },
     );
+
     _audio.positionStream.listen((pos) {
-      _position = pos;
-      notifyListeners();
+      positionNotifier.value = pos;
     });
+
+    _audio.bufferedPositionStream.listen((buf) {
+      bufferedNotifier.value = buf;
+    });
+
     _audio.durationStream.listen((dur) {
-      if (dur != null) {
+      if (dur != null && dur != _duration) {
         _duration = dur;
         notifyListeners();
       }
     });
+
     _audio.playerStateStream.listen((state) {
+      final prevPlaying = _isPlaying;
+      final prevBuffering = _isBuffering;
       _isPlaying = state.playing;
-      if (state.processingState == ProcessingState.completed) {
-        _handleTrackCompleted();
+      _isBuffering = state.processingState == ProcessingState.buffering ||
+          state.processingState == ProcessingState.loading;
+
+      if (state.processingState == ProcessingState.ready && state.playing) {
+        _recoveryAttempts = 0;
+        _isRecovering = false;
       }
-      notifyListeners();
+
+      if (state.processingState == ProcessingState.completed && !_handlingCompletion) {
+        _handlingCompletion = true;
+        unawaited(_handleTrackCompleted().whenComplete(() {
+          _handlingCompletion = false;
+        }));
+      }
+
+      if (prevPlaying != _isPlaying || prevBuffering != _isBuffering) {
+        notifyListeners();
+      }
     });
   }
 
@@ -103,14 +162,79 @@ class PlayerService extends ChangeNotifier {
     } catch (_) {}
   }
 
+  Future<void> _handlePlaybackError(Object e) async {
+    final track = currentTrack;
+    final resumeAt = positionNotifier.value;
+    final token = _loadToken;
+
+    // Auto-recover mid-song errors up to 3 times by refreshing the stream & resuming
+    if (track != null && _recoveryAttempts < 3) {
+      _recoveryAttempts++;
+      _isRecovering = true;
+      _error = null;
+      notifyListeners();
+
+      await Future.delayed(Duration(milliseconds: 500 * _recoveryAttempts));
+      if (token != _loadToken) return;
+
+      try {
+        final stream = await YouTubeService.instance.resolveStream(track.videoId);
+        if (token != _loadToken) return;
+
+        final audioUri = await AudioProxyServer.instance.prepareAudioUri(track.videoId, stream);
+        if (token != _loadToken) return;
+
+        final artUri = Uri.tryParse(track.sizedThumbnail(544));
+        final source = AudioSource.uri(
+          audioUri,
+          tag: MediaItem(
+            id: track.videoId,
+            title: track.title,
+            artist: track.artist,
+            album: track.album.isNotEmpty ? track.album : 'NabyTune',
+            duration: stream.duration ?? track.parsedDuration,
+            artUri: artUri,
+          ),
+        );
+
+        await _audio.setAudioSource(
+          source,
+          initialPosition: resumeAt > Duration.zero ? resumeAt : null,
+        );
+        if (token != _loadToken) return;
+        _isLoading = false;
+        _isRecovering = false;
+        notifyListeners();
+        unawaited(_audio.play());
+        return;
+      } catch (_) {
+        // Fall through to showing error if all recovery attempts fail
+      }
+    }
+
+    if (token != _loadToken) return;
+    _isLoading = false;
+    _isRecovering = false;
+    _error = e.toString().replaceFirst('Exception: ', '');
+    notifyListeners();
+  }
+
+  void _setQueueTracks(List<Track> tracks) {
+    _queue
+      ..clear()
+      ..addAll(tracks);
+    _queueIds
+      ..clear()
+      ..addAll(List.generate(tracks.length, (_) => _nextQueueUid++));
+  }
+
   Future<void> playTrack(Track track, {List<Track>? newQueue}) async {
     if (newQueue != null && newQueue.isNotEmpty) {
-      _queue
-        ..clear()
-        ..addAll(newQueue);
+      _setQueueTracks(newQueue);
       _currentIndex = _queue.indexWhere((t) => t.videoId == track.videoId);
       if (_currentIndex < 0) {
         _queue.insert(0, track);
+        _queueIds.insert(0, _nextQueueUid++);
         _currentIndex = 0;
       }
     } else {
@@ -118,16 +242,13 @@ class PlayerService extends ChangeNotifier {
       if (existing >= 0) {
         _currentIndex = existing;
       } else {
-        _queue
-          ..clear()
-          ..add(track);
+        _setQueueTracks([track]);
         _currentIndex = 0;
       }
     }
 
     await _loadCurrentTrack();
 
-    // Auto-populate Up Next radio if user started a single track
     if (_queue.length == 1) {
       unawaited(_populateRadio(track.videoId));
     }
@@ -142,14 +263,16 @@ class PlayerService extends ChangeNotifier {
   void addToQueue(Track track) {
     if (!_queue.any((t) => t.videoId == track.videoId)) {
       _queue.add(track);
+      _queueIds.add(_nextQueueUid++);
       notifyListeners();
     }
   }
 
   void removeFromQueue(int index) {
     if (index < 0 || index >= _queue.length) return;
-    if (index == _currentIndex) return; // Keep currently playing track
+    if (index == _currentIndex) return;
     _queue.removeAt(index);
+    _queueIds.removeAt(index);
     if (index < _currentIndex) {
       _currentIndex--;
     }
@@ -162,7 +285,9 @@ class PlayerService extends ChangeNotifier {
     if (newIndex < 0 || newIndex >= _queue.length || oldIndex == newIndex) return;
 
     final item = _queue.removeAt(oldIndex);
+    final uid = _queueIds.removeAt(oldIndex);
     _queue.insert(newIndex, item);
+    _queueIds.insert(newIndex, uid);
 
     if (_currentIndex == oldIndex) {
       _currentIndex = newIndex;
@@ -177,12 +302,17 @@ class PlayerService extends ChangeNotifier {
   void clearUpcomingQueue() {
     if (_currentIndex < 0 || _currentIndex >= _queue.length) {
       _queue.clear();
+      _queueIds.clear();
       _currentIndex = -1;
     } else {
       final current = _queue[_currentIndex];
+      final uid = _queueIds[_currentIndex];
       _queue
         ..clear()
         ..add(current);
+      _queueIds
+        ..clear()
+        ..add(uid);
       _currentIndex = 0;
     }
     notifyListeners();
@@ -227,6 +357,7 @@ class PlayerService extends ChangeNotifier {
       for (final t in radio) {
         if (!_queue.any((q) => q.videoId == t.videoId)) {
           _queue.add(t);
+          _queueIds.add(_nextQueueUid++);
         }
       }
       notifyListeners();
@@ -238,9 +369,13 @@ class PlayerService extends ChangeNotifier {
     if (track == null) return;
 
     final token = ++_loadToken;
+    _recoveryAttempts = 0;
+    _isRecovering = false;
     _isLoading = true;
     _error = null;
-    _position = Duration.zero;
+    _lyricsOffset = Duration.zero;
+    positionNotifier.value = Duration.zero;
+    bufferedNotifier.value = Duration.zero;
     _duration = track.parsedDuration ?? Duration.zero;
     _lyrics = null;
     _lyricsLoading = true;
@@ -278,18 +413,19 @@ class PlayerService extends ChangeNotifier {
         notifyListeners();
       }
 
-      final proxyUri = await AudioProxyServer.instance.registerStream(activeTrack.videoId, stream);
+      final audioUri = await AudioProxyServer.instance.prepareAudioUri(activeTrack.videoId, stream);
       if (token != _loadToken) return;
 
+      final artUri = Uri.tryParse(activeTrack.sizedThumbnail(544));
       final source = AudioSource.uri(
-        proxyUri,
+        audioUri,
         tag: MediaItem(
           id: activeTrack.videoId,
           title: activeTrack.title,
           artist: activeTrack.artist,
           album: activeTrack.album.isNotEmpty ? activeTrack.album : 'NabyTune',
           duration: stream.duration ?? activeTrack.parsedDuration,
-          artUri: Uri.parse(activeTrack.sizedThumbnail(544)),
+          artUri: artUri,
         ),
       );
 
@@ -301,6 +437,10 @@ class PlayerService extends ChangeNotifier {
       _isLoading = false;
       notifyListeners();
       unawaited(_audio.play());
+      // Prefetch next track in queue so transitions are instant
+      if (_currentIndex + 1 < _queue.length) {
+        unawaited(AudioProxyServer.instance.prefetchNextTrack(_queue[_currentIndex + 1].videoId));
+      }
     } catch (e) {
       if (token != _loadToken) return;
       _isLoading = false;
@@ -322,15 +462,22 @@ class PlayerService extends ChangeNotifier {
       await _loadCurrentTrack();
       return;
     }
-    if (_audio.playing) {
-      await _audio.pause();
-    } else {
-      await _audio.play();
+    try {
+      if (_audio.playing) {
+        await _audio.pause();
+      } else {
+        await _audio.play();
+      }
+    } catch (e) {
+      await _handlePlaybackError(e);
     }
   }
 
   Future<void> seek(Duration pos) async {
-    await _audio.seek(pos);
+    try {
+      positionNotifier.value = pos;
+      await _audio.seek(pos);
+    } catch (_) {}
   }
 
   Future<void> next() async {
@@ -354,7 +501,7 @@ class PlayerService extends ChangeNotifier {
 
   Future<void> previous() async {
     if (_queue.isEmpty) return;
-    if (_position.inSeconds > 3) {
+    if (positionNotifier.value.inSeconds > 3) {
       await seek(Duration.zero);
       return;
     }
@@ -378,10 +525,12 @@ class PlayerService extends ChangeNotifier {
     }
     if (_repeat == NabyRepeatMode.one) {
       await _audio.seek(Duration.zero);
-      await _audio.play();
+      unawaited(_audio.play());
       return;
     }
-    if (_currentIndex + 1 < _queue.length || _repeat == NabyRepeatMode.all || (_shuffle && _queue.length > 1)) {
+    if (_currentIndex + 1 < _queue.length ||
+        _repeat == NabyRepeatMode.all ||
+        (_shuffle && _queue.length > 1)) {
       await next();
     }
   }
@@ -403,6 +552,8 @@ class PlayerService extends ChangeNotifier {
   @override
   void dispose() {
     _cancelSleepTimer(notify: false);
+    positionNotifier.dispose();
+    bufferedNotifier.dispose();
     _audio.dispose();
     super.dispose();
   }

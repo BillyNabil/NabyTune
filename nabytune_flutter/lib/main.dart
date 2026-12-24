@@ -1,3 +1,5 @@
+import 'dart:async';
+import 'dart:ui';
 import 'package:flutter/material.dart';
 import 'package:just_audio_background/just_audio_background.dart';
 import 'services/library_service.dart';
@@ -9,15 +11,32 @@ import 'ui/theme.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  await JustAudioBackground.init(
-    androidNotificationChannelId: 'com.nabytune.nabytune_flutter.media',
-    androidNotificationChannelName: 'NabyTune Playback',
-    androidNotificationIcon: 'drawable/ic_stat_nabytune',
-    androidNotificationOngoing: true,
-    androidStopForegroundOnPause: true,
-    preloadArtwork: true,
-  );
-  await LibraryService.instance.init();
+
+  // Prevent unhandled framework or async errors from force-closing the app on Android/MIUI.
+  FlutterError.onError = (details) {
+    FlutterError.presentError(details);
+  };
+  PlatformDispatcher.instance.onError = (error, stack) {
+    return true;
+  };
+
+  try {
+    await JustAudioBackground.init(
+      androidNotificationChannelId: 'com.nabytune.nabytune_flutter.media',
+      androidNotificationChannelName: 'NabyTune Playback',
+      androidNotificationIcon: 'drawable/ic_stat_nabytune',
+      androidNotificationOngoing: true,
+      androidStopForegroundOnPause: true,
+      preloadArtwork: true,
+    );
+  } catch (_) {
+    // Continue running even if an OEM ROM restricts background service binding on cold start
+  }
+
+  try {
+    await LibraryService.instance.init();
+  } catch (_) {}
+
   runApp(const NabyTuneApp());
 }
 

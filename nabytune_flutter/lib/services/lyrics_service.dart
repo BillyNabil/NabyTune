@@ -11,35 +11,53 @@ class LyricsService {
   final http.Client _client = http.Client();
   final Map<String, LyricsData> _cache = {};
 
+  static final RegExp _instrumentalTitle = RegExp(
+    r'\b(instrumental|off\s*vocal|karaoke|minus\s*one|no\s*vocal|bgm)\b',
+    caseSensitive: false,
+  );
+
   Future<LyricsData?> fetchLyrics(Track track) async {
     final cached = _cache[track.videoId];
     if (cached != null) return cached;
 
-    LyricsData? result;
-    final artist = track.artist == 'YouTube Music' ? '' : track.artist;
+    // Never show lyrics for explicitly instrumental / off-vocal tracks
+    if (_instrumentalTitle.hasMatch(track.title)) {
+      return null;
+    }
 
-    // Build title candidates (e.g. "夏霞 - Summer haze" -> ["夏霞 - Summer haze", "夏霞", "Summer haze"])
+    final artist = track.artist == 'YouTube Music' ? '' : track.artist.trim();
     final titles = _titleCandidates(track.title);
+    LyricsData? result;
 
-    // 1. Try LRCLIB exact/search with each title candidate (has best synced LRC timestamps)
-    for (final t in titles) {
-      if (artist.isNotEmpty) {
-        result = await _fromLrclibGet(t, artist, track) ??
-            await _fromLrclibSearch('$t $artist');
-        if (result != null) break;
+    // 1. Try LRCLIB exact/search with strict title + artist + duration validation
+    if (artist.isNotEmpty) {
+      for (final t in titles) {
+        final exact = await _fromLrclibGet(t, artist, track);
+        if (exact != null) {
+          if (exact.isInstrumental) return null;
+          result = exact.data;
+          break;
+        }
+
+        final searched = await _fromLrclibSearch(
+          '$t $artist',
+          expectedTitles: titles,
+          expectedArtist: artist,
+          expectedDurationSec: track.parsedDuration?.inSeconds,
+        );
+        if (searched != null) {
+          if (searched.isInstrumental) return null;
+          result = searched.data;
+          break;
+        }
       }
     }
 
-    // 2. Try YouTube Music's own native timed/plain lyrics
+    // 2. Fallback: YouTube Music's own native timed/plain lyrics (always tied to this videoId)
     result ??= await YouTubeService.instance.getNativeLyrics(track.videoId);
 
-    // 3. Fallback: search LRCLIB by title alone
-    if (result == null) {
-      for (final t in titles) {
-        result = await _fromLrclibSearch(t);
-        if (result != null) break;
-      }
-    }
+    // Note: We intentionally DO NOT fall back to title-only LRCLIB searches because
+    // that matches unrelated vocal songs when playing instrumental/OST tracks.
 
     if (result != null) {
       result = await _withRomaji(result);
@@ -85,7 +103,51 @@ class LyricsService {
     return out;
   }
 
-  Future<LyricsData?> _fromLrclibGet(String title, String artist, Track track) async {
+  static String _norm(String s) => s
+      .toLowerCase()
+      .replaceAll(RegExp(r'[^\p{L}\p{N}]+', unicode: true), ' ')
+      .trim();
+
+  static bool _matchesTitle(String candidateTitle, List<String> expectedTitles) {
+    final cand = _norm(candidateTitle);
+    if (cand.isEmpty) return false;
+    for (final expRaw in expectedTitles) {
+      final exp = _norm(expRaw);
+      if (exp.isEmpty) continue;
+      if (cand == exp || cand.contains(exp) || exp.contains(cand)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  static bool _matchesArtist(String candidateArtist, String expectedArtist) {
+    final cand = _norm(candidateArtist);
+    final exp = _norm(expectedArtist);
+    if (cand.isEmpty || exp.isEmpty) return false;
+    if (cand == exp || cand.contains(exp) || exp.contains(cand)) {
+      return true;
+    }
+    // Split multi-artist strings like "Kegani & Keita Haga" or "A, B feat. C"
+    final parts = expectedArtist
+        .split(RegExp(r'\s*(?:&|,|/|×|\bfeat\.?|\bft\.?|\bx\b|\band\b)\s*', caseSensitive: false))
+        .map(_norm)
+        .where((p) => p.length >= 2)
+        .toList();
+    for (final p in parts) {
+      if (cand.contains(p)) return true;
+    }
+    return false;
+  }
+
+  static bool _matchesDuration(dynamic candDuration, int? expectedSec) {
+    if (expectedSec == null || expectedSec <= 0) return true;
+    final candSec = (candDuration is num) ? candDuration.round() : int.tryParse('$candDuration');
+    if (candSec == null || candSec <= 0) return true;
+    return (candSec - expectedSec).abs() <= 12;
+  }
+
+  Future<_LrclibMatch?> _fromLrclibGet(String title, String artist, Track track) async {
     try {
       final params = <String, String>{
         'track_name': title,
@@ -105,13 +167,25 @@ class LyricsService {
           .timeout(const Duration(seconds: 8));
       if (res.statusCode != 200) return null;
       final data = jsonDecode(res.body) as Map<String, dynamic>;
-      return _parseLrclibItem(data);
+      if (!_matchesArtist(data['artistName']?.toString() ?? '', artist)) {
+        return null;
+      }
+      if (data['instrumental'] == true) {
+        return const _LrclibMatch(isInstrumental: true);
+      }
+      final parsed = _parseLrclibItem(data);
+      return parsed != null ? _LrclibMatch(data: parsed) : null;
     } catch (_) {
       return null;
     }
   }
 
-  Future<LyricsData?> _fromLrclibSearch(String query) async {
+  Future<_LrclibMatch?> _fromLrclibSearch(
+    String query, {
+    required List<String> expectedTitles,
+    required String expectedArtist,
+    int? expectedDurationSec,
+  }) async {
     try {
       final q = query.trim();
       if (q.isEmpty) return null;
@@ -123,13 +197,29 @@ class LyricsService {
       final list = jsonDecode(res.body);
       if (list is! List || list.isEmpty) return null;
 
-      for (final item in list.whereType<Map<String, dynamic>>()) {
+      final valid = list.whereType<Map<String, dynamic>>().where((item) {
+        final title = item['trackName']?.toString() ?? item['name']?.toString() ?? '';
+        final artist = item['artistName']?.toString() ?? '';
+        return _matchesTitle(title, expectedTitles) &&
+            _matchesArtist(artist, expectedArtist) &&
+            _matchesDuration(item['duration'], expectedDurationSec);
+      }).toList();
+
+      if (valid.isEmpty) return null;
+
+      // Prefer synced vocal match; if only instrumental matches exist, report instrumental
+      for (final item in valid) {
+        if (item['instrumental'] == true) continue;
         final parsed = _parseLrclibItem(item);
-        if (parsed != null && parsed.synced) return parsed;
+        if (parsed != null && parsed.synced) return _LrclibMatch(data: parsed);
       }
-      for (final item in list.whereType<Map<String, dynamic>>()) {
+      for (final item in valid) {
+        if (item['instrumental'] == true) continue;
         final parsed = _parseLrclibItem(item);
-        if (parsed != null) return parsed;
+        if (parsed != null) return _LrclibMatch(data: parsed);
+      }
+      if (valid.any((item) => item['instrumental'] == true)) {
+        return const _LrclibMatch(isInstrumental: true);
       }
       return null;
     } catch (_) {
@@ -194,4 +284,10 @@ class LyricsService {
         .replaceAll(RegExp(r'\s*[\(\[](Official|Audio|Lyrics|MV|M/V|HD|4K|Visualizer|Piano ver\.|Acoustic ver\.).*?[\)\]]', caseSensitive: false), '')
         .trim();
   }
+}
+
+class _LrclibMatch {
+  const _LrclibMatch({this.data, this.isInstrumental = false});
+  final LyricsData? data;
+  final bool isInstrumental;
 }

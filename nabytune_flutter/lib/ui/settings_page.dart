@@ -1,11 +1,46 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import '../services/audio_proxy.dart';
 import '../services/library_service.dart';
 import 'theme.dart';
 
-class SettingsPage extends StatelessWidget {
+class SettingsPage extends StatefulWidget {
   const SettingsPage({super.key});
   static const MethodChannel _systemChannel = MethodChannel('com.nabytune/system');
+
+  @override
+  State<SettingsPage> createState() => _SettingsPageState();
+}
+
+class _SettingsPageState extends State<SettingsPage> {
+  String _cacheLabel = 'Calculating…';
+
+  @override
+  void initState() {
+    super.initState();
+    _loadCacheSize();
+  }
+
+  Future<void> _loadCacheSize() async {
+    final bytes = await AudioProxyServer.instance.getCacheSizeBytes();
+    if (!mounted) return;
+    final mb = bytes / (1024 * 1024);
+    setState(() {
+      _cacheLabel = mb < 0.1 ? 'Empty' : '${mb.toStringAsFixed(1)} MB cached';
+    });
+  }
+
+  Future<void> _clearCache() async {
+    await AudioProxyServer.instance.clearCache();
+    await _loadCacheSize();
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Text('Audio cache cleared'),
+        duration: Duration(seconds: 2),
+      ),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -35,7 +70,7 @@ class SettingsPage extends StatelessWidget {
               ),
               const Divider(color: NabyColors.stroke, height: 28),
               const Text(
-                'Notifications & Lockscreen',
+                'Playback & System',
                 style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700, color: NabyColors.textSecondary),
               ),
               const SizedBox(height: 6),
@@ -43,9 +78,31 @@ class SettingsPage extends StatelessWidget {
                 contentPadding: EdgeInsets.zero,
                 leading: const Icon(Icons.notifications_active_outlined),
                 title: const Text('System Notification Settings'),
-                subtitle: const Text('Open Android notification & lockscreen settings for NabyTune'),
+                subtitle: const Text('Allow status bar & lockscreen controls'),
                 trailing: const Icon(Icons.open_in_new_rounded, size: 18),
-                onTap: () => _systemChannel.invokeMethod('openNotificationSettings'),
+                onTap: () => SettingsPage._systemChannel
+                    .invokeMethod('openNotificationSettings')
+                    .catchError((_) {}),
+              ),
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                leading: const Icon(Icons.battery_saver_rounded),
+                title: const Text('Background Playback (Battery)'),
+                subtitle: const Text('Set Unrestricted on MIUI / HyperOS / HiOS so music never stops'),
+                trailing: const Icon(Icons.open_in_new_rounded, size: 18),
+                onTap: () => SettingsPage._systemChannel
+                    .invokeMethod('openBatterySettings')
+                    .catchError((_) {}),
+              ),
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                leading: const Icon(Icons.storage_rounded),
+                title: const Text('Clear Audio Cache'),
+                subtitle: Text(_cacheLabel),
+                trailing: TextButton(
+                  onPressed: _clearCache,
+                  child: Text('Clear', style: TextStyle(color: accent)),
+                ),
               ),
               const Divider(color: NabyColors.stroke, height: 28),
               const Text(

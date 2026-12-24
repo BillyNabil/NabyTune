@@ -21,10 +21,13 @@ class MiniPlayer extends StatelessWidget {
         if (track == null) return const SizedBox.shrink();
 
         final accent = lib.accentColor;
-        final totalMs = player.duration.inMilliseconds;
-        final progress = totalMs > 0
-            ? (player.position.inMilliseconds / totalMs).clamp(0.0, 1.0)
-            : 0.0;
+        final subtitleText = player.error != null
+            ? 'Error: ${player.error}'
+            : player.isRecovering
+                ? 'Reconnecting…'
+                : (player.isBuffering && !player.isLoading)
+                    ? 'Buffering…'
+                    : track.artist;
 
         return GestureDetector(
           onHorizontalDragEnd: (details) {
@@ -95,22 +98,22 @@ class MiniPlayer extends StatelessWidget {
                               ),
                             ),
                             Text(
-                              player.error != null
-                                  ? 'Error: ${player.error}'
-                                  : track.artist,
+                              subtitleText,
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: TextStyle(
                                 fontSize: 12,
                                 color: player.error != null
                                     ? Colors.redAccent
-                                    : NabyColors.textSecondary,
+                                    : (player.isRecovering || player.isBuffering)
+                                        ? accent
+                                        : NabyColors.textSecondary,
                               ),
                             ),
                           ],
                         ),
                       ),
-                      if (player.isLoading)
+                      if (player.isLoading || player.isRecovering)
                         Padding(
                           padding: const EdgeInsets.all(10),
                           child: SizedBox(
@@ -145,11 +148,20 @@ class MiniPlayer extends StatelessWidget {
                 ),
                 ClipRRect(
                   borderRadius: const BorderRadius.vertical(bottom: Radius.circular(14)),
-                  child: LinearProgressIndicator(
-                    value: progress,
-                    minHeight: 2.5,
-                    backgroundColor: Colors.white12,
-                    valueColor: AlwaysStoppedAnimation(accent),
+                  child: ValueListenableBuilder<Duration>(
+                    valueListenable: player.positionNotifier,
+                    builder: (context, pos, _) {
+                      final totalMs = player.duration.inMilliseconds;
+                      final progress = totalMs > 0
+                          ? (pos.inMilliseconds / totalMs).clamp(0.0, 1.0)
+                          : 0.0;
+                      return LinearProgressIndicator(
+                        value: progress,
+                        minHeight: 2.5,
+                        backgroundColor: Colors.white12,
+                        valueColor: AlwaysStoppedAnimation(accent),
+                      );
+                    },
                   ),
                 ),
               ],
