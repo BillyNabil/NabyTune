@@ -62,6 +62,18 @@ pub fn icon_control(d: gpui::Stateful<gpui::Div>, id: &'static str) -> gpui::Sta
 }
 
 pub fn is_visible(hwnd: isize) -> bool {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
-    unsafe { IsIconic(hwnd as _) == 0 && IsWindowVisible(hwnd as _) != 0 }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
+        return unsafe { IsIconic(hwnd as _) == 0 && IsWindowVisible(hwnd as _) != 0 };
+    }
+    #[cfg(target_os = "macos")]
+    {
+        return crate::floating_window::is_visible(hwnd);
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = hwnd;
+        false
+    }
 }

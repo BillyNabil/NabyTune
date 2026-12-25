@@ -301,6 +301,20 @@ pub(crate) fn text_size() -> f32 {
         .clamp(SMALLEST, LARGEST)
 }
 
+/// Native window and mouse coordinates are already logical points on macOS; Windows APIs
+/// report physical pixels that have to be divided by the window's DPI scale.
+fn window_units_scale(window: &Window) -> f32 {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = window;
+        1.0
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        window.scale_factor()
+    }
+}
+
 /// Room for the buttons under the words.
 const CONTROLS: f32 = 56.0;
 const BAR_WIDTH: f32 = 466.;
@@ -360,7 +374,8 @@ impl NabyTune {
                 },
                 |window, cx| {
                     let hwnd = floating_window::hwnd(window);
-                    let scale = window.scale_factor();
+                    floating_window::hide_window_buttons(hwnd);
+                    let scale = window_units_scale(window);
                     cx.new(|cx| {
                         // Where the mouse is, a few times a second: locked, the window can't
                         // see it (clicks pass through), so it's looked up. Only a change repaints.
@@ -478,6 +493,7 @@ impl NabyTune {
 /// Windows' own "accent" behind a window: off, so the window is only what's drawn in it.
 /// (GPUI's see-through windows ask for a "transparent gradient", which Windows 11 paints as a
 /// dim box over the whole window.)
+#[cfg(windows)]
 fn clear_accent(hwnd: isize) {
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
     #[repr(C)]
@@ -627,6 +643,14 @@ impl DesktopLyrics {
         if self.applied == Some(want) || self.hwnd == 0 {
             return;
         }
+        #[cfg(not(windows))]
+        {
+            self.applied = Some(want);
+            floating_window::apply_style(self.hwnd, locked, unlock_takes_clicks);
+            return;
+        }
+        #[cfg(windows)]
+        {
         let first = self.applied.is_none();
         self.applied = Some(want);
         use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
@@ -674,6 +698,7 @@ impl DesktopLyrics {
                 (false, _) => style &= !(WS_EX_LAYERED | WS_EX_TRANSPARENT),
             }
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style as isize);
+        }
         }
     }
 }
@@ -727,7 +752,7 @@ impl Render for DesktopLyrics {
         };
         let note = app.lyric_language_note();
         let text = fit_line(text, f32::from(window.viewport_size().width) - 2. * SHADOW - 44. - reserved, &shown);
-        self.scale = window.scale_factor();
+        self.scale = window_units_scale(window);
         self.viewport = window.viewport_size();
         let offset = self.word_offset();
         self.drawn_offset = offset;

@@ -58,7 +58,7 @@ pub struct Session {
 }
 
 fn session_path() -> Option<PathBuf> {
-    Some(PathBuf::from(std::env::var_os("APPDATA")?).join("NabyTune").join("session.json"))
+    Some(nabytune::paths::data_dir()?.join("session.json"))
 }
 
 /// Write beside the target. Never truncate a working copy in place.
@@ -134,7 +134,7 @@ impl Session {
 }
 
 fn path() -> Option<PathBuf> {
-    Some(PathBuf::from(std::env::var_os("APPDATA")?).join("NabyTune").join("library.json"))
+    Some(nabytune::paths::data_dir()?.join("library.json"))
 }
 
 impl Saved {

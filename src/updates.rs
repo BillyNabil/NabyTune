@@ -128,7 +128,13 @@ impl NabyTune {
         let release = release.clone();
         if !can_install() {
             if !background {
-                let _ = std::process::Command::new("explorer").arg(&release.page).spawn();
+                #[cfg(windows)]
+                let open = std::process::Command::new("explorer").arg(&release.page).spawn();
+                #[cfg(target_os = "macos")]
+                let open = std::process::Command::new("open").arg(&release.page).spawn();
+                #[cfg(not(any(windows, target_os = "macos")))]
+                let open = std::process::Command::new("xdg-open").arg(&release.page).spawn();
+                let _ = open;
             }
             return;
         }

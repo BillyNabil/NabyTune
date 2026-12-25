@@ -14,8 +14,8 @@ path = "src/main.rs"
 
 [dependencies]
 gpui = { package = "gpui-ce", version = "=0.2.2" }
-# GPUI CE's platform backends (Windows: DirectX 11 + DirectWrite).
-gpui_platform = { package = "gpui_ce_platform", version = "=0.1.0" }
+# GPUI CE's platform backends (Windows: DirectX 11 + DirectWrite; macOS: Metal + CoreText).
+gpui_platform = { package = "gpui_ce_platform", version = "=0.1.0", features = ["font-kit"] }
 gpui-ce-motion = { version = "0.4", features = ["gpui"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 anyhow = "1"
@@ -33,11 +33,7 @@ souvlaki = "0.9"
 # KuGou sends its lyric files base64-encoded.
 base64 = "0.22"
 raw-window-handle = "0.6"
-# Windows' accent colour (registry) and the window material (DWM backdrop); audio threads'
-# priority (MMCSS) and power throttling (Threading).
-# Capture only the dedicated Wrapped preview surface, never desktop pixels.
-windows-capture = "=1.5.0"
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_System_Registry", "Win32_Security_Cryptography", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_HiDpi", "Win32_System_LibraryLoader", "Win32_Graphics_Gdi", "Win32_System_Threading"] }
+sha2 = "0.10"
 # Signing in to YouTube Music: Google's own page in a small WebView2 window (src/bin/naby-login.rs),
 # and the SAPISIDHASH its cookies sign requests with.
 wry = "0.57"
@@ -55,6 +51,19 @@ roxmltree = "0.20"
 deunicode = "1.6.2"
 unicode-normalization = "0.1"
 unicode-script = "0.5"
+
+# Windows' accent colour (registry) and the window material (DWM backdrop); audio threads'
+# priority (MMCSS) and power throttling (Threading); Wrapped preview capture.
+[target.'cfg(windows)'.dependencies]
+windows-capture = "=1.5.0"
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_System_Registry", "Win32_Security_Cryptography", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_HiDpi", "Win32_System_LibraryLoader", "Win32_Graphics_Gdi", "Win32_System_Threading"] }
+
+# AppKit access for floating windows, the menu-bar item and window controls on macOS.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc = "0.2"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [profile.release]
 codegen-units = 1

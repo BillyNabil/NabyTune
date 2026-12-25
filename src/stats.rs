@@ -45,7 +45,7 @@ pub struct Listen {
 
 /// Where the log is kept: %APPDATA%\NabyTune\listens.jsonl.
 pub fn default_path() -> Option<PathBuf> {
-    Some(PathBuf::from(std::env::var_os("APPDATA")?).join("NabyTune").join("listens.jsonl"))
+    Some(nabytune::paths::data_dir()?.join("listens.jsonl"))
 }
 
 /// Whether a listen counts as a play: 30 seconds heard, or half the song (for short ones).
@@ -196,7 +196,7 @@ pub struct Hidden {
 
 /// Where the hidden songs and artists are kept: beside the log.
 pub fn hidden_path() -> Option<PathBuf> {
-    Some(PathBuf::from(std::env::var_os("APPDATA")?).join("NabyTune").join("stats_hidden.json"))
+    Some(nabytune::paths::data_dir()?.join("stats_hidden.json"))
 }
 
 impl Hidden {
@@ -319,18 +319,33 @@ pub fn visible(listens: &[Listen], hidden: &Hidden) -> Vec<Listen> {
 /// One offset is used for the whole history, so listens from before a daylight-saving
 /// change land an hour off; for a weekly or yearly picture that doesn't matter.
 pub fn local_offset() -> i64 {
-    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD};
-    let key: Vec<u16> = "SYSTEM\\CurrentControlSet\\Control\\TimeZoneInformation\0".encode_utf16().collect();
-    let name: Vec<u16> = "ActiveTimeBias\0".encode_utf16().collect();
-    let mut value = 0u32;
-    let mut size = 4u32;
-    let status = unsafe {
-        RegGetValueW(HKEY_LOCAL_MACHINE, key.as_ptr(), name.as_ptr(), RRF_RT_REG_DWORD, std::ptr::null_mut(), (&mut value as *mut u32).cast(), &mut size)
-    };
-    // The bias is UTC minus local time, in minutes, stored as a signed number in a DWORD.
-    if status == 0 {
-        -(value as i32 as i64) * 60
-    } else {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD};
+        let key: Vec<u16> = "SYSTEM\\CurrentControlSet\\Control\\TimeZoneInformation\0".encode_utf16().collect();
+        let name: Vec<u16> = "ActiveTimeBias\0".encode_utf16().collect();
+        let mut value = 0u32;
+        let mut size = 4u32;
+        let status = unsafe {
+            RegGetValueW(HKEY_LOCAL_MACHINE, key.as_ptr(), name.as_ptr(), RRF_RT_REG_DWORD, std::ptr::null_mut(), (&mut value as *mut u32).cast(), &mut size)
+        };
+        // The bias is UTC minus local time, in minutes, stored as a signed number in a DWORD.
+        return if status == 0 { -(value as i32 as i64) * 60 } else { 0 };
+    }
+    #[cfg(unix)]
+    {
+        unsafe {
+            let mut now: libc::time_t = 0;
+            libc::time(&mut now);
+            let mut local: libc::tm = std::mem::zeroed();
+            if libc::localtime_r(&now, &mut local).is_null() {
+                return 0;
+            }
+            local.tm_gmtoff
+        }
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
         0
     }
 }

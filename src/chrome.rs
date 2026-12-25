@@ -28,7 +28,17 @@ impl NabyTune {
                 .hover(move |s| if close { s.bg(rgb(0xc42b1c)) } else { s.bg(rgba(SUBTLE_STRONG)) })
                 .child(glyph)
         };
-        let drag = |id: &'static str| div().id(id).flex_1().min_w(px(16.0)).h_full().window_control_area(WindowControlArea::Drag);
+        let drag = |id: &'static str| {
+            div()
+                .id(id)
+                .flex_1()
+                .min_w(px(16.0))
+                .h_full()
+                .window_control_area(WindowControlArea::Drag)
+                .when(cfg!(target_os = "macos"), |d| {
+                    d.on_mouse_down(gpui::MouseButton::Left, |_, window, _| window.start_window_move())
+                })
+        };
         let tab = |id: &'static str, label: &'static str, this: Tab, current: Tab| {
             let active = this == current;
             controls::control(div().id(id), label).aria_selected(active)
@@ -64,7 +74,8 @@ impl NabyTune {
             .items_center()
             .h(px(52.0))
             .gap_1()
-            .pl(px(18.0))
+            .when(cfg!(target_os = "macos"), |d| d.bg(rgba(LAYER)))
+            .pl(px(if cfg!(target_os = "macos") { 86.0 } else { 18.0 }))
             .child(
                 div()
                     .id("brand")
@@ -72,8 +83,11 @@ impl NabyTune {
                     .flex()
                     .items_center()
                     .gap(px(10.0))
-                    .pr(px(if compact { 6. } else { 20. }))
+                    .pr(px(if compact { 8. } else if cfg!(target_os = "macos") { 24. } else { 20. }))
                     .window_control_area(WindowControlArea::Drag)
+                    .when(cfg!(target_os = "macos"), |d| {
+                        d.on_mouse_down(gpui::MouseButton::Left, |_, window, _| window.start_window_move())
+                    })
                     .child(brand_mark(18.0))
                     .child(
                         div()
@@ -106,7 +120,8 @@ impl NabyTune {
             .child(
                 // Settings sits with the window's own buttons, and looks like one of them.
                 controls::icon_control(div().id("open-settings"), "open-settings")
-                    .self_start()
+                    .when(!cfg!(target_os = "macos"), |d| d.self_start())
+                    .when(cfg!(target_os = "macos"), |d| d.mr(px(8.0)))
                     .w(px(46.0))
                     .h(px(32.0))
                     .flex()
@@ -128,14 +143,16 @@ impl NabyTune {
                         cx.notify();
                     })),
             )
-            .child(
-                div()
-                    .flex()
-                    .self_start()
-                    .child(caption("min", "\u{E921}", WindowControlArea::Min, false))
-                    .child(caption("max", "\u{E922}", WindowControlArea::Max, false))
-                    .child(caption("close", "\u{E8BB}", WindowControlArea::Close, true)),
-            )
+            .when(!cfg!(target_os = "macos"), |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .self_start()
+                        .child(caption("min", "\u{E921}", WindowControlArea::Min, false))
+                        .child(caption("max", "\u{E922}", WindowControlArea::Max, false))
+                        .child(caption("close", "\u{E8BB}", WindowControlArea::Close, true)),
+                )
+            })
     }
 
     pub(crate) fn up_next_panel(&mut self, cx: &mut Context<Self>) -> AnyElement {

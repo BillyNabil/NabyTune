@@ -5,7 +5,7 @@
 //!
 //! `naby-login --sign-out` forgets the session this window keeps between sign-ins.
 
-#![windows_subsystem = "windows"]
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -20,7 +20,7 @@ const SIGN_IN: &str = "https://accounts.google.com/ServiceLogin?ltmpl=music&serv
 
 /// Where the sign-in window keeps its browser data (cookies), apart from everything else.
 fn data_dir() -> Option<PathBuf> {
-    Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("NabyTune").join("SignIn"))
+    Some(nabytune::paths::cache_dir()?.join("SignIn"))
 }
 
 fn main() {

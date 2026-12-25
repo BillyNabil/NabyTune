@@ -2874,6 +2874,7 @@ dependencies = [
  "smallvec",
  "strum 0.27.2",
  "uuid",
+ "zed-font-kit",
 ]
 
 [[package]]
@@ -4320,8 +4321,10 @@ dependencies = [
  "gpui-ce-motion",
  "gpui_ce_platform",
  "image",
+ "libc",
  "lindera",
  "lofty",
+ "objc",
  "pinyin",
  "raw-window-handle",
  "reqwest",
@@ -4329,6 +4332,7 @@ dependencies = [
  "roxmltree 0.20.0",
  "serde_json",
  "sha1_smol",
+ "sha2",
  "souvlaki",
  "symphonia",
  "tao",

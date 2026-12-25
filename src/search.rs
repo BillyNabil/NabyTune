@@ -74,6 +74,10 @@ impl NabyTune {
     pub(crate) fn accept_suggestion(&mut self, hit: search_box::Suggestion, cx: &mut Context<Self>) {
         match hit {
             search_box::Suggestion::Artist(card) => self.open_card(card, cx),
+            search_box::Suggestion::Query(query) => {
+                self.run_search(query, cx);
+                return;
+            }
             search_box::Suggestion::Song(track) => {
                 // Play this result directly without discarding the upcoming queue.
                 if let Some(i) = self.index.filter(|i| *i < self.queue.len()) {

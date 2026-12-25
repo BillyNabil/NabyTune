@@ -121,8 +121,10 @@ impl NabyTune {
     /// The tray icon, and the window's own handle (for showing it again from the tray).
     pub(crate) fn set_up_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Ok(handle) = HasWindowHandle::window_handle(window) {
-            if let RawWindowHandle::Win32(h) = handle.as_raw() {
-                self.hwnd = h.hwnd.get();
+            match handle.as_raw() {
+                RawWindowHandle::Win32(h) => self.hwnd = h.hwnd.get(),
+                RawWindowHandle::AppKit(h) => self.hwnd = h.ns_view.as_ptr() as isize,
+                _ => {}
             }
         }
         self.tray = tray::Tray::new(include_bytes!("../assets/nabytune.ico"));
@@ -214,31 +216,64 @@ impl NabyTune {
 }
 
 pub(crate) fn show_window(hwnd: isize) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW};
-    if hwnd == 0 {
-        return;
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW};
+        if hwnd == 0 {
+            return;
+        }
+        unsafe {
+            let hwnd = hwnd as _;
+            ShowWindow(hwnd, if IsIconic(hwnd) != 0 { SW_RESTORE } else { SW_SHOW });
+            SetForegroundWindow(hwnd);
+        }
     }
-    unsafe {
-        let hwnd = hwnd as _;
-        ShowWindow(hwnd, if IsIconic(hwnd) != 0 { SW_RESTORE } else { SW_SHOW });
-        SetForegroundWindow(hwnd);
+    #[cfg(target_os = "macos")]
+    {
+        crate::floating_window::show(hwnd);
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = hwnd;
     }
 }
 
 pub(crate) fn minimize_window(hwnd: isize) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_MINIMIZE};
-    if hwnd != 0 {
-        unsafe {
-            ShowWindow(hwnd as _, SW_MINIMIZE);
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_MINIMIZE};
+        if hwnd != 0 {
+            unsafe {
+                ShowWindow(hwnd as _, SW_MINIMIZE);
+            }
         }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        crate::floating_window::minimize(hwnd);
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = hwnd;
     }
 }
 
 pub(crate) fn hide_window(hwnd: isize) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
-    if hwnd != 0 {
-        unsafe {
-            ShowWindow(hwnd as _, SW_HIDE);
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+        if hwnd != 0 {
+            unsafe {
+                ShowWindow(hwnd as _, SW_HIDE);
+            }
         }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        crate::floating_window::hide(hwnd);
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = hwnd;
     }
 }

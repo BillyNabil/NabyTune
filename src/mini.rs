@@ -193,6 +193,7 @@ impl NabyTune {
                     ..Default::default()
                 },
                 |window, cx| {
+                    floating_window::hide_window_buttons(floating_window::hwnd(window));
                     let app = entity.clone();
                     window.on_window_should_close(cx, move |window, cx| {
                         app.update(cx, |app, cx| app.restore_from_mini(window, cx));

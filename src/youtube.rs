@@ -636,7 +636,7 @@ impl YouTube {
         let page = |params: &str| -> Result<Value> {
             Ok(self.http.post("https://music.youtube.com/youtubei/v1/search?prettyPrint=false")
                 .header("origin","https://music.youtube.com")
-                .timeout(Duration::from_secs(4))
+                .timeout(Duration::from_secs(8))
                 .json(&json!({"context":{"client":{"clientName":"WEB_REMIX","clientVersion":WEB_REMIX_VERSION,"hl":"en"}}, "query":query, "params":params}))
                 .send()?.error_for_status()?.json()?)
         };

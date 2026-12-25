@@ -880,8 +880,7 @@ fn cache_file(video_id: &str) -> Option<std::path::PathBuf> {
     (!safe.is_empty())
         .then(|| {
             Some(
-                std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
-                    .join("NabyTune")
+                nabytune::paths::cache_dir()?
                     .join("lyrics")
                     .join(format!("{safe}.json")),
             )

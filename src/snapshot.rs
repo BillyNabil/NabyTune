@@ -3,8 +3,11 @@
 use anyhow::{ensure, Context};
 use image::GenericImageView;
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
 use std::sync::mpsc;
+#[cfg(windows)]
 use std::time::Duration;
+#[cfg(windows)]
 use windows_capture::{
     capture::{self, GraphicsCaptureApiHandler},
     frame::Frame,
@@ -13,8 +16,10 @@ use windows_capture::{
     window::Window,
 };
 
+#[cfg(windows)]
 struct Picture(mpsc::Sender<anyhow::Result<image::RgbaImage>>);
 
+#[cfg(windows)]
 impl GraphicsCaptureApiHandler for Picture {
     type Flags = mpsc::Sender<anyhow::Result<image::RgbaImage>>;
     type Error = String;
@@ -37,6 +42,7 @@ impl GraphicsCaptureApiHandler for Picture {
     }
 }
 
+#[cfg(windows)]
 pub fn capture_preview(hwnd: isize) -> anyhow::Result<image::RgbaImage> {
     use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
     let mut pid = 0;
@@ -57,6 +63,30 @@ pub fn capture_preview(hwnd: isize) -> anyhow::Result<image::RgbaImage> {
     let frame = rx.recv_timeout(Duration::from_secs(4));
     let _ = control.stop();
     frame.context("preview unavailable")?
+}
+
+#[cfg(target_os = "macos")]
+pub fn capture_preview(hwnd: isize) -> anyhow::Result<image::RgbaImage> {
+    let number = crate::floating_window::window_number(hwnd).context("preview closed")?;
+    let path = std::env::temp_dir().join(format!("nabytune-wrapped-{}-{number}.png", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let status = std::process::Command::new("/usr/sbin/screencapture")
+        .arg("-x")
+        .arg("-o")
+        .arg(format!("-l{number}"))
+        .arg(&path)
+        .status()
+        .context("starting the screen capture")?;
+    ensure!(status.success(), "preview unavailable");
+    let image = image::open(&path).context("reading the preview")?.to_rgba8();
+    let _ = std::fs::remove_file(&path);
+    ensure!(image.width() > 0 && image.height() > 0, "preview unavailable");
+    Ok(image)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn capture_preview(_hwnd: isize) -> anyhow::Result<image::RgbaImage> {
+    anyhow::bail!("preview capture is not supported on this platform")
 }
 
 fn card_region(source: &image::RgbaImage) -> anyhow::Result<image::SubImage<&image::RgbaImage>> {
@@ -103,31 +133,44 @@ fn card_region_accepts_windows_scaling_and_excludes_padding() {
 /// The listener's Pictures folder (wherever Windows keeps it, OneDrive included), else
 /// %USERPROFILE%\Pictures, else the temp folder.
 pub fn pictures_dir() -> PathBuf {
-    use windows_sys::Win32::UI::Shell::{SHGetFolderPathW, CSIDL_MYPICTURES};
-    let mut buf = [0u16; 260];
-    let found = unsafe {
-        SHGetFolderPathW(
-            std::ptr::null_mut(),
-            CSIDL_MYPICTURES as i32,
-            std::ptr::null_mut(),
-            0,
-            buf.as_mut_ptr(),
-        )
-    };
-    if found == 0 {
-        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-        let dir = PathBuf::from(String::from_utf16_lossy(&buf[..len]));
-        if dir.is_dir() {
-            return dir;
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::Shell::{SHGetFolderPathW, CSIDL_MYPICTURES};
+        let mut buf = [0u16; 260];
+        let found = unsafe {
+            SHGetFolderPathW(
+                std::ptr::null_mut(),
+                CSIDL_MYPICTURES as i32,
+                std::ptr::null_mut(),
+                0,
+                buf.as_mut_ptr(),
+            )
+        };
+        if found == 0 {
+            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            let dir = PathBuf::from(String::from_utf16_lossy(&buf[..len]));
+            if dir.is_dir() {
+                return dir;
+            }
         }
-    }
-    if let Some(profile) = std::env::var_os("USERPROFILE") {
-        let dir = PathBuf::from(profile).join("Pictures");
-        if dir.is_dir() {
-            return dir;
+        if let Some(profile) = std::env::var_os("USERPROFILE") {
+            let dir = PathBuf::from(profile).join("Pictures");
+            if dir.is_dir() {
+                return dir;
+            }
         }
+        return std::env::temp_dir();
     }
-    std::env::temp_dir()
+    #[cfg(not(windows))]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            let dir = PathBuf::from(home).join("Pictures");
+            if dir.is_dir() {
+                return dir;
+            }
+        }
+        std::env::temp_dir()
+    }
 }
 
 /// A PNG path in `dir` named after `stem` ("NabyTune Wrapped 2026-11.png") that isn't

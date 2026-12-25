@@ -458,6 +458,9 @@ impl NabyTune {
                     .gap(px(8.0))
                     .opacity(0.62)
                     .window_control_area(WindowControlArea::Drag)
+                    .when(cfg!(target_os = "macos"), |d| {
+                        d.on_mouse_down(gpui::MouseButton::Left, |_, window, _| window.start_window_move())
+                    })
                     .child(
                         div()
                             .flex()
@@ -479,7 +482,7 @@ impl NabyTune {
             .flex()
             .items_center()
             .h(px(52.0))
-            .pl_3()
+            .pl(px(if cfg!(target_os = "macos") { 86.0 } else { 12.0 }))
             .child(wordmark)
             .child(action("stage-close", "\u{E70D}", false).on_click(cx.listener(|this, _, _, cx| {
                 this.set_full_screen(false);
@@ -490,16 +493,21 @@ impl NabyTune {
                     .id("stage-drag")
                     .flex_1()
                     .h_full()
-                    .window_control_area(WindowControlArea::Drag),
+                    .window_control_area(WindowControlArea::Drag)
+                    .when(cfg!(target_os = "macos"), |d| {
+                        d.on_mouse_down(gpui::MouseButton::Left, |_, window, _| window.start_window_move())
+                    }),
             )
-            .child(
-                div()
-                    .flex()
-                    .self_start()
-                    .child(caption("s-min", "\u{E921}", WindowControlArea::Min, false))
-                    .child(caption("s-max", "\u{E922}", WindowControlArea::Max, false))
-                    .child(caption("s-close", "\u{E8BB}", WindowControlArea::Close, true)),
-            );
+            .when(!cfg!(target_os = "macos"), |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .self_start()
+                        .child(caption("s-min", "\u{E921}", WindowControlArea::Min, false))
+                        .child(caption("s-max", "\u{E922}", WindowControlArea::Max, false))
+                        .child(caption("s-close", "\u{E8BB}", WindowControlArea::Close, true)),
+                )
+            });
 
         let lyric_style = |text: f32, anchor: f32| LyricStyle {
             text,
