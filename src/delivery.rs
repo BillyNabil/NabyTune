@@ -70,6 +70,9 @@ fn limit(header: &str, start: u64, length: u64) -> Option<u64> {
     (from.parse::<u64>().ok()? == start && total.parse::<u64>().ok()? == length && end >= start && end < length).then(|| end + 1)
 }
 
+// Small enough to arrive whole while the read-ahead buffer is full and nobody reads.
+const WINDOW: u64 = 256 * 1024;
+
 impl Delivery {
     pub(crate) fn new(client: Client, item: Stream) -> Self {
         Self {
@@ -87,9 +90,10 @@ impl Delivery {
         // Use the blocking client's per-read timeout. A RequestBuilder timeout
         // would also expire the stream while paused or playing a long track.
         let mut get = self.client.get(&self.item.url).header("user-agent", self.item.user_agent);
-        if start != 0 {
-            get = get.header("range", format!("bytes={start}-"));
-        }
+        // A window at a time: asked for a whole file, YouTube sends it at about the speed it
+        // plays (16 KB/s, or nothing for seconds), and a window at megabytes a second.
+        let last = (start + WINDOW).min(self.item.content_length) - 1;
+        get = get.header("range", format!("bytes={start}-{last}"));
         let response = get.send().map_err(|e| Problem::request(&e))?;
         let code = response.status().as_u16();
         let total = self.item.content_length;
@@ -322,6 +326,30 @@ mod tests {
         }
         assert_eq!(worker.join().unwrap().len(), 1);
         assert!(d.body.is_none());
+    }
+
+    #[test]
+    fn a_file_is_asked_for_in_windows() {
+        let size = WINDOW + 4;
+        let data: Vec<_> = (0..size).map(|i| (i % 251) as u8).collect();
+        let part = |a: u64, b: u64| {
+            (
+                format!(
+                    "206 Partial Content\r\nContent-Range: bytes {a}-{}/{size}\r\nContent-Length: {}",
+                    b - 1,
+                    b - a
+                ),
+                data[a as usize..b as usize].to_vec(),
+            )
+        };
+        let (url, worker) = origin(vec![part(0, WINDOW), part(WINDOW, size)]);
+        let mut d = fixture(url, size);
+        // One read across the edge between the two.
+        let actual = d.block(0, size - 1, &AtomicBool::new(false), |_| panic!()).unwrap();
+        assert_eq!(actual, data);
+        let requests = worker.join().unwrap();
+        assert!(requests[0].contains(&format!("range: bytes=0-{}\r", WINDOW - 1)));
+        assert!(requests[1].contains(&format!("range: bytes={WINDOW}-{}\r", size - 1)));
     }
 
     #[test]
