@@ -4,6 +4,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use gpui::Window;
+#[cfg(windows)]
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 /// NabyTune's own lime, the accent until another is picked.
@@ -128,17 +129,47 @@ pub fn cover_colour() -> Option<u32> {
 }
 
 /// Windows' accent colour (Settings › Personalisation › Colours), as 0xRRGGBB.
+/// On macOS, the system accent (`NSColor.controlAccentColor`).
 pub fn system_accent() -> Option<u32> {
-    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
-    let key: Vec<u16> = "Software\\Microsoft\\Windows\\DWM\0".encode_utf16().collect();
-    let name: Vec<u16> = "AccentColor\0".encode_utf16().collect();
-    let mut value = 0u32;
-    let mut size = 4u32;
-    let status = unsafe {
-        RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), RRF_RT_REG_DWORD, std::ptr::null_mut(), (&mut value as *mut u32).cast(), &mut size)
-    };
-    // Stored as 0xAABBGGRR.
-    (status == 0).then_some( ((value & 0xff) << 16) | (value & 0xff00) | ((value >> 16) & 0xff))
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+        let key: Vec<u16> = "Software\\Microsoft\\Windows\\DWM\0".encode_utf16().collect();
+        let name: Vec<u16> = "AccentColor\0".encode_utf16().collect();
+        let mut value = 0u32;
+        let mut size = 4u32;
+        let status = unsafe {
+            RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), RRF_RT_REG_DWORD, std::ptr::null_mut(), (&mut value as *mut u32).cast(), &mut size)
+        };
+        // Stored as 0xAABBGGRR.
+        return (status == 0).then_some(((value & 0xff) << 16) | (value & 0xff00) | ((value >> 16) & 0xff));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use objc::runtime::Object;
+        use objc::{class, msg_send, sel, sel_impl};
+        type Id = *mut Object;
+        unsafe {
+            let colour: Id = msg_send![class!(NSColor), controlAccentColor];
+            if colour.is_null() {
+                return None;
+            }
+            let space: Id = msg_send![class!(NSColorSpace), sRGBColorSpace];
+            let converted: Id = msg_send![colour, colorUsingColorSpace: space];
+            if converted.is_null() {
+                return None;
+            }
+            let r: f64 = msg_send![converted, redComponent];
+            let g: f64 = msg_send![converted, greenComponent];
+            let b: f64 = msg_send![converted, blueComponent];
+            let byte = |v: f64| ((v.clamp(0.0, 1.0) * 255.0).round() as u32).min(255);
+            Some((byte(r) << 16) | (byte(g) << 8) | byte(b))
+        }
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        None
+    }
 }
 
 /// The lightness Settings' brightness strip runs between: all but black, to all but white.
@@ -254,20 +285,28 @@ impl Material {
 
     /// Asks Windows (DWM) for this material behind the window. GPUI's own switch only knows
     /// Mica and leaves it on under the others, so the system backdrop is set here directly.
+    /// On macOS the materials are not available, so this leaves the window alone.
     pub fn apply(self, window: &Window) {
-        use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
-        // DWMWA_SYSTEMBACKDROP_TYPE: 1 none, 2 Mica, 3 Acrylic, 4 Mica Alt.
-        const DWMWA_SYSTEMBACKDROP_TYPE: u32 = 38;
-        let kind: i32 = match self {
-            Material::Mica => 2,
-            Material::MicaAlt => 4,
-            Material::Acrylic => 3,
-            Material::Solid => 1,
-        };
-        let Ok(handle) = HasWindowHandle::window_handle(window) else { return };
-        let RawWindowHandle::Win32(handle) = handle.as_raw() else { return };
-        unsafe {
-            DwmSetWindowAttribute(handle.hwnd.get() as _, DWMWA_SYSTEMBACKDROP_TYPE, (&kind as *const i32).cast(), 4);
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
+            // DWMWA_SYSTEMBACKDROP_TYPE: 1 none, 2 Mica, 3 Acrylic, 4 Mica Alt.
+            const DWMWA_SYSTEMBACKDROP_TYPE: u32 = 38;
+            let kind: i32 = match self {
+                Material::Mica => 2,
+                Material::MicaAlt => 4,
+                Material::Acrylic => 3,
+                Material::Solid => 1,
+            };
+            let Ok(handle) = HasWindowHandle::window_handle(window) else { return };
+            let RawWindowHandle::Win32(handle) = handle.as_raw() else { return };
+            unsafe {
+                DwmSetWindowAttribute(handle.hwnd.get() as _, DWMWA_SYSTEMBACKDROP_TYPE, (&kind as *const i32).cast(), 4);
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (self, window);
         }
     }
 }

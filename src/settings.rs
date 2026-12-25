@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 fn path() -> Option<PathBuf> {
-    Some(PathBuf::from(std::env::var_os("APPDATA")?).join("NabyTune").join("gpui-proto.ini"))
+    Some(nabytune::paths::data_dir()?.join("gpui-proto.ini"))
 }
 
 /// A line's key and value, past a byte-order mark an editor may have put at the file's start.

@@ -13,6 +13,7 @@ use std::cmp::Ordering;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -223,8 +224,9 @@ fn official_asset(r: &Release) -> bool {
 }
 
 fn update_dir() -> PathBuf {
-    std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir)
-        .join("NabyTune").join("Updates")
+    nabytune::paths::cache_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("Updates")
 }
 
 /// Downloads the release's setup to the staging directory,
@@ -261,8 +263,13 @@ fn fetch_to(http: &reqwest::blocking::Client, release: &Release, to: &Path, prog
     // while a slow one finishes.
     let mut response = http.get(&release.url).header("user-agent", AGENT).send().and_then(|r| r.error_for_status()).context("downloading the update")?;
     let total = if release.size > 0 { release.size } else { response.content_length().unwrap_or(0) };
-    use std::os::windows::fs::OpenOptionsExt;
-    let mut file = File::options().write(true).create_new(true).share_mode(0).open(to).with_context(|| format!("creating {}", to.display()))?;
+    #[cfg(windows)]
+    let mut file = {
+        use std::os::windows::fs::OpenOptionsExt;
+        File::options().write(true).create_new(true).share_mode(0).open(to).with_context(|| format!("creating {}", to.display()))?
+    };
+    #[cfg(not(windows))]
+    let mut file = File::options().write(true).create_new(true).open(to).with_context(|| format!("creating {}", to.display()))?;
     let mut hash = Sha256::new()?;
     let mut buf = vec![0u8; 64 * 1024];
     let mut done = 0u64;
@@ -323,61 +330,25 @@ pub fn clean_downloads() {
     let _ = fs::remove_dir(dir);
 }
 
-/// SHA-256 through Windows' CNG, fed as the download comes in.
-struct Sha256 {
-    alg: windows_sys::Win32::Security::Cryptography::BCRYPT_ALG_HANDLE,
-    hash: windows_sys::Win32::Security::Cryptography::BCRYPT_HASH_HANDLE,
-}
+/// SHA-256 fed as the download comes in.
+struct Sha256(sha2::Sha256);
 
 impl Sha256 {
     fn new() -> Result<Self> {
-        use windows_sys::Win32::Security::Cryptography::{BCryptCloseAlgorithmProvider, BCryptCreateHash, BCryptOpenAlgorithmProvider, BCRYPT_SHA256_ALGORITHM};
-        unsafe {
-            let mut alg = std::ptr::null_mut();
-            let status = BCryptOpenAlgorithmProvider(&mut alg, BCRYPT_SHA256_ALGORITHM, std::ptr::null(), 0);
-            if status < 0 {
-                bail!("SHA-256 is not available (0x{:08X})", status as u32);
-            }
-            let mut hash = std::ptr::null_mut();
-            let status = BCryptCreateHash(alg, &mut hash, std::ptr::null_mut(), 0, std::ptr::null(), 0, 0);
-            if status < 0 {
-                BCryptCloseAlgorithmProvider(alg, 0);
-                bail!("SHA-256 is not available (0x{:08X})", status as u32);
-            }
-            Ok(Self { alg, hash })
-        }
+        use sha2::Digest as _;
+        Ok(Self(sha2::Sha256::new()))
     }
 
     fn update(&mut self, data: &[u8]) -> Result<()> {
-        use windows_sys::Win32::Security::Cryptography::BCryptHashData;
-        for chunk in data.chunks(u32::MAX as usize) {
-            let status = unsafe { BCryptHashData(self.hash, chunk.as_ptr(), chunk.len() as u32, 0) };
-            if status < 0 {
-                bail!("hashing the update failed (0x{:08X})", status as u32);
-            }
-        }
+        use sha2::Digest as _;
+        self.0.update(data);
         Ok(())
     }
 
     /// The digest as lowercase hex.
     fn finish(self) -> Result<String> {
-        use windows_sys::Win32::Security::Cryptography::BCryptFinishHash;
-        let mut out = [0u8; 32];
-        let status = unsafe { BCryptFinishHash(self.hash, out.as_mut_ptr(), out.len() as u32, 0) };
-        if status < 0 {
-            bail!("hashing the update failed (0x{:08X})", status as u32);
-        }
-        Ok(out.iter().map(|b| format!("{b:02x}")).collect())
-    }
-}
-
-impl Drop for Sha256 {
-    fn drop(&mut self) {
-        use windows_sys::Win32::Security::Cryptography::{BCryptCloseAlgorithmProvider, BCryptDestroyHash};
-        unsafe {
-            BCryptDestroyHash(self.hash);
-            BCryptCloseAlgorithmProvider(self.alg, 0);
-        }
+        use sha2::Digest as _;
+        Ok(self.0.finalize().iter().map(|b| format!("{b:02x}")).collect())
     }
 }
 
@@ -385,14 +356,22 @@ impl Drop for Sha256 {
 
 /// A portable folder next to a random uninstall.exe must never trigger a silent update.
 pub fn is_installed() -> bool {
-    static INSTALLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *INSTALLED.get_or_init(|| {
-        let Ok(exe) = std::env::current_exe() else { return false };
-        let Some(dir) = exe.parent() else { return false };
-        dir.join("uninstall.exe").is_file() && registered_dir().is_some_and(|registered| dir.canonicalize().as_ref().ok() == Some(&registered))
-    })
+    #[cfg(windows)]
+    {
+        static INSTALLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        return *INSTALLED.get_or_init(|| {
+            let Ok(exe) = std::env::current_exe() else { return false };
+            let Some(dir) = exe.parent() else { return false };
+            dir.join("uninstall.exe").is_file() && registered_dir().is_some_and(|registered| dir.canonicalize().as_ref().ok() == Some(&registered))
+        });
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
 }
 
+#[cfg(windows)]
 fn registered_dir() -> Option<PathBuf> {
     use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
     let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<_>>();
@@ -413,19 +392,25 @@ fn registered_dir() -> Option<PathBuf> {
 /// Hold a read-only Windows handle, with neither write nor delete sharing, from
 /// verification through CreateProcess. Never execute an old file found at startup.
 pub struct Staged {
+    #[cfg_attr(not(windows), allow(dead_code))]
     path: PathBuf,
     _verified: File,
     pub version: String,
 }
 
 pub fn stage(path: PathBuf, release: &Release) -> Result<Staged> {
-    use std::os::windows::fs::OpenOptionsExt;
     if !official_asset(release) || !newer(&release.version, env!("CARGO_PKG_VERSION")) {
         bail!("Not a new official NabyTune setup");
     }
     let expected = required_digest(release)?;
     let path = path.canonicalize()?;
-    let mut file = File::options().read(true).share_mode(1).open(&path)?;
+    #[cfg(windows)]
+    let mut file = {
+        use std::os::windows::fs::OpenOptionsExt;
+        File::options().read(true).share_mode(1).open(&path)?
+    };
+    #[cfg(not(windows))]
+    let mut file = File::options().read(true).open(&path)?;
     if file.metadata()?.len() != release.size {
         bail!("Setup size changed");
     }
@@ -442,6 +427,12 @@ pub fn stage(path: PathBuf, release: &Release) -> Result<Staged> {
     Ok(Staged { path, _verified: file, version: release.version.clone() })
 }
 
+#[cfg(not(windows))]
+pub fn install(_setup: &Staged, _relaunch: bool) -> Result<()> {
+    bail!("updates are only installed by the Windows setup")
+}
+
+#[cfg(windows)]
 pub fn install(setup: &Staged, relaunch: bool) -> Result<()> {
     if !is_installed() || std::env::current_exe()?.canonicalize()?.parent() != registered_dir().as_deref() {
         bail!("NabyTune install location changed");
@@ -604,9 +595,14 @@ mod tests {
         fs::write(&path, data).unwrap();
         let staged = stage(path.clone(), &release).unwrap();
         assert_eq!(&staged.version, "999.0.0");
-        assert!(File::options().write(true).open(&path).is_err());
-        assert!(fs::remove_file(&path).is_err());
+        #[cfg(windows)]
+        {
+            assert!(File::options().write(true).open(&path).is_err());
+            assert!(fs::remove_file(&path).is_err());
+        }
         drop(staged);
+        #[cfg(not(windows))]
+        fs::remove_file(&path).unwrap();
         fs::write(&path, b"MZ-fake").unwrap();
         assert!(stage(path.clone(), &release).is_err());
         fs::remove_file(path).unwrap();

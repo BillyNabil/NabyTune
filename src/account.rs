@@ -14,15 +14,19 @@ use anyhow::{bail, Context as _, Result};
 const ORIGIN: &str = "https://music.youtube.com";
 
 fn path() -> Option<PathBuf> {
-    Some(PathBuf::from(std::env::var_os("APPDATA")?).join("NabyTune").join("account.bin"))
+    Some(nabytune::paths::data_dir()?.join("account.bin"))
 }
 
-/// naby-login.exe, beside NabyTune's own exe.
+/// naby-login (naby-login.exe on Windows), beside NabyTune's own exe.
 fn helper() -> Result<PathBuf> {
     let me = std::env::current_exe()?;
-    let helper = me.with_file_name("naby-login.exe");
+    #[cfg(windows)]
+    let name = "naby-login.exe";
+    #[cfg(not(windows))]
+    let name = "naby-login";
+    let helper = me.with_file_name(name);
     if !helper.exists() {
-        bail!("naby-login.exe is missing beside {}", me.display());
+        bail!("{name} is missing beside {}", me.display());
     }
     Ok(helper)
 }
@@ -38,7 +42,10 @@ impl SignInIssue {
     pub fn message(&self) -> &'static str {
         match self {
             Self::Timeout => "Sign-in timed out. Please try again.",
+            #[cfg(windows)]
             Self::WebView => "Couldn't open the sign-in window. Check that Microsoft Edge WebView2 is installed, then try again.",
+            #[cfg(not(windows))]
+            Self::WebView => "Couldn't open the sign-in window. Please try again.",
             Self::MissingSession => "YouTube Music did not return a session. Please try again.",
         }
     }
@@ -110,7 +117,13 @@ pub fn save(cookie: &str) -> Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    std::fs::write(path, protect(cookie.as_bytes(), true)?)?;
+    let sealed = protect(cookie.as_bytes(), true)?;
+    std::fs::write(&path, sealed)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
     Ok(())
 }
 
@@ -120,6 +133,8 @@ pub fn load() -> Option<String> {
 }
 
 /// DPAPI: seals bytes so only this Windows user can open them (`seal` false opens them).
+/// On other platforms the file itself is kept private (mode 0600).
+#[cfg(windows)]
 fn protect(data: &[u8], seal: bool) -> Result<Vec<u8>> {
     use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Cryptography::{CryptProtectData, CryptUnprotectData, CRYPT_INTEGER_BLOB};
@@ -138,6 +153,11 @@ fn protect(data: &[u8], seal: bool) -> Result<Vec<u8>> {
     let bytes = unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize) }.to_vec();
     unsafe { LocalFree(output.pbData as _) };
     Ok(bytes)
+}
+
+#[cfg(not(windows))]
+fn protect(data: &[u8], _seal: bool) -> Result<Vec<u8>> {
+    Ok(data.to_vec())
 }
 
 /// The value of cookie `name` in a `Cookie` header.
@@ -167,6 +187,7 @@ mod tests {
         assert_eq!(cookie_value("a=1; b=2", "b"), Some("2"));
     }
 
+    #[cfg(windows)]
     #[test]
     fn seals_and_opens() {
         let sealed = protect(b"SAPISID=secret", true).unwrap();

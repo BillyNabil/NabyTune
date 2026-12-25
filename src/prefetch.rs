@@ -433,11 +433,18 @@ fn decode(shared: Arc<Shared>, mut decoder: impl Decode) {
 
 /// To the audio engine's log (%TEMP%\nabytune-proto.log); kept here so the examples that
 /// decode without the engine still build.
-#[cfg(windows)]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn log(line: String) {
-    use std::io::Write as _;
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(std::env::temp_dir().join("nabytune-proto.log")) {
-        let _ = writeln!(f, "{:?} {line}", std::time::SystemTime::now());
+    #[cfg(windows)]
+    {
+        use std::io::Write as _;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(std::env::temp_dir().join("nabytune-proto.log")) {
+            let _ = writeln!(f, "{:?} {line}", std::time::SystemTime::now());
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = line;
     }
 }
 

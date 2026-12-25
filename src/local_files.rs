@@ -104,8 +104,8 @@ pub struct ScanStats {
 
 /// %LOCALAPPDATA%\NabyTune\local-index.json, where scans keep what they read.
 pub fn default_index() -> Option<PathBuf> {
-    let base = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty())?;
-    Some(PathBuf::from(base).join("NabyTune").join("local-index.json"))
+    let base = nabytune::paths::cache_dir()?;
+    Some(base.join("local-index.json"))
 }
 
 /// Every song under `folders` (and their subfolders), ordered by album artist, album,

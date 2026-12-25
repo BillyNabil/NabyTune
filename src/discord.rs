@@ -17,7 +17,10 @@
 
 use serde_json::{json, Map, Value};
 use std::collections::VecDeque;
+#[cfg(windows)]
 use std::fs::File;
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
 use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -446,7 +449,10 @@ fn decode_header(header: [u8; 8]) -> (u32, usize) {
 // ---------------------------------------------------------------------------
 
 struct Conn {
+    #[cfg(windows)]
     pipe: File,
+    #[cfg(unix)]
+    pipe: UnixStream,
     label: String,
 }
 
@@ -454,7 +460,16 @@ impl Conn {
     /// The first Discord that completes the handshake.
     fn connect(client_id: &str) -> Option<Conn> {
         for path in pipe_candidates() {
-            let Ok(pipe) = std::fs::OpenOptions::new().read(true).write(true).open(&path) else { continue };
+            #[cfg(windows)]
+            let pipe = match std::fs::OpenOptions::new().read(true).write(true).open(&path) {
+                Ok(pipe) => pipe,
+                Err(_) => continue,
+            };
+            #[cfg(unix)]
+            let pipe = match UnixStream::connect(&path) {
+                Ok(pipe) => pipe,
+                Err(_) => continue,
+            };
             let mut conn = Conn { pipe, label: path };
             match conn.handshake(client_id) {
                 Ok(()) => return Some(conn),
@@ -582,7 +597,16 @@ fn pipe_candidates() -> Vec<String> {
     (0..10).map(|i| format!(r"\\.\pipe\discord-ipc-{i}")).collect()
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
+fn pipe_candidates() -> Vec<String> {
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("TMPDIR").map(std::path::PathBuf::from))
+        .unwrap_or_else(std::env::temp_dir);
+    (0..10).map(|i| base.join(format!("discord-ipc-{i}")).to_string_lossy().into_owned()).collect()
+}
+
+#[cfg(not(any(windows, unix)))]
 fn pipe_candidates() -> Vec<String> {
     Vec::new()
 }
@@ -628,13 +652,28 @@ mod sys {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
 mod sys {
-    use std::fs::File;
     use std::io;
+    use std::os::unix::io::AsRawFd;
+    use std::os::unix::net::UnixStream;
 
-    pub fn available(_pipe: &File) -> io::Result<usize> {
-        Err(io::Error::new(io::ErrorKind::Unsupported, "Discord IPC is Windows-only here"))
+    /// Bytes waiting on the socket. Fails once Discord has closed it.
+    pub fn available(pipe: &UnixStream) -> io::Result<usize> {
+        let mut total = 0i32;
+        let ok = unsafe { libc::ioctl(pipe.as_raw_fd(), libc::FIONREAD, &mut total) };
+        if ok < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(total.max(0) as usize)
+        }
+    }
+}
+
+#[cfg(not(any(windows, unix)))]
+mod sys {
+    pub fn available<T>(_pipe: &T) -> std::io::Result<usize> {
+        Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "Discord IPC is unavailable here"))
     }
 }
 

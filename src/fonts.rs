@@ -9,31 +9,66 @@ struct Families {
     display: &'static str,
 }
 
+#[cfg(windows)]
 const LEGACY: Families = Families {
     icons: "Segoe MDL2 Assets",
     text: "Segoe UI",
     display: "Segoe UI",
 };
 
+#[cfg(target_os = "macos")]
+const LEGACY: Families = Families {
+    icons: "NabyTune Icons",
+    text: "Helvetica Neue",
+    display: "Helvetica Neue",
+};
+
+#[cfg(not(any(windows, target_os = "macos")))]
+const LEGACY: Families = Families {
+    icons: "Noto Sans Symbols",
+    text: "Noto Sans",
+    display: "Noto Sans",
+};
+
 fn select(names: &[String]) -> Families {
     let has = |name: &str| names.iter().any(|family| family.eq_ignore_ascii_case(name));
-    let variable = has("Segoe UI Variable");
-    Families {
-        icons: if has("Segoe Fluent Icons") {
-            "Segoe Fluent Icons"
-        } else {
-            LEGACY.icons
-        },
-        text: if variable || has("Segoe UI Variable Text") {
-            "Segoe UI Variable Text"
-        } else {
-            LEGACY.text
-        },
-        display: if variable || has("Segoe UI Variable Display") {
-            "Segoe UI Variable Display"
-        } else {
-            LEGACY.display
-        },
+    #[cfg(windows)]
+    {
+        let variable = has("Segoe UI Variable");
+        return Families {
+            icons: if has("Segoe Fluent Icons") {
+                "Segoe Fluent Icons"
+            } else {
+                LEGACY.icons
+            },
+            text: if variable || has("Segoe UI Variable Text") {
+                "Segoe UI Variable Text"
+            } else {
+                LEGACY.text
+            },
+            display: if variable || has("Segoe UI Variable Display") {
+                "Segoe UI Variable Display"
+            } else {
+                LEGACY.display
+            },
+        };
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let first = |candidates: &[&'static str], fallback: &'static str| {
+            candidates.iter().copied().find(|name| has(name)).unwrap_or(fallback)
+        };
+        return Families {
+            // Bundled subset of Microsoft's Fluent icons mapped onto the Windows PUA codes.
+            icons: if has("NabyTune Icons") { "NabyTune Icons" } else { "Apple Symbols" },
+            text: first(&["Helvetica Neue", "Helvetica", "Arial"], LEGACY.text),
+            display: first(&["Avenir Next", "Helvetica Neue", "Helvetica"], LEGACY.display),
+        };
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = has;
+        LEGACY
     }
 }
 
@@ -55,6 +90,7 @@ pub(super) fn display_font() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
     #[test]
     fn windows_10_and_incomplete_font_collections() {
         assert_eq!(select(&["Segoe UI".into(), "Segoe MDL2 Assets".into()]), LEGACY);

@@ -6,7 +6,8 @@
 //! blur, and a side panel for lyrics and the queue. It searches YouTube Music
 //! and plays for real (youtube.rs → decoder.rs → audio.rs).
 
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+#![cfg_attr(target_os = "macos", allow(unexpected_cfgs))]
 
 mod account;
 mod addon;
@@ -1526,7 +1527,7 @@ impl Render for NabyTune {
         let layer = |image: Arc<RenderImage>| img(image).object_fit(ObjectFit::Cover).size_full();
         let mut backdrop = div().absolute().inset_0().overflow_hidden();
         // Solid: no see-through material, so the window paints its own dark ground.
-        if self.material == Material::Solid || self.high_contrast {
+        if self.material == Material::Solid || self.high_contrast || cfg!(not(windows)) {
             backdrop = backdrop.bg(rgb(SOLID));
         }
         if !covered && self.show_ambient && !self.high_contrast {
@@ -1765,7 +1766,7 @@ fn load_seeds() -> Vec<Track> {
 
 /// Where NabyTune writes what went wrong: `%LOCALAPPDATA%\NabyTune\errors.log`.
 fn error_log() -> Option<PathBuf> {
-    let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("NabyTune");
+    let dir = nabytune::paths::cache_dir()?;
     std::fs::create_dir_all(&dir).ok()?;
     Some(dir.join("errors.log"))
 }
@@ -1782,12 +1783,20 @@ fn log_error(what: &str) {
 
 /// Startup errors and fatal main-thread errors can both reach this dialog.
 fn show_fatal(what: &str) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
-    let text: Vec<u16> =
-        format!("NabyTune encountered an unexpected error.\n\n{what}\n\nDetails are in %LOCALAPPDATA%\\NabyTune\\errors.log.\0").encode_utf16().collect();
-    let title: Vec<u16> = "NabyTune\0".encode_utf16().collect();
-    unsafe {
-        MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_ICONERROR | MB_OK);
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+        let text: Vec<u16> =
+            format!("NabyTune encountered an unexpected error.\n\n{what}\n\nDetails are in %LOCALAPPDATA%\\NabyTune\\errors.log.\0").encode_utf16().collect();
+        let title: Vec<u16> = "NabyTune\0".encode_utf16().collect();
+        unsafe {
+            MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_ICONERROR | MB_OK);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let path = error_log().map(|p| p.display().to_string()).unwrap_or_else(|| "errors.log".into());
+        eprintln!("NabyTune encountered an unexpected error.\n\n{what}\n\nDetails are in {path}.");
     }
 }
 
@@ -1817,6 +1826,7 @@ fn run() -> anyhow::Result<()> {
     prefetch::keep_full_speed();
     // Installed: the same app id as the Start Menu shortcut, so the taskbar groups them and
     // Windows' media flyout names NabyTune. (Run from elsewhere, no shortcut names the id.)
+    #[cfg(windows)]
     let installed = std::env::current_exe().ok().is_some_and(|exe| exe.to_string_lossy().to_lowercase().contains("\\programs\\nabytune\\"));
     #[cfg(windows)]
     if installed {
@@ -1828,13 +1838,19 @@ fn run() -> anyhow::Result<()> {
     let seeds = load_seeds();
 
     gpui_platform::application().run(move |cx: &mut App| {
+        #[cfg(target_os = "macos")]
+        if let Err(error) = cx.text_system().add_fonts(vec![std::borrow::Cow::Borrowed(
+            include_bytes!("../assets/fonts/NabyTuneIcons.ttf") as &'static [u8],
+        )]) {
+            log_error(&format!("bundled icon font: {error:#}"));
+        }
         fonts::initialize(&cx.text_system().all_font_names());
         search_box::bind_keys(cx);
         cx.bind_keys([
             KeyBinding::new("tab", NextControl, Some("NabyTune")),
             KeyBinding::new("shift-tab", PrevControl, Some("NabyTune")),
             KeyBinding::new("f5", RefreshHome, Some(PLAYER_KEYS)),
-            KeyBinding::new("ctrl-f", FocusSearch, None),
+            KeyBinding::new("secondary-f", FocusSearch, None),
             KeyBinding::new("ctrl-p", TogglePlay, None),
             KeyBinding::new("escape", CloseFullScreen, Some("NabyTune")),
             // Single keys only while no text field has the keyboard.
@@ -1854,7 +1870,7 @@ fn run() -> anyhow::Result<()> {
             KeyBinding::new("ctrl-left", PreviousTrack, Some(PLAYER_KEYS)),
             KeyBinding::new("ctrl-m", MiniPlayer, None),
             KeyBinding::new("ctrl-d", DesktopLyrics, None),
-            KeyBinding::new("ctrl-,", OpenSettings, None),
+            KeyBinding::new("secondary-,", OpenSettings, None),
             KeyBinding::new("alt-left", GoBack, None),
         ]);
         // The last window closed (the main one, or the mini player with the main one hidden).
@@ -1871,8 +1887,12 @@ fn run() -> anyhow::Result<()> {
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(960.0), px(620.0))),
-                titlebar: Some(TitlebarOptions { title: Some("NabyTune".into()), appears_transparent: true, ..Default::default() }),
-                window_background: WindowBackgroundAppearance::MicaBackdrop,
+                titlebar: Some(TitlebarOptions {
+                    title: Some("NabyTune".into()),
+                    appears_transparent: true,
+                    traffic_light_position: if cfg!(target_os = "macos") { Some(gpui::point(px(10.0), px(19.0))) } else { None },
+                }),
+                window_background: if cfg!(windows) { WindowBackgroundAppearance::MicaBackdrop } else { WindowBackgroundAppearance::Opaque },
                 ..Default::default()
             },
             |window, cx| cx.new(|cx| NabyTune::new(seeds, window, cx)),

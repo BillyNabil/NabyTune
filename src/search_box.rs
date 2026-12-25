@@ -68,10 +68,10 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("end", End, Some(CONTEXT)),
         KeyBinding::new("shift-home", SelectHome, Some(CONTEXT)),
         KeyBinding::new("shift-end", SelectEnd, Some(CONTEXT)),
-        KeyBinding::new("ctrl-a", SelectAll, Some(CONTEXT)),
-        KeyBinding::new("ctrl-c", Copy, Some(CONTEXT)),
-        KeyBinding::new("ctrl-x", Cut, Some(CONTEXT)),
-        KeyBinding::new("ctrl-v", Paste, Some(CONTEXT)),
+        KeyBinding::new("secondary-a", SelectAll, Some(CONTEXT)),
+        KeyBinding::new("secondary-c", Copy, Some(CONTEXT)),
+        KeyBinding::new("secondary-x", Cut, Some(CONTEXT)),
+        KeyBinding::new("secondary-v", Paste, Some(CONTEXT)),
         KeyBinding::new("shift-delete", Cut, Some(CONTEXT)),
         KeyBinding::new("shift-insert", Paste, Some(CONTEXT)),
         KeyBinding::new("ctrl-insert", Copy, Some(CONTEXT)),
@@ -79,6 +79,20 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("up", SuggestionUp, Some("SearchSuggestions")),
         KeyBinding::new("down", SuggestionDown, Some("SearchSuggestions")),
         KeyBinding::new("escape", Clear, Some(CONTEXT)),
+    ]);
+    // macOS conventions: Command+arrows move to the ends, Option+arrows by word.
+    #[cfg(target_os = "macos")]
+    cx.bind_keys([
+        KeyBinding::new("cmd-left", Home, Some(CONTEXT)),
+        KeyBinding::new("cmd-right", End, Some(CONTEXT)),
+        KeyBinding::new("cmd-shift-left", SelectHome, Some(CONTEXT)),
+        KeyBinding::new("cmd-shift-right", SelectEnd, Some(CONTEXT)),
+        KeyBinding::new("alt-left", WordLeft, Some(CONTEXT)),
+        KeyBinding::new("alt-right", WordRight, Some(CONTEXT)),
+        KeyBinding::new("alt-shift-left", SelectWordLeft, Some(CONTEXT)),
+        KeyBinding::new("alt-shift-right", SelectWordRight, Some(CONTEXT)),
+        KeyBinding::new("alt-backspace", DeleteWordLeft, Some(CONTEXT)),
+        KeyBinding::new("alt-delete", DeleteWordRight, Some(CONTEXT)),
     ]);
 }
 
@@ -92,12 +106,15 @@ pub struct Dismissed;
 pub(crate) enum Suggestion {
     Song(Track),
     Artist(youtube::Card),
+    /// A YouTube Music query completion: choosing it runs the full search.
+    Query(String),
 }
 impl Suggestion {
     fn label(&self) -> &str {
         match self {
             Self::Song(track) => &track.title,
             Self::Artist(card) => &card.title,
+            Self::Query(query) => query,
         }
     }
 }
@@ -240,6 +257,7 @@ impl SearchBox {
         self.reversed = false;
         self.focus.focus(window, cx);
         self.blink(cx);
+        self.refresh_suggestions(cx);
     }
 
     /// The caret's byte offset.
@@ -328,7 +346,7 @@ impl SearchBox {
             cx.background_executor()
                 .timer(Duration::from_millis(if offline { 100 } else { 290 }))
                 .await;
-            let Ok(mut local) = owner.update(cx, |app, cx| {
+            let Ok(local) = owner.update(cx, |app, cx| {
                 let local = app.local_matches(&query, if offline { 6 } else { 2 });
                 for tr in &local {
                     app.fetch_art(tr, cx);
@@ -351,26 +369,59 @@ impl SearchBox {
             if offline {
                 return;
             }
+            // Query completions come from one lightweight endpoint and appear first; catalog
+            // matches replace them as soon as the quick search answers.
             let q = query.clone();
+            let suggestion_http = youtube.clone();
+            let suggestions = cx
+                .background_executor()
+                .spawn(async move {
+                    suggestion_http
+                        .search_suggestions(&q, language)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|title| title.len() <= 256 && !crate::search::private_query(title))
+                        .take(6)
+                        .collect::<Vec<_>>()
+                })
+                .await;
+            let query_rows: Vec<Suggestion> = suggestions.iter().cloned().map(Suggestion::Query).collect();
+            if !query_rows.is_empty() {
+                let mut shown = local.clone();
+                shown.extend(query_rows.iter().cloned());
+                shown.truncate(6);
+                if this.update(cx, |field, cx| {
+                    if matches(field) && !field.local_only {
+                        if let Some(state) = &mut field.suggestions {
+                            state.items = shown;
+                            state.selected = state.selected.filter(|idx| *idx < state.items.len());
+                            cx.notify();
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                }).ok() != Some(true) {
+                    return;
+                }
+            }
+            let q = query.clone();
+            let correction = suggestions.first().cloned();
             let (tracks, artists) = cx
                 .background_executor()
                 .spawn(async move {
-                    let Ok((tracks, artists)) = youtube.quick_search(&q) else {
-                        return (vec![], vec![]);
-                    };
-                    if tracks.is_empty() && artists.is_empty() {
-                        // Resolve a spelling correction to actual catalog entries.
-                        // Only a playable song or an artist page is selectable.
-                        if let Some(corrected) = youtube
-                            .search_suggestions(&q, language)
-                            .ok()
-                            .and_then(|rows| rows.into_iter().next())
-                            .filter(|title| title.len() <= 256 && !crate::search::private_query(title))
-                        {
-                            return youtube.quick_search(&corrected).unwrap_or_default();
+                    match youtube.quick_search(&q) {
+                        Ok((tracks, artists)) if !tracks.is_empty() || !artists.is_empty() => (tracks, artists),
+                        _ => {
+                            // Resolve a spelling correction to actual catalog entries.
+                            // Only a playable song or an artist page is selectable.
+                            if let Some(corrected) = correction {
+                                youtube.quick_search(&corrected).unwrap_or_default()
+                            } else {
+                                (vec![], vec![])
+                            }
                         }
                     }
-                    (tracks, artists)
                 })
                 .await;
             let requested = artist_query_key(&query);
@@ -395,13 +446,18 @@ impl SearchBox {
                 cloud.insert(pos, artist);
             }
             cloud.extend(artists.take(1));
-            local.extend(cloud);
-            local.truncate(6);
-            if this.update(cx, |field, _| matches(field) && !field.local_only).ok() != Some(true) {
+            let mut results = local;
+            if cloud.is_empty() {
+                results.extend(query_rows);
+            } else {
+                results.extend(cloud);
+            }
+            results.truncate(6);
+            if results.is_empty() || this.update(cx, |field, _| matches(field) && !field.local_only).ok() != Some(true) {
                 return;
             }
             let _ = owner.update(cx, |app, cx| {
-                for result in &local {
+                for result in &results {
                     match result {
                         Suggestion::Song(track) => app.fetch_art(track, cx),
                         Suggestion::Artist(card) => {
@@ -409,13 +465,14 @@ impl SearchBox {
                                 app.fetch_art_at(card_key(card), url.clone(), 120, 120, cx);
                             }
                         }
+                        Suggestion::Query(_) => {}
                     }
                 }
             });
             let _ = this.update(cx, |field, cx| {
                 if matches(field) && !field.local_only {
                     if let Some(state) = &mut field.suggestions {
-                        state.items = local;
+                        state.items = results;
                         state.selected = state.selected.filter(|idx| *idx < state.items.len());
                         cx.notify();
                     }
@@ -752,7 +809,7 @@ impl Render for SearchBox {
                             .border_color(rgba(0xffffff1f))
                             .text_size(px(11.0))
                             .text_color(rgba(0xffffff80))
-                            .child("Ctrl F"),
+                            .child(if cfg!(target_os = "macos") { "⌘F" } else { "Ctrl F" }),
                     )
                 } else {
                     d
@@ -779,14 +836,16 @@ impl Render for SearchBox {
                 let (image, detail, glyph, tail, round) = match hit {
                     Suggestion::Song(tr) => (art(&tr.video_id), tr.artist.to_string(), "\u{E768}", tr.duration.to_string(), false),
                     Suggestion::Artist(card) => (art(&card_key(card)), t("Artist").to_owned(), "\u{E76C}", String::new(), true),
+                    Suggestion::Query(_) => (None, t("Search").to_owned(), "\u{E721}", String::new(), false),
                 };
                 let icon = |code: &'static str| div().font_family(crate::icon_font()).text_size(px(13.)).child(code);
                 let placeholder = image.is_none();
+                let is_query = matches!(hit, Suggestion::Query(_));
                 let tile = artwork(image, 38., if round { 19. } else { 6. }).when(placeholder, |d| {
                     d.flex()
                         .items_center()
                         .justify_center()
-                        .child(icon(if round { "\u{E77B}" } else { "\u{E8D6}" }))
+                        .child(icon(if is_query { "\u{E721}" } else if round { "\u{E77B}" } else { "\u{E8D6}" }))
                 });
                 let title = hit.label().to_owned();
                 panel = panel.child(

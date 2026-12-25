@@ -12,6 +12,9 @@
 //! windows-sys features used: Win32_Foundation, Win32_Graphics_Gdi, Win32_System_LibraryLoader,
 //! Win32_System_Registry, Win32_UI_HiDpi, Win32_UI_Shell, Win32_UI_WindowsAndMessaging.
 
+#[cfg(windows)]
+mod imp {
+use crate::i18n::t;
 use std::cell::Cell;
 use std::ffi::c_void;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -47,7 +50,6 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_NCDESTROY, WM_NULL, WM_SETTINGCHANGE, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
-use crate::i18n::t;
 
 /// What the user asked for from the tray icon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -773,4 +775,35 @@ mod tests {
         }
         assert!(unsafe { icon_from_ico(b"not an icon", 16) }.is_null());
     }
+}
+}
+
+#[cfg(windows)]
+pub use imp::{Tray, TrayEvent};
+
+#[cfg(not(windows))]
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayEvent {
+    Show,
+    PlayPause,
+    Next,
+    Previous,
+    Quit,
+}
+
+/// The tray icon is only implemented on Windows.
+#[cfg(not(windows))]
+pub struct Tray;
+
+#[cfg(not(windows))]
+impl Tray {
+    pub fn new(_icon_ico: &'static [u8]) -> Option<Tray> {
+        None
+    }
+    pub fn events(&self) -> Vec<TrayEvent> {
+        Vec::new()
+    }
+    pub fn set_tooltip(&self, _text: &str) {}
+    pub fn set_playing(&self, _playing: bool) {}
 }

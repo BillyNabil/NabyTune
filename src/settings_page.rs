@@ -1458,7 +1458,7 @@ impl NabyTune {
     }
 
     fn about_section(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let folder = std::env::var_os("APPDATA").map(|d| std::path::PathBuf::from(d).join("NabyTune"));
+        let folder = nabytune::paths::data_dir();
         let (update_hint, update_control) = self.update_control(cx);
         section(
             "About",
@@ -1507,7 +1507,12 @@ impl NabyTune {
                         .child(t("Open folder"))
                         .on_click(cx.listener(move |_, _, _, _| {
                             if let Some(folder) = &folder {
+                                #[cfg(windows)]
                                 let _ = std::process::Command::new("explorer").arg(folder).spawn();
+                                #[cfg(target_os = "macos")]
+                                let _ = std::process::Command::new("open").arg(folder).spawn();
+                                #[cfg(not(any(windows, target_os = "macos")))]
+                                let _ = std::process::Command::new("xdg-open").arg(folder).spawn();
                             }
                         })),
                 ),
