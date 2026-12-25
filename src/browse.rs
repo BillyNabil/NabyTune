@@ -288,7 +288,7 @@ impl NabyTune {
 
     fn change_profile(&mut self, next: Option<profile::Profile>, cx: &mut Context<Self>) {
         if self.youtube.signed_in() {
-            self.library.forget_account();
+            self.library.leave_profile(next.is_none());
             self.library.save();
         }
         self.close_profile_queue();

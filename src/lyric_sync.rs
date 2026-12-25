@@ -519,12 +519,7 @@ impl NabyTune {
                                 cx.notify();
                             })),
                         )
-                        .child(
-                            div()
-                                .flex_1()
-                                .text_center()
-                                .child(crate::i18n::offset_seconds(self.lyric_offset)),
-                        )
+                        .child(div().flex_1().text_center().child(crate::i18n::offset_seconds(self.lyric_offset)))
                         .child(
                             button("sync-plus", "\u{E710}", "0.1 s", false).on_click(cx.listener(|app, _, _, cx| {
                                 app.nudge_lyrics(100);

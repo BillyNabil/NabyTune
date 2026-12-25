@@ -397,6 +397,16 @@ impl Library {
         (added, removed)
     }
 
+    /// Keep pending ratings in the confirmed profile's own file during a switch.
+    /// Explicit sign-out and unscoped legacy sessions must still discard them.
+    pub(crate) fn leave_profile(&mut self, signing_out: bool) {
+        if signing_out || self.scope.is_empty() {
+            self.forget_account();
+        } else {
+            self.cancel_likes_read();
+        }
+    }
+
     /// Signed out: what was known of that account is forgotten, so another account starts
     /// afresh (and takes no hearts away).
     pub fn forget_account(&mut self) {
@@ -457,6 +467,40 @@ mod tests {
 
     fn song(id: &str) -> Saved {
         Saved { video_id: id.into(), title: id.into(), artist: "A".into(), detail: "A".into(), duration: "3:00".into(), thumbnail: None }
+    }
+
+    #[test]
+    fn pending_unlike_survives_a_confirmed_profile_switch() {
+        let root = std::env::temp_dir().join(format!("naby-switch-{}", std::process::id()));
+        let a = root.join("a/library.json");
+        let b = root.join("b/library.json");
+        let id = "abc12345678";
+        let mut lib = Library { scope: "a".into(), ..Library::default() };
+        lib.merge_account_likes(vec![song(id)], true);
+        lib.set_liked(song(id), false);
+        lib.queue_rating(id, "unlike");
+        lib.begin_likes_read();
+        lib.leave_profile(false);
+        assert!(lib.sent_during_read.is_none());
+        lib.persist(&a).unwrap();
+        assert!(Library::read_at(&b).pending_ratings.is_empty());
+        let mut restored = Library::read_at(&a);
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(restored.pending_ratings, vec![(id.into(), "unlike".into())]);
+        assert_eq!(restored.account_likes, vec![id.to_string()]);
+        restored.merge_account_likes(vec![song(id)], true);
+        assert!(!restored.is_liked(id));
+    }
+
+    #[test]
+    fn sign_out_and_legacy_switch_still_clear_account_state() {
+        for (scope, signing_out) in [("a", true), ("", false), ("", true)] {
+            let mut lib = Library { scope: scope.into(), ..Library::default() };
+            lib.merge_account_likes(vec![song("a")], true);
+            lib.queue_rating("a", "dislike");
+            lib.leave_profile(signing_out);
+            assert!(lib.pending_ratings.is_empty() && lib.account_likes.is_empty());
+        }
     }
 
     #[test]
