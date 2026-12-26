@@ -183,11 +183,16 @@ impl SearchBox {
             suggestions: Some(Suggestions { owner, youtube, items: Vec::new(), selected: None, request: None }),
             ..Self::field("Search songs, artists, albums", 420.0, cx)
         };
-        cx.on_blur(&field.focus, window, |this, _, cx| {
+        field.watch_blur(window, cx);
+        field
+    }
+
+    /// Suggestions close when the box loses the keyboard. For each window the box appears in.
+    pub fn watch_blur(&self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.on_blur(&self.focus, window, |this, _, cx| {
             this.dismiss_suggestions();
             cx.notify();
         }).detach();
-        field
     }
 
     /// A plain text field without autocomplete.

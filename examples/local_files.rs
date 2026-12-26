@@ -266,13 +266,14 @@ fn make_library(root: &Path) -> anyhow::Result<PathBuf> {
     let dot = music.join(".hidden");
     std::fs::create_dir_all(&dot)?;
     write_wav(&dot.join("skipped.wav"), &wav)?;
-    let secret = music.join("secret");
-    std::fs::create_dir_all(&secret)?;
-    write_wav(&secret.join("skipped.wav"), &wav)?;
 
     #[cfg(windows)]
     {
         use std::process::Command;
+        // Hidden by an attribute only Windows has; the dot above hides everywhere.
+        let secret = music.join("secret");
+        std::fs::create_dir_all(&secret)?;
+        write_wav(&secret.join("skipped.wav"), &wav)?;
         Command::new("attrib").arg("+h").arg(&secret).status()?;
         // A junction needs no rights; it loops the scan back to the top.
         Command::new("cmd").arg("/C").arg("mklink").arg("/J").arg(album.join("loop")).arg(&music).output()?;

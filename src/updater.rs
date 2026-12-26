@@ -13,6 +13,7 @@ use std::cmp::Ordering;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -261,8 +262,11 @@ fn fetch_to(http: &reqwest::blocking::Client, release: &Release, to: &Path, prog
     // while a slow one finishes.
     let mut response = http.get(&release.url).header("user-agent", AGENT).send().and_then(|r| r.error_for_status()).context("downloading the update")?;
     let total = if release.size > 0 { release.size } else { response.content_length().unwrap_or(0) };
-    use std::os::windows::fs::OpenOptionsExt;
-    let mut file = File::options().write(true).create_new(true).share_mode(0).open(to).with_context(|| format!("creating {}", to.display()))?;
+    let mut options = File::options();
+    options.write(true).create_new(true);
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, 0);
+    let mut file = options.open(to).with_context(|| format!("creating {}", to.display()))?;
     let mut hash = Sha256::new()?;
     let mut buf = vec![0u8; 64 * 1024];
     let mut done = 0u64;
@@ -323,12 +327,31 @@ pub fn clean_downloads() {
     let _ = fs::remove_dir(dir);
 }
 
+#[cfg(not(windows))]
+struct Sha256(sha2::Sha256);
+
+#[cfg(not(windows))]
+impl Sha256 {
+    fn new() -> Result<Self> {
+        Ok(Self(sha2::Digest::new()))
+    }
+    fn update(&mut self, data: &[u8]) -> Result<()> {
+        sha2::Digest::update(&mut self.0, data);
+        Ok(())
+    }
+    fn finish(self) -> Result<String> {
+        Ok(sha2::Digest::finalize(self.0).iter().map(|b| format!("{b:02x}")).collect())
+    }
+}
+
 /// SHA-256 through Windows' CNG, fed as the download comes in.
+#[cfg(windows)]
 struct Sha256 {
     alg: windows_sys::Win32::Security::Cryptography::BCRYPT_ALG_HANDLE,
     hash: windows_sys::Win32::Security::Cryptography::BCRYPT_HASH_HANDLE,
 }
 
+#[cfg(windows)]
 impl Sha256 {
     fn new() -> Result<Self> {
         use windows_sys::Win32::Security::Cryptography::{BCryptCloseAlgorithmProvider, BCryptCreateHash, BCryptOpenAlgorithmProvider, BCRYPT_SHA256_ALGORITHM};
@@ -371,6 +394,7 @@ impl Sha256 {
     }
 }
 
+#[cfg(windows)]
 impl Drop for Sha256 {
     fn drop(&mut self) {
         use windows_sys::Win32::Security::Cryptography::{BCryptCloseAlgorithmProvider, BCryptDestroyHash};
@@ -393,6 +417,12 @@ pub fn is_installed() -> bool {
     })
 }
 
+#[cfg(not(windows))]
+fn registered_dir() -> Option<PathBuf> {
+    None
+}
+
+#[cfg(windows)]
 fn registered_dir() -> Option<PathBuf> {
     use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
     let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<_>>();
@@ -419,13 +449,16 @@ pub struct Staged {
 }
 
 pub fn stage(path: PathBuf, release: &Release) -> Result<Staged> {
-    use std::os::windows::fs::OpenOptionsExt;
     if !official_asset(release) || !newer(&release.version, env!("CARGO_PKG_VERSION")) {
         bail!("Not a new official NabyTune setup");
     }
     let expected = required_digest(release)?;
     let path = path.canonicalize()?;
-    let mut file = File::options().read(true).share_mode(1).open(&path)?;
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, 1);
+    let mut file = options.open(&path)?;
     if file.metadata()?.len() != release.size {
         bail!("Setup size changed");
     }
@@ -442,6 +475,13 @@ pub fn stage(path: PathBuf, release: &Release) -> Result<Staged> {
     Ok(Staged { path, _verified: file, version: release.version.clone() })
 }
 
+/// The setup is a Windows program; is_installed() is never true elsewhere.
+#[cfg(not(windows))]
+pub fn install(setup: &Staged, _relaunch: bool) -> Result<()> {
+    bail!("{} can't be installed here", setup.path.display())
+}
+
+#[cfg(windows)]
 pub fn install(setup: &Staged, relaunch: bool) -> Result<()> {
     if !is_installed() || std::env::current_exe()?.canonicalize()?.parent() != registered_dir().as_deref() {
         bail!("NabyTune install location changed");
@@ -604,8 +644,12 @@ mod tests {
         fs::write(&path, data).unwrap();
         let staged = stage(path.clone(), &release).unwrap();
         assert_eq!(&staged.version, "999.0.0");
-        assert!(File::options().write(true).open(&path).is_err());
-        assert!(fs::remove_file(&path).is_err());
+        // The lock is Windows' own: elsewhere nothing is ever installed from here.
+        #[cfg(windows)]
+        {
+            assert!(File::options().write(true).open(&path).is_err());
+            assert!(fs::remove_file(&path).is_err());
+        }
         drop(staged);
         fs::write(&path, b"MZ-fake").unwrap();
         assert!(stage(path.clone(), &release).is_err());

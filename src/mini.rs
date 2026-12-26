@@ -185,11 +185,13 @@ impl NabyTune {
                         appears_transparent: true,
                         ..Default::default()
                     }),
-                    kind: WindowKind::PopUp,
+                    // Linux: a child of the main window, which tiling desktops let float.
+                    kind: if cfg!(windows) { WindowKind::PopUp } else { WindowKind::Floating },
                     is_resizable: false,
                     is_movable: false,
                     is_minimizable: false,
                     window_background: WindowBackgroundAppearance::MicaBackdrop,
+                    window_decorations: Some(crate::window_frame::decorations()),
                     ..Default::default()
                 },
                 |window, cx| {
@@ -226,7 +228,12 @@ impl NabyTune {
         let at = window.bounds().origin;
         settings::set("mini_at", &format!("{},{}", f32::from(at.x).round(), f32::from(at.y).round()));
         self.mini = None;
+        #[cfg(windows)]
         crate::integrations::show_window(self.hwnd);
+        #[cfg(not(windows))]
+        if crate::main_window::hidden() {
+            crate::main_window::show(None, cx);
+        }
         cx.notify();
     }
 }
@@ -336,7 +343,7 @@ impl Render for MiniPlayer {
         let time = || {
             div()
                 .text_color(secondary)
-                .font_family("Consolas")
+                .font_family(crate::fonts::family("Consolas"))
                 .text_size(px(11.))
                 .child(format!("{} / {}", crate::chrome::clock(elapsed), crate::chrome::clock(app.length)))
         };
@@ -363,7 +370,7 @@ impl Render for MiniPlayer {
             Preset::Type => (63., 11., 53., 208., 103.),
             Preset::Frame => (166., 14., 59., 161., 101.),
         };
-        let title_font = if paper { "Georgia" } else { display_font() };
+        let title_font = if paper { crate::fonts::family("Georgia") } else { display_font() };
         let title_size = if wide {
             22.
         } else if paper {
@@ -412,7 +419,11 @@ impl Render for MiniPlayer {
                 .flex_col()
                 .child(
                     div()
-                        .font_family(if typographic { "Georgia" } else { text_font() })
+                        .font_family(if typographic {
+                            crate::fonts::family("Georgia")
+                        } else {
+                            text_font()
+                        })
                         .font_weight(if typographic { FontWeight::NORMAL } else { FontWeight::SEMIBOLD })
                         .text_color(if typographic || frame { accent } else { rgb(color.ink) })
                         .text_size(px(lyric_size))

@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=NabyTune
+GenericName=Music Player
+GenericName[ru]=Музыкальный плеер
+Comment=YouTube Music and local files
+Comment[ru]=YouTube Music и свои файлы
+Exec=nabytune
+Icon=nabytune
+Categories=AudioVideo;Audio;Player;
+StartupWMClass=nabytune
+Terminal=false

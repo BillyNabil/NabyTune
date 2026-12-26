@@ -204,8 +204,8 @@ impl Preset {
         let (radius, font, weight) = match self {
             Self::Subtitle => (8., display_font(), FontWeight::SEMIBOLD),
             Self::Sleeve => (9., text_font(), FontWeight::SEMIBOLD),
-            Self::Paper => (3., "Georgia", FontWeight::NORMAL),
-            Self::Book => (4., "Georgia", FontWeight::NORMAL),
+            Self::Paper => (3., crate::fonts::family("Georgia"), FontWeight::NORMAL),
+            Self::Book => (4., crate::fonts::family("Georgia"), FontWeight::NORMAL),
         };
         // Unplated text needs the light treatment, even with the paper preset.
         let light = self == Self::Paper && backdrop == Backdrop::Glass;
@@ -356,6 +356,7 @@ impl NabyTune {
                     is_minimizable: false,
                     focus: false,
                     window_background: WindowBackgroundAppearance::Transparent,
+                    window_decorations: Some(crate::window_frame::decorations()),
                     ..Default::default()
                 },
                 |window, cx| {
@@ -478,6 +479,7 @@ impl NabyTune {
 /// Windows' own "accent" behind a window: off, so the window is only what's drawn in it.
 /// (GPUI's see-through windows ask for a "transparent gradient", which Windows 11 paints as a
 /// dim box over the whole window.)
+#[cfg(windows)]
 fn clear_accent(hwnd: isize) {
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
     #[repr(C)]
@@ -619,9 +621,15 @@ impl DesktopLyrics {
         Hover { over, on_unlock }
     }
 
+    #[cfg(not(windows))]
+    fn apply(&mut self, locked: bool, unlock_takes_clicks: bool) {
+        self.applied = Some((locked, locked && unlock_takes_clicks));
+    }
+
     /// Sets the window up: no frame, nothing behind the words but what's drawn, and whether
     /// clicks go through it (locked: layered and transparent to the mouse, as far as Windows
     /// is concerned; but for the Unlock button, while the mouse is on it).
+    #[cfg(windows)]
     fn apply(&mut self, locked: bool, unlock_takes_clicks: bool) {
         let want = (locked, locked && unlock_takes_clicks);
         if self.applied == Some(want) || self.hwnd == 0 {
@@ -1090,7 +1098,7 @@ impl DesktopLyrics {
                 )
                 .child(
                     div()
-                        .font_family("Consolas")
+                        .font_family(crate::fonts::family("Consolas"))
                         .text_size(px(13.))
                         .text_color(rgb(inks.light))
                         .child(format!("{:.0}", text_size())),

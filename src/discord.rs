@@ -454,7 +454,7 @@ impl Conn {
     /// The first Discord that completes the handshake.
     fn connect(client_id: &str) -> Option<Conn> {
         for path in pipe_candidates() {
-            let Ok(pipe) = std::fs::OpenOptions::new().read(true).write(true).open(&path) else { continue };
+            let Ok(pipe) = sys::open(&path) else { continue };
             let mut conn = Conn { pipe, label: path };
             match conn.handshake(client_id) {
                 Ok(()) => return Some(conn),
@@ -584,7 +584,12 @@ fn pipe_candidates() -> Vec<String> {
 
 #[cfg(not(windows))]
 fn pipe_candidates() -> Vec<String> {
-    Vec::new()
+    let base = ["XDG_RUNTIME_DIR", "TMPDIR"].iter().find_map(|v| std::env::var(v).ok().filter(|d| !d.is_empty())).unwrap_or_else(|| "/tmp".into());
+    // Discord's own, then where Flatpak and Snap put it (Vesktop has a Flatpak of its own).
+    ["", "app/com.discordapp.Discord/", "app/dev.vencord.Vesktop/", "snap.discord/"]
+        .iter()
+        .flat_map(|place| (0..10).map(|i| format!("{base}/{place}discord-ipc-{i}")).collect::<Vec<_>>())
+        .collect()
 }
 
 #[cfg(windows)]
@@ -604,6 +609,10 @@ mod sys {
             total_available: *mut u32,
             bytes_left_this_message: *mut u32,
         ) -> i32;
+    }
+
+    pub fn open(path: &str) -> io::Result<File> {
+        std::fs::OpenOptions::new().read(true).write(true).open(path)
     }
 
     /// Bytes waiting in the pipe. Fails (ERROR_BROKEN_PIPE) once Discord has gone.
@@ -632,9 +641,29 @@ mod sys {
 mod sys {
     use std::fs::File;
     use std::io;
+    use std::os::fd::{AsRawFd, OwnedFd};
+    use std::os::unix::net::UnixStream;
 
-    pub fn available(_pipe: &File) -> io::Result<usize> {
-        Err(io::Error::new(io::ErrorKind::Unsupported, "Discord IPC is Windows-only here"))
+    /// Discord's socket, as a File: reads and writes are the same calls.
+    pub fn open(path: &str) -> io::Result<File> {
+        Ok(File::from(OwnedFd::from(UnixStream::connect(path)?)))
+    }
+
+    /// Bytes waiting. Fails once Discord has gone.
+    pub fn available(pipe: &File) -> io::Result<usize> {
+        let mut waiting: libc::c_int = 0;
+        let mut state = libc::pollfd { fd: pipe.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        // SAFETY: a valid descriptor owned by `pipe`, and pointers to locals.
+        unsafe {
+            if libc::ioctl(pipe.as_raw_fd(), libc::FIONREAD, &mut waiting) != 0 || libc::poll(&mut state, 1, 0) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        // Readable with nothing to read is the end of the stream.
+        if waiting == 0 && state.revents != 0 {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        Ok(waiting as usize)
     }
 }
 

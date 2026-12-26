@@ -211,6 +211,11 @@ If you use the portable version, quit NabyTune and extract the new ZIP to update
   your own server in Settings). Review the Blend preview before sharing. You can choose whether to
   include likes or your first name in Privacy. Blend excludes hidden songs, hidden artists and local files.
 
+### On Linux
+
+NabyTune also builds and runs on Linux (Wayland and X11): see [docs/linux.md](docs/linux.md) for
+what's there, what isn't yet, and how to build the AppImage.
+
 ### Build it yourself
 
 Use stable Rust with the MSVC toolchain and the Windows SDK. The Cargo package is named `nabytune`.

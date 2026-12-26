@@ -19,10 +19,13 @@ mod decoder;
 mod delivery;
 mod readahead;
 mod desktop_lyrics;
+#[cfg_attr(not(windows), path = "floating_window_linux.rs")]
 mod floating_window;
 mod fluid;
 mod eq;
 use nabytune::i18n;
+#[cfg(not(windows))]
+mod instance;
 mod integrations;
 mod listen_along;
 mod library;
@@ -31,7 +34,12 @@ mod local;
 mod local_files;
 mod lyrics;
 mod lyrics_sources;
+mod main_window;
 mod media;
+#[cfg(not(windows))]
+mod blur;
+#[cfg(not(windows))]
+mod mica;
 mod mini;
 mod discord;
 mod onboarding;
@@ -59,11 +67,14 @@ mod settings_page;
 mod together;
 mod share;
 mod shelf;
+#[cfg(windows)]
 mod smooth_move;
+mod window_frame;
 mod snapshot;
 mod stats;
 mod stats_page;
 mod track_menu;
+#[cfg_attr(not(windows), path = "tray_linux.rs")]
 mod tray;
 mod updater;
 mod updates;
@@ -79,14 +90,15 @@ use std::time::{Duration, Instant};
 
 use appearance::{accent, accent_wash, on_accent, Material};
 use gpui::{
-    actions, deferred, div, img, prelude::*, px, relative, rgb, rgba, size, AnyElement, App, Bounds, Context, Entity, FocusHandle,
-    Focusable, FontWeight, KeyBinding, ObjectFit, Pixels, RenderImage, SharedString, StyledImage, Subscription, TitlebarOptions,
-    Window, WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowOptions,
+    actions, deferred, div, img, prelude::*, px, relative, rgb, rgba, AnyElement, App, Context, Entity, FocusHandle,
+    Focusable, FontWeight, KeyBinding, ObjectFit, Pixels, RenderImage, SharedString, StyledImage, Subscription, Window,
+    WindowControlArea,
 };
 use gpui_ce_motion::{Easing, GestureState, GestureTargets, Motion, MotionState, Spring, Target, Transition};
 use i18n::{songs, t, tf};
 use image::RgbaImage;
 use chrome::{action, artwork, brand_mark, clock_seconds, icon, short_error, volume_glyph};
+use window_frame::FrameArea;
 use search_box::{Dismissed, SearchBox, Submitted};
 
 // ---- NabyTune's desktop tokens (web/app/src/styles/desktop.css, dark) ---------------------
@@ -104,6 +116,9 @@ const DOCK: u32 = 0x2c2c_2c99;
 const GLASS: u32 = 0x2828_28cc;
 const SECONDARY: u32 = 0xffff_ffbe;
 const TERTIARY: u32 = 0xffff_ff99;
+/// Acrylic's dark tint, over the compositor's blur.
+#[cfg(not(windows))]
+const ACRYLIC_TINT: u32 = 0x2020_20b3;
 /// The window's ground with the Solid material: Windows 11's dark app background.
 const SOLID: u32 = 0x202020;
 const PANEL: f32 = 340.0;
@@ -113,6 +128,7 @@ const VOLUME: f32 = 92.0;
 actions!(
     nabytune,
     [
+        CloseWindow,
         FocusSearch,
         RefreshHome,
         NextControl,
@@ -822,6 +838,10 @@ struct NabyTune {
     root: FocusHandle,
     search: Entity<SearchBox>,
     _search: Vec<Subscription>,
+    /// Those that belong to the window it shows in.
+    _window: Vec<Subscription>,
+    /// What the tray menu was last told.
+    tray_playing: bool,
 
     /// Windows' media controls and keys.
     media: Option<media::Media>,
@@ -941,6 +961,9 @@ struct NabyTune {
     ratings_sending: bool,
     /// Sync now's progress: likes sent, of how many.
     like_progress: Option<(usize, usize)>,
+    /// The saved session is behind a keyring that hasn't opened.
+    #[cfg(not(windows))]
+    account_locked: bool,
     /// The account's likes were read this session (so what's left unsynced is known).
     likes_read: bool,
 
@@ -1142,24 +1165,6 @@ impl NabyTune {
                 }
             }),
             cx.subscribe(&search, |this, _, Submitted(query), cx| this.run_search(query.clone(), cx)),
-            cx.subscribe_in(&search, window, |app, _, hit: &search_box::Suggestion, window, cx| {
-                app.root.focus(window, cx);
-                app.accept_suggestion(hit.clone(), cx);
-            }),
-            cx.subscribe_in(&lyric_tools.title, window, |app, _, _: &Submitted, window, cx| {
-                app.lyric_tools.artist.focus_handle(cx).focus(window, cx)
-            }),
-            cx.subscribe_in(&lyric_tools.artist, window, |app, _, _: &Submitted, window, cx| {
-                app.submit_lyric_search(false, window, cx)
-            }),
-            cx.subscribe_in(&lyric_tools.title, window, |app, _, _: &Dismissed, window, cx| {
-                app.dismiss_lyric_sheet(window, cx)
-            }),
-            cx.subscribe_in(&lyric_tools.artist, window, |app, _, _: &Dismissed, window, cx| {
-                app.dismiss_lyric_sheet(window, cx)
-            }),
-            // Escape in an empty box hands the keyboard back to the app (Ctrl+P and the rest).
-            cx.subscribe_in(&search, window, |this, _, _: &Dismissed, window, cx| this.root.focus(window, cx)),
             // The playlist name field: Enter renames, Escape gives up.
             cx.subscribe(&name_field, |this, _, Submitted(name), cx| {
                 if let Some(p) = this.open_playlist.and_then(|i| this.library.playlists.get_mut(i)) {
@@ -1186,11 +1191,6 @@ impl NabyTune {
                 this.discard_blend_preview();
                 settings::set("listen_relay", &url);
                 this.note(if url.is_empty() { t("Listen along goes through ntfy.sh again").to_string() } else { tf("Listen along goes through {} from the next session", &[&url]) }, cx);
-            }),
-            cx.subscribe_in(&name_field, window, |this, _, _: &Dismissed, window, cx| {
-                this.renaming = false;
-                this.root.focus(window, cx);
-                cx.notify();
             }),
         ];
 
@@ -1263,12 +1263,18 @@ impl NabyTune {
         }
         let root = cx.focus_handle();
         root.focus(window, cx);
+        #[cfg(windows)]
         let session = account::load();
+        // Behind the keyring, it comes once that opens (`unlock_account`).
+        #[cfg(not(windows))]
+        let session: Option<profile::Profile> = None;
         let scope = session.as_ref().map_or("", |p| p.key.as_str());
         let mut app = Self {
             root,
             search,
             _search: subscription,
+            _window: Vec::new(),
+            tray_playing: false,
             media: None,
             tab: Tab::Home,
             home: Listing::new(seeds),
@@ -1392,7 +1398,9 @@ impl NabyTune {
             desk_lyrics: None,
             desk_locked: settings::get("desk_lyrics_locked").is_some_and(|v| v == "1"),
             hwnd: 0,
-            close_to_tray: settings::get("close_to_tray").is_some_and(|v| v == "1"),
+            #[cfg(not(windows))]
+            account_locked: false,
+            close_to_tray: settings::get("close_to_tray").map_or(cfg!(not(windows)), |v| v == "1"),
             session_saved: Instant::now(),
             eq_on: settings::get("eq").is_some_and(|v| v == "1"),
             eq_gains: settings::get("eq_gains").and_then(|v| eq::parse(&v)).unwrap_or([0.0; 5]),
@@ -1465,7 +1473,9 @@ impl NabyTune {
             Some(v) => v == "1",
             None => settings::get("accent").is_some_and(|k| k == "cover"),
         });
+        app._window = app.window_subscriptions(window, cx);
         app.material.apply(window);
+        #[cfg(windows)]
         smooth_move::smooth_moves(window);
         // Listen again: what was played lately, once there is some.
         if !app.library.history.is_empty() {
@@ -1476,19 +1486,69 @@ impl NabyTune {
             app.home = Listing::new(recent);
         }
         app.refresh_lyrics_cache(false, cx);
-        app.connect_addons(cx);
+        if !app.proxy.loading() { app.connect_addons(cx); }
         // A session kept from last time: Home, library and requests as that account.
         if let Some(cookie) = session {
             app.youtube.set_account(Some(cookie));
             app.load_account(cx);
         }
         // A Blend started last time, still waiting for the friend's answer.
-        app.resume_blend();
-        app.load_feed(cx);
+        if !app.proxy.loading() {
+            app.resume_blend();
+            app.load_feed(cx);
+        }
         app.media = media::Media::new(window);
         app.set_up_window(window, cx);
         app.restore_session(cx);
+        app.update_tray();
+        #[cfg(target_os = "linux")]
+        if app.proxy.loading() {
+            app.restore_proxy(cx);
+        } else {
+            app.unlock_account(cx);
+        }
         app
+    }
+
+    /// What listens to the page's fields and needs their window. Asked again for each window.
+    fn window_subscriptions(&self, window: &mut Window, cx: &mut Context<Self>) -> Vec<Subscription> {
+        let (search, lyric_tools, name_field) = (self.search.clone(), &self.lyric_tools, self.name_field.clone());
+        vec![
+            cx.subscribe_in(&search, window, |app, _, hit: &search_box::Suggestion, window, cx| {
+                app.root.focus(window, cx);
+                app.accept_suggestion(hit.clone(), cx);
+            }),
+            cx.subscribe_in(&lyric_tools.title, window, |app, _, _: &Submitted, window, cx| {
+                app.lyric_tools.artist.focus_handle(cx).focus(window, cx)
+            }),
+            cx.subscribe_in(&lyric_tools.artist, window, |app, _, _: &Submitted, window, cx| {
+                app.submit_lyric_search(false, window, cx)
+            }),
+            cx.subscribe_in(&lyric_tools.title, window, |app, _, _: &Dismissed, window, cx| {
+                app.dismiss_lyric_sheet(window, cx)
+            }),
+            cx.subscribe_in(&lyric_tools.artist, window, |app, _, _: &Dismissed, window, cx| {
+                app.dismiss_lyric_sheet(window, cx)
+            }),
+            // Escape in an empty box hands the keyboard back to the app (Ctrl+P and the rest).
+            cx.subscribe_in(&search, window, |this, _, _: &Dismissed, window, cx| this.root.focus(window, cx)),
+            cx.subscribe_in(&name_field, window, |this, _, _: &Dismissed, window, cx| {
+                this.renaming = false;
+                this.root.focus(window, cx);
+                cx.notify();
+            }),
+        ]
+    }
+
+    /// Takes a new window, after the last one was closed to the tray (main_window.rs).
+    #[cfg(not(windows))]
+    pub(crate) fn attach(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self._window = self.window_subscriptions(window, cx);
+        self.search.update(cx, |search, cx| search.watch_blur(window, cx));
+        self.root.focus(window, cx);
+        self.material.apply(window);
+        self.watch_close(window, cx);
+        cx.notify();
     }
 }
 
@@ -1539,6 +1599,18 @@ impl Render for NabyTune {
         // Solid: no see-through material, so the window paints its own dark ground.
         if self.material == Material::Solid || self.high_contrast {
             backdrop = backdrop.bg(rgb(SOLID));
+        }
+        #[cfg(not(windows))]
+        if !self.high_contrast {
+            backdrop = match self.material {
+                // Until the wallpaper is read (or where there is none), its plain ground.
+                Material::Mica | Material::MicaAlt => {
+                    backdrop.bg(rgb(SOLID)).children(mica::image(self.material == Material::MicaAlt).map(layer))
+                }
+                // The compositor blurs; the tint keeps white text readable over anything.
+                Material::Acrylic => backdrop.bg(rgba(ACRYLIC_TINT)),
+                Material::Solid => backdrop,
+            };
         }
         if !covered && self.show_ambient && !self.high_contrast {
             // Over a see-through material the glow is a tint, not a wall: drawn opaque it
@@ -1742,6 +1814,11 @@ impl Render for NabyTune {
                 d.children(self.current_note().map(|note| div().absolute().bottom_4().left_4().max_w(px(460.0))
                     .bg(rgb(0x25252b)).rounded_lg().py_2().px_4().text_size(px(14.0)).child(note)))
             })
+            .map(|d| {
+                #[cfg(not(windows))]
+                let d = d.children(window_frame::resize_edges(window));
+                d
+            })
     }
 }
 
@@ -1791,7 +1868,26 @@ fn log_error(what: &str) {
     }
 }
 
+#[cfg(not(windows))]
+fn show_fatal(what: &str) {
+    let log = error_log().map_or_else(String::new, |p| p.display().to_string());
+    eprintln!("NabyTune encountered an unexpected error.\n\n{what}\n\nDetails are in {log}");
+    let _ = std::process::Command::new("notify-send").args(["-u", "critical", "-a", "NabyTune", "NabyTune stopped", &format!("Details are in {log}")]).status();
+}
+
+/// Where Windows would keep NabyTune's files, for the code that asks: the listener's own data
+/// under XDG_DATA_HOME, and what can be made again (lyrics, indexes, logs) under XDG_CACHE_HOME.
+#[cfg(not(windows))]
+fn set_folders() {
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else { return };
+    for (theirs, ours, or) in [("APPDATA", "XDG_DATA_HOME", ".local/share"), ("LOCALAPPDATA", "XDG_CACHE_HOME", ".cache")] {
+        let dir = std::env::var_os(ours).map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| home.join(or));
+        std::env::set_var(theirs, dir);
+    }
+}
+
 /// Startup errors and fatal main-thread errors can both reach this dialog.
+#[cfg(windows)]
 fn show_fatal(what: &str) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
     let text: Vec<u16> =
@@ -1803,6 +1899,14 @@ fn show_fatal(what: &str) {
 }
 
 fn main() {
+    // Before anything else runs: changing the environment is only safe with one thread.
+    #[cfg(not(windows))]
+    {
+        set_folders();
+        if instance::already_running() {
+            return;
+        }
+    }
     // A panic anywhere is written down; on the main thread (which ends the app) it's shown too,
     // rather than the window just vanishing.
     let default_hook = std::panic::take_hook();
@@ -1826,6 +1930,7 @@ fn main() {
 fn run() -> anyhow::Result<()> {
     // Full speed even minimised or behind a heavy app: a throttled player crackles.
     prefetch::keep_full_speed();
+    #[cfg(windows)]
     // Installed: the same app id as the Start Menu shortcut, so the taskbar groups them and
     // Windows' media flyout names NabyTune. (Run from elsewhere, no shortcut names the id.)
     let installed = std::env::current_exe().ok().is_some_and(|exe| exe.to_string_lossy().to_lowercase().contains("\\programs\\nabytune\\"));
@@ -1839,6 +1944,10 @@ fn run() -> anyhow::Result<()> {
     let seeds = load_seeds();
 
     gpui_platform::application().run(move |cx: &mut App| {
+        #[cfg(not(windows))]
+        if let Err(e) = cx.text_system().add_fonts(fonts::bundled()) {
+            log_error(&format!("fonts: {e:#}"));
+        }
         fonts::initialize(&cx.text_system().all_font_names());
         search_box::bind_keys(cx);
         cx.bind_keys([
@@ -1869,26 +1978,29 @@ fn run() -> anyhow::Result<()> {
             KeyBinding::new("alt-left", GoBack, None),
         ]);
         // The last window closed (the main one, or the mini player with the main one hidden).
+        #[cfg(not(windows))]
+        {
+            // GPUI would leave with the last window; window_frame::quit waits a moment.
+            cx.set_quit_mode(gpui::QuitMode::Explicit);
+            window_frame::end_on_signals();
+        }
         cx.on_window_closed(|cx, _| {
-            if cx.windows().is_empty() {
+            if cx.windows().is_empty() && !main_window::hidden() {
                 settings::flush(true);
                 writer::disk().flush();
-                cx.quit();
+                window_frame::quit(cx);
             }
         })
         .detach();
-        let bounds = Bounds::centered(None, size(px(1280.0), px(820.0)), cx);
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(960.0), px(620.0))),
-                titlebar: Some(TitlebarOptions { title: Some("NabyTune".into()), appears_transparent: true, ..Default::default() }),
-                window_background: WindowBackgroundAppearance::MicaBackdrop,
-                ..Default::default()
-            },
+        let options = main_window::options(cx);
+        let window = cx.open_window(
+            options,
             |window, cx| cx.new(|cx| NabyTune::new(seeds, window, cx)),
         )
         .expect("open NabyTune window");
+        if let Ok(app) = window.entity(cx) {
+            main_window::opened(app, window.into());
+        }
         cx.activate(true);
     });
     Ok(())
