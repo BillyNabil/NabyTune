@@ -1,0 +1,48 @@
+name: Android checks
+
+on:
+  pull_request:
+    paths:
+      - "nabytune_flutter/**"
+      - ".github/workflows/android.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      CI: "true"
+      FLUTTER_SUPPRESS_ANALYTICS: "true"
+      DART_SUPPRESS_ANALYTICS: "true"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Check out Flutter 3.50.4
+        uses: actions/checkout@v4
+        with:
+          repository: flutter/flutter
+          ref: refs/tags/3.50.4
+          path: flutter-sdk
+          persist-credentials: false
+      - name: Add Flutter tools
+        run: |
+          test "$(git -C flutter-sdk rev-parse HEAD)" = fd84ba6db81a704a5cc59ea539c3ecc244c930b3
+          echo "$GITHUB_WORKSPACE/flutter-sdk/bin" >> "$GITHUB_PATH"
+      - name: Test the Flutter client
+        working-directory: nabytune_flutter
+        run: |
+          flutter pub get --enforce-lockfile
+          flutter analyze --no-fatal-infos --no-pub
+          flutter test --no-pub
+      - name: Build a debug APK without distributing it
+        working-directory: nabytune_flutter
+        run: flutter build apk --debug --target-platform android-arm64 --no-pub
