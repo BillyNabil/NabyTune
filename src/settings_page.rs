@@ -616,12 +616,6 @@ impl NabyTune {
                 rows.push(row("Liked songs", hint, control));
             }
         }
-        #[cfg(not(windows))]
-        rows.push(row(
-            "Keep the sign-in out of the keyring",
-            t("It is encrypted with a key from the system keyring, if there is one. With this on, it's an unencrypted file only your user can read, and the keyring is never asked"),
-            switch("secrets-in-files", self.secrets_in_files).on_click(cx.listener(|this, _, _, cx| this.keep_secrets_in_files(!this.secrets_in_files, cx))),
-        ));
         section("Account", rows)
     }
 

@@ -958,9 +958,6 @@ struct NabyTune {
     /// The saved session is behind a keyring that hasn't opened.
     #[cfg(not(windows))]
     account_locked: bool,
-    /// Saved secrets stay out of the system keyring.
-    #[cfg(not(windows))]
-    secrets_in_files: bool,
     /// The account's likes were read this session (so what's left unsynced is known).
     likes_read: bool,
 
@@ -1264,7 +1261,7 @@ impl NabyTune {
         let session = account::load();
         // Behind the keyring, it comes once that opens (`unlock_account`).
         #[cfg(not(windows))]
-        let session = if account::locked() { None } else { account::load() };
+        let session: Option<profile::Profile> = None;
         let scope = session.as_ref().map_or("", |p| p.key.as_str());
         let mut app = Self {
             root,
@@ -1397,8 +1394,6 @@ impl NabyTune {
             hwnd: 0,
             #[cfg(not(windows))]
             account_locked: false,
-            #[cfg(not(windows))]
-            secrets_in_files: settings::get("secrets_in_files").is_some_and(|v| v == "1"),
             close_to_tray: settings::get("close_to_tray").map_or(cfg!(not(windows)), |v| v == "1"),
             session_saved: Instant::now(),
             eq_on: settings::get("eq").is_some_and(|v| v == "1"),
@@ -1485,21 +1480,27 @@ impl NabyTune {
             app.home = Listing::new(recent);
         }
         app.refresh_lyrics_cache(false, cx);
-        app.connect_addons(cx);
+        if !app.proxy.loading() { app.connect_addons(cx); }
         // A session kept from last time: Home, library and requests as that account.
         if let Some(cookie) = session {
             app.youtube.set_account(Some(cookie));
             app.load_account(cx);
         }
         // A Blend started last time, still waiting for the friend's answer.
-        app.resume_blend();
-        app.load_feed(cx);
+        if !app.proxy.loading() {
+            app.resume_blend();
+            app.load_feed(cx);
+        }
         app.media = media::Media::new(window);
         app.set_up_window(window, cx);
         app.restore_session(cx);
         app.update_tray();
-        #[cfg(not(windows))]
-        app.unlock_account(cx);
+        #[cfg(target_os = "linux")]
+        if app.proxy.loading() {
+            app.restore_proxy(cx);
+        } else {
+            app.unlock_account(cx);
+        }
         app
     }
 
@@ -1879,20 +1880,6 @@ fn set_folders() {
     }
 }
 
-/// `--import-cookie`: signs in with a `Cookie` header read from standard input, for systems
-/// without WebKitGTK. Never as an argument: those show in the process list.
-#[cfg(not(windows))]
-fn import_cookie() -> anyhow::Result<()> {
-    let mut line = String::new();
-    std::io::stdin().read_line(&mut line)?;
-    let line = line.trim();
-    let cookie = line.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case("cookie")).map_or(line, |(_, v)| v.trim());
-    anyhow::ensure!(account::authorization(cookie, 0).is_some(), "that is not a signed-in music.youtube.com Cookie header (no SAPISID in it)");
-    account::save(cookie)?;
-    println!("Signed in. Start NabyTune.");
-    Ok(())
-}
-
 /// Startup errors and fatal main-thread errors can both reach this dialog.
 #[cfg(windows)]
 fn show_fatal(what: &str) {
@@ -1910,14 +1897,6 @@ fn main() {
     #[cfg(not(windows))]
     {
         set_folders();
-        nabytune::secrets::keep_in_files(settings::get("secrets_in_files").is_some_and(|v| v == "1"));
-        if std::env::args().nth(1).as_deref() == Some("--import-cookie") {
-            if let Err(e) = import_cookie() {
-                eprintln!("{e:#}");
-                std::process::exit(1);
-            }
-            return;
-        }
         if instance::already_running() {
             return;
         }

@@ -79,6 +79,7 @@ pub fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()>
     #[cfg(unix)]
     {
         let _ = std::fs::remove_file(&tmp);
+        options.create_new(true);
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     }
     let mut file = options.open(&tmp)?;

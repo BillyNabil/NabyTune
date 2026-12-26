@@ -6,20 +6,13 @@ Build the AppImage with `package-linux.sh`, or run `cargo run --release`
 **Files.** Settings, library, listening history and the session: `$XDG_DATA_HOME/NabyTune`
 (`~/.local/share/NabyTune`). Caches and `errors.log`: `$XDG_CACHE_HOME/NabyTune`.
 
-**Signing in** uses the system's WebKitGTK 4.1. Without it, pass a signed-in `Cookie` header of
-music.youtube.com on standard input: `NabyTune.AppImage --import-cookie`.
-
-**Where the sign-in is kept.** In `account.bin`, readable by you only and encrypted (AES-256-GCM)
-with a key NabyTune keeps in the system keyring, whichever answers for the Secret Service: GNOME
-Keyring, KWallet, KeePassXC, pass. The proxy's password (`proxy.bin`) is kept the same way.
-
-- *The system has no keyring:* the files are not encrypted, and only their permissions (0600) guard
-  them. Anything running as you, or reading your disk or its backups, can use the session.
-- *There is one, but it's locked or fails:* NabyTune says so and stays signed out until it opens;
-  **Try again** is in Settings > Account. It never falls back to an unencrypted file by itself, and
-  a proxy whose settings can't be read blocks the network rather than being skipped.
-- *You'd rather it didn't ask* (a keyring behind a password or a smart card):
-  **Keep the sign-in out of the keyring** in Settings > Account chooses the unencrypted file.
+**Signing in** uses WebKitGTK 4.1 and requires explicit confirmation of your channel.
+To save your sign-in or SOCKS5 settings, install and unlock a Secret Service provider
+such as GNOME Keyring or KWallet. NabyTune encrypts account.bin and proxy.bin with
+a key stored there. If Secret Service is missing or unavailable, saving fails and
+existing files stay unchanged. Guest playback works without a keyring when no proxy
+is configured. If saved proxy settings cannot be opened, network requests stay blocked.
+Unlock the keyring and try again. Local playback remains available.
 
 **Window materials.** Mica and Mica Alt are worked out from the wallpaper (Noctalia, swaybg, swww,
 hyprpaper, KDE, GNOME; `mica_wallpaper=/path` in `gpui-proto.ini` picks another). Acrylic is the

@@ -238,21 +238,25 @@ impl NabyTune {
         cx.spawn(async move |this, cx| {
             let worker_cancel = cancel.clone();
             let result = cx.background_executor().spawn(async move { account::sign_in(&worker_cancel, i18n::language()) }).await;
-            let cancelled = cancel.load(std::sync::atomic::Ordering::Relaxed);
-            // Not on the thread that draws: a system keyring may ask for its password first.
-            let result = match result {
-                Ok(Some(cookie)) if !cancelled => cx.background_executor().spawn(async move { account::save(&cookie).map(|()| Some(cookie)) }).await,
-                other => other,
+            let prepared = match result {
+                Ok(Some(cookie)) if !cancel.load(std::sync::atomic::Ordering::Acquire) => {
+                    cx.background_executor().spawn(async move { account::PreparedSession::prepare(&cookie).map(Some) }).await
+                }
+                Ok(_) => Ok(None),
+                Err(e) => Err(e),
             };
             let _ = this.update(cx, |app, cx| {
                 app.sign_in_cancel = None;
-                if cancelled {
+                if cancel.load(std::sync::atomic::Ordering::Acquire) {
                     cx.notify();
                     return;
                 }
-                match result {
-                    Ok(Some(cookie)) => {
-                        let Some(profile) = profile::Profile::parse(&cookie) else { return };
+                // This update is synchronous with Cancel and Sign out.
+                match prepared.and_then(|session| match session {
+                    Some(session) => session.commit(&cancel),
+                    None => Ok(None),
+                }) {
+                    Ok(Some(profile)) => {
                         #[cfg(not(windows))]
                         {
                             app.account_locked = false;
@@ -304,31 +308,9 @@ impl NabyTune {
         .detach();
     }
 
-    /// Moves saved secrets into plain files, or back behind the keyring.
-    #[cfg(not(windows))]
-    pub(crate) fn keep_secrets_in_files(&mut self, on: bool, cx: &mut Context<Self>) {
-        self.secrets_in_files = on;
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            let done = cx.background_executor().spawn(async move { account::keep_in_files(on) }).await;
-            let _ = this.update(cx, |app, cx| {
-                match done {
-                    Ok(()) => settings::set("secrets_in_files", if on { "1" } else { "0" }),
-                    Err(e) => {
-                        nabytune::secrets::keep_in_files(!on);
-                        app.secrets_in_files = !on;
-                        app.note(format!("{e:#}"), cx);
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
     pub(crate) fn cancel_sign_in(&mut self, cx: &mut Context<Self>) {
         if let Some(cancel) = &self.sign_in_cancel {
-            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            cancel.store(true, std::sync::atomic::Ordering::Release);
             cx.notify();
         }
     }

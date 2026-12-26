@@ -44,6 +44,9 @@ impl SignInIssue {
             Self::WebView => "Couldn't open the sign-in window. Check that WebKitGTK (webkit2gtk-4.1) is installed, then try again.",
             #[cfg(windows)]
             Self::WebView => "Couldn't open the sign-in window. Check that Microsoft Edge WebView2 is installed, then try again.",
+            #[cfg(not(windows))]
+            Self::Proxy => "Sign-in requires a proxy without authentication.",
+            #[cfg(windows)]
             Self::Proxy => "Check your proxy settings. WebView2 sign-in requires a SOCKS5 proxy without authentication.",
             Self::MissingSession => "YouTube Music did not return a session. Please try again.",
         }
@@ -116,15 +119,33 @@ pub fn clear_legacy_browser_data() {
     }
 }
 
-pub fn save(cookie: &str) -> Result<()> {
-    let path = path().context("no %APPDATA%")?;
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    nabytune::writer::atomic_write(&path, &protect(cookie.as_bytes(), true)?)?;
-    Ok(())
+/// A keyring may block. Only prepare the protected bytes on the worker. The UI
+/// rechecks the current request before committing the file and changing profiles.
+pub struct PreparedSession {
+    profile: nabytune::profile::Profile,
+    sealed: Vec<u8>,
 }
 
+impl PreparedSession {
+    pub fn prepare(cookie: &str) -> Result<Self> {
+        let profile = nabytune::profile::Profile::parse(cookie).context(SignInIssue::MissingSession)?;
+        Ok(Self { profile, sealed: protect(cookie.as_bytes(), true)? })
+    }
+
+    pub fn commit(self, cancelled: &AtomicBool) -> Result<Option<nabytune::profile::Profile>> {
+        self.commit_at(&path().context("no %APPDATA%")?, cancelled)
+    }
+
+    fn commit_at(self, file: &std::path::Path, cancelled: &AtomicBool) -> Result<Option<nabytune::profile::Profile>> {
+        if cancelled.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        nabytune::writer::atomic_write(file, &self.sealed)?;
+        Ok(Some(self.profile))
+    }
+}
+
+#[cfg(windows)]
 pub fn load() -> Option<nabytune::profile::Profile> {
     let sealed = std::fs::read(path()?).ok()?;
     nabytune::profile::Profile::parse(&String::from_utf8(protect(&sealed, false).ok()?).ok()?)
@@ -134,7 +155,7 @@ pub fn load() -> Option<nabytune::profile::Profile> {
 /// `load` would hold the window up; `unlock` is for a background thread.
 #[cfg(not(windows))]
 pub fn locked() -> bool {
-    path().and_then(|path| std::fs::read(path).ok()).is_some_and(|data| nabytune::secrets::sealed(&data))
+    path().is_some_and(|path| path.exists())
 }
 
 /// The session behind the keyring, or why it stays there.
@@ -142,16 +163,6 @@ pub fn locked() -> bool {
 pub fn unlock() -> Result<nabytune::profile::Profile> {
     let session = protect(&std::fs::read(path().context("no %APPDATA%")?)?, false)?;
     nabytune::profile::Profile::parse(&String::from_utf8(session)?).context(SignInIssue::MissingSession)
-}
-
-/// Keeps saved secrets with the keyring's key, or in files only their permissions guard, and
-/// writes those there are again that way.
-#[cfg(not(windows))]
-pub fn keep_in_files(on: bool) -> Result<()> {
-    nabytune::secrets::keep_in_files(on);
-    let account = path().context("no %APPDATA%")?;
-    nabytune::secrets::rewrite(&account.with_file_name("proxy.bin"))?;
-    nabytune::secrets::rewrite(&account)
 }
 
 use nabytune::secrets::protect;
@@ -172,6 +183,32 @@ pub fn authorization(cookie: &str, now: u64) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelled_keyring_prompt_preserves_previous_session_and_guest_state() {
+        let dir = std::env::temp_dir().join(format!("naby-cancel-save-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("account.bin");
+        for previous in [None, Some(b"previous session")] {
+            if let Some(data) = previous { std::fs::write(&file, data).unwrap(); }
+            let cancelled = AtomicBool::new(false);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let pending = std::thread::spawn(move || {
+                rx.recv().unwrap();
+                PreparedSession {
+                    profile: nabytune::profile::Profile::parse("fixture=dummy").unwrap(),
+                    sealed: b"new protected content".to_vec(),
+                }
+            });
+            cancelled.store(true, Ordering::Release);
+            tx.send(()).unwrap();
+            let result = pending.join().unwrap().commit_at(&file, &cancelled).unwrap();
+            assert!(result.is_none());
+            assert_eq!(std::fs::read(&file).ok().as_deref(), previous.map(|v| v.as_slice()));
+        }
+        std::fs::remove_file(file).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn signs_with_sapisid() {
