@@ -29,11 +29,11 @@ android {
         versionName = flutter.versionName
     }
 
+    // Distribution signing belongs to the release pipeline. Local release builds
+    // remain unsigned even on machines with a debug keystore.
     buildTypes {
         release {
-            // TODO: Add your own signing config for the release build.
-            // Signing with the debug keys for now, so `flutter run --release` works.
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = null
         }
     }
 }

@@ -502,20 +502,31 @@ class AudioProxyServer {
       int end = totalLen - 1;
       bool isRange = false;
 
-      if (rangeHeader != null && rangeHeader.startsWith('bytes=')) {
-        isRange = true;
-        final spec = rangeHeader.substring(6).split(',').first.trim();
-        final parts = spec.split('-');
-        if (parts.isNotEmpty && parts[0].isNotEmpty) {
-          start = int.tryParse(parts[0]) ?? 0;
+      // Serve one byte range. Ignore malformed or multipart requests.
+      final range = RegExp(r'^bytes=(\d*)-(\d*)$', caseSensitive: false)
+          .firstMatch(rangeHeader?.trim() ?? '');
+      if (range != null) {
+        final first = range.group(1)!;
+        final last = range.group(2)!;
+        final from = int.tryParse(first);
+        final to = int.tryParse(last);
+        if (first.isEmpty && to != null) {
+          isRange = true;
+          start = max(0, totalLen - to);
+        } else if (from != null && (last.isEmpty || to != null)) {
+          isRange = true;
+          start = from;
+          end = min(to ?? end, end);
         }
-        if (parts.length > 1 && parts[1].isNotEmpty) {
-          end = int.tryParse(parts[1]) ?? (totalLen - 1);
+        if (isRange && (start >= totalLen || end < start)) {
+          req.response.statusCode = HttpStatus.requestedRangeNotSatisfiable;
+          req.response.headers.set(HttpHeaders.contentRangeHeader, 'bytes */$totalLen');
+          req.response.contentLength = 0;
+          await req.response.close();
+          return;
         }
       }
 
-      start = start.clamp(0, totalLen - 1);
-      end = end.clamp(start, totalLen - 1);
       final lengthToSend = end - start + 1;
 
       if (req.method == 'HEAD') {
