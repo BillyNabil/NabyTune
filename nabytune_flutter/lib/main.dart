@@ -2,7 +2,7 @@ import 'dart:async';
 import 'dart:ui';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:just_audio_background/just_audio_background.dart';
+import 'services/audio_handler.dart';
 import 'services/library_service.dart';
 import 'services/lossless_service.dart';
 import 'ui/home_page.dart';
@@ -23,16 +23,9 @@ Future<void> main() async {
   };
 
   try {
-    await JustAudioBackground.init(
-      androidNotificationChannelId: 'com.nabytune.nabytune_flutter.media_v2',
-      androidNotificationChannelName: 'NabyTune Playback',
-      androidNotificationIcon: 'drawable/ic_stat_nabytune',
-      androidNotificationOngoing: true,
-      androidStopForegroundOnPause: false,
-      preloadArtwork: true,
-    );
+    await initAudioService();
   } catch (e, st) {
-    debugPrint('JustAudioBackground.init failed: $e\n$st');
+    debugPrint('initAudioService failed: $e\n$st');
   }
 
   try {

@@ -20,7 +20,7 @@ import io.flutter.plugin.common.MethodChannel
 
 class MainActivity : AudioServiceActivity() {
     companion object {
-        private const val CHANNEL_ID = "com.nabytune.nabytune_flutter.media_v2"
+        private const val CHANNEL_ID = "com.nabytune.nabytune_flutter.media_v3"
         private const val CHANNEL_NAME = "NabyTune Playback"
         private const val METHOD_CHANNEL = "com.nabytune/system"
         private const val REQ_NOTIFICATIONS = 1001

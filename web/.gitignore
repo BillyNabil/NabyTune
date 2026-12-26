@@ -1,9 +1,0 @@
-node_modules/
-*.log
-*.local
-.DS_Store
-.temp/
-.env*
-dist/
-.vercel/
-*.zip

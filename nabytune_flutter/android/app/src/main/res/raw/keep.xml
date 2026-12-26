@@ -1,0 +1,3 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources xmlns:tools="http://schemas.android.com/tools"
+    tools:keep="@drawable/ic_stat_nabytune,@drawable/ic_media_repeat_off,@drawable/ic_media_repeat_all,@drawable/ic_media_repeat_one,@drawable/ic_media_forward_10,@drawable/audio_service_*" />

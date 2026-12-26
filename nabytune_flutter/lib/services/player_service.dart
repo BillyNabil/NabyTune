@@ -1,10 +1,11 @@
 import 'dart:async';
 import 'dart:math';
+import 'package:audio_service/audio_service.dart';
 import 'package:audio_session/audio_session.dart';
 import 'package:flutter/foundation.dart';
 import 'package:just_audio/just_audio.dart';
-import 'package:just_audio_background/just_audio_background.dart';
 import '../models/track.dart';
+import 'audio_handler.dart';
 import 'audio_proxy.dart';
 import 'library_service.dart';
 import 'lossless_service.dart';
@@ -89,6 +90,7 @@ class PlayerService extends ChangeNotifier {
   Duration get duration => _duration;
   bool get isPlaying => _isPlaying;
   LosslessStreamResult? get losslessInfo => _losslessInfo;
+  AudioPlayer get audioPlayer => _audio;
 
   bool get hasSleepTimer => _sleepEndOfTrack || _sleepUntil != null;
   bool get sleepEndOfTrack => _sleepEndOfTrack;
@@ -131,6 +133,7 @@ class PlayerService extends ChangeNotifier {
     _audio.durationStream.listen((dur) {
       if (dur != null && dur != _duration) {
         _duration = dur;
+        NabyAudioHandler.instance?.updateDuration(dur);
         notifyListeners();
       }
     });
@@ -234,7 +237,10 @@ class PlayerService extends ChangeNotifier {
     try {
       await _audioSession?.setActive(true);
     } catch (_) {}
-    await _audio.play();
+    // Do not await `_audio.play()`, as just_audio only completes it when playback stops/ends.
+    unawaited(_audio.play().catchError((Object e) {
+      unawaited(_handlePlaybackError(e));
+    }));
   }
 
   Future<void> _handlePlaybackError(Object e) async {
@@ -285,10 +291,12 @@ class PlayerService extends ChangeNotifier {
           return;
         }
 
-        final artUri = Uri.tryParse(track.sizedThumbnail(544));
-        final source = AudioSource.uri(
-          audioUri,
-          tag: MediaItem(
+        final artUrl = track.sizedThumbnail(544);
+        final artUri = artUrl.isNotEmpty ? Uri.tryParse(artUrl) : null;
+        final handler =
+            NabyAudioHandler.instance ?? await ensureAudioServiceInitialized();
+        handler?.setMediaItem(
+          MediaItem(
             id: track.videoId,
             title: track.title,
             artist: track.artist,
@@ -297,6 +305,7 @@ class PlayerService extends ChangeNotifier {
             artUri: artUri,
           ),
         );
+        final source = AudioSource.uri(audioUri);
 
         await _audio.setAudioSource(
           source,
@@ -607,21 +616,24 @@ class PlayerService extends ChangeNotifier {
       );
       if (token != _loadToken) return;
 
-      final artUri = Uri.tryParse(activeTrack.sizedThumbnail(544));
-      AudioSource buildSource(Uri uri, StreamInfo s) => AudioSource.uri(
-            uri,
-            tag: MediaItem(
-              id: activeTrack.videoId,
-              title: activeTrack.title,
-              artist: activeTrack.artist,
-              album: activeTrack.album.isNotEmpty ? activeTrack.album : 'NabyTune',
-              duration: s.duration ?? activeTrack.parsedDuration,
-              artUri: artUri,
-            ),
-          );
+      final artUrl = activeTrack.sizedThumbnail(544);
+      final artUri = artUrl.isNotEmpty ? Uri.tryParse(artUrl) : null;
+      final handler =
+          NabyAudioHandler.instance ?? await ensureAudioServiceInitialized();
+      handler?.setMediaItem(
+        MediaItem(
+          id: activeTrack.videoId,
+          title: activeTrack.title,
+          artist: activeTrack.artist,
+          album: activeTrack.album.isNotEmpty ? activeTrack.album : 'NabyTune',
+          duration: stream.duration ?? activeTrack.parsedDuration,
+          artUri: artUri,
+        ),
+      );
+      AudioSource buildSource(Uri uri) => AudioSource.uri(uri);
 
       try {
-        await _audio.setAudioSource(buildSource(audioUri, stream));
+        await _audio.setAudioSource(buildSource(audioUri));
       } catch (e) {
         if (lossless != null && token == _loadToken) {
           // Lossless stream failed to load — fall back seamlessly to YouTube
@@ -633,7 +645,17 @@ class PlayerService extends ChangeNotifier {
             stream,
           );
           if (token != _loadToken) return;
-          await _audio.setAudioSource(buildSource(audioUri, stream));
+          handler?.setMediaItem(
+            MediaItem(
+              id: activeTrack.videoId,
+              title: activeTrack.title,
+              artist: activeTrack.artist,
+              album: activeTrack.album.isNotEmpty ? activeTrack.album : 'NabyTune',
+              duration: stream.duration ?? activeTrack.parsedDuration,
+              artUri: artUri,
+            ),
+          );
+          await _audio.setAudioSource(buildSource(audioUri));
         } else {
           rethrow;
         }
@@ -687,11 +709,44 @@ class PlayerService extends ChangeNotifier {
     }
   }
 
+  Future<void> playFromSystem() async {
+    if (currentTrack == null) return;
+    if (_error != null) {
+      await _loadCurrentTrack();
+      return;
+    }
+    try {
+      _shouldBePlaying = true;
+      await _playWithSession();
+    } catch (e) {
+      await _handlePlaybackError(e);
+    }
+  }
+
+  Future<void> pauseFromSystem() async {
+    _shouldBePlaying = false;
+    _cancelBufferingWatchdog();
+    await _audio.pause();
+  }
+
+  Future<void> stopFromSystem() async {
+    _shouldBePlaying = false;
+    _cancelBufferingWatchdog();
+    await _audio.stop();
+  }
+
   Future<void> seek(Duration pos) async {
     try {
       positionNotifier.value = pos;
       await _audio.seek(pos);
     } catch (_) {}
+  }
+
+  Future<void> seekBy(Duration delta) async {
+    final targetMs = positionNotifier.value.inMilliseconds + delta.inMilliseconds;
+    final maxMs = _duration > Duration.zero ? _duration.inMilliseconds : targetMs;
+    final clampedMs = targetMs.clamp(0, maxMs < 0 ? 0 : maxMs);
+    await seek(Duration(milliseconds: clampedMs));
   }
 
   Future<void> next() async {
@@ -807,6 +862,12 @@ class PlayerService extends ChangeNotifier {
       NabyRepeatMode.all => NabyRepeatMode.one,
       NabyRepeatMode.one => NabyRepeatMode.off,
     };
+    notifyListeners();
+  }
+
+  void setRepeatMode(NabyRepeatMode mode) {
+    if (_repeat == mode) return;
+    _repeat = mode;
     notifyListeners();
   }
 
