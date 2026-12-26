@@ -29,7 +29,7 @@ mod eq;
 
 fn main() -> anyhow::Result<()> {
     let yt = youtube::YouTube::new();
-    let Some(cookie) = account::load() else {
+    let Ok(cookie) = account::load() else {
         println!("not signed in");
         return Ok(());
     };

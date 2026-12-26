@@ -145,22 +145,15 @@ impl PreparedSession {
     }
 }
 
-#[cfg(windows)]
-pub fn load() -> Option<nabytune::profile::Profile> {
-    let sealed = std::fs::read(path()?).ok()?;
-    nabytune::profile::Profile::parse(&String::from_utf8(protect(&sealed, false).ok()?).ok()?)
-}
-
 /// Whether the saved session waits for the system keyring, which may ask its owner first.
-/// `load` would hold the window up; `unlock` is for a background thread.
+/// Load it on a background thread in the desktop app.
 #[cfg(not(windows))]
 pub fn locked() -> bool {
     path().is_some_and(|path| path.exists())
 }
 
-/// The session behind the keyring, or why it stays there.
-#[cfg(not(windows))]
-pub fn unlock() -> Result<nabytune::profile::Profile> {
+/// Restore the saved session. Linux desktop callers run this on a worker.
+pub fn load() -> Result<nabytune::profile::Profile> {
     let session = protect(&std::fs::read(path().context("no %APPDATA%")?)?, false)?;
     nabytune::profile::Profile::parse(&String::from_utf8(session)?).context(SignInIssue::MissingSession)
 }

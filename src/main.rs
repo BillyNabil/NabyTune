@@ -1258,7 +1258,7 @@ impl NabyTune {
         let root = cx.focus_handle();
         root.focus(window, cx);
         #[cfg(windows)]
-        let session = account::load();
+        let session = account::load().ok();
         // Behind the keyring, it comes once that opens (`unlock_account`).
         #[cfg(not(windows))]
         let session: Option<profile::Profile> = None;

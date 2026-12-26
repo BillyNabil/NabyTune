@@ -287,7 +287,7 @@ impl NabyTune {
         self.account_error = None;
         let revision = self.account_revision;
         cx.spawn(async move |this, cx| {
-            let found = cx.background_executor().spawn(async { account::unlock() }).await;
+            let found = cx.background_executor().spawn(async { account::load() }).await;
             let _ = this.update(cx, |app, cx| {
                 // Signed in or out while the keyring was asking.
                 if app.account_revision != revision || !app.account_locked {
