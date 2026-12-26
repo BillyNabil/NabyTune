@@ -1327,7 +1327,7 @@ fn clock_hour(hour: usize) -> String {
 
 /// A count with its thousands set apart, as the UI's language writes it: "1,234", "1.234".
 fn grouped(n: u32) -> String {
-    let separator = if i18n::language() == "id" { '.' } else { ',' };
+    let separator = match i18n::language() { "id" => '.', "ru" | "uk" => '\u{a0}', _ => ',' };
     let digits = n.to_string();
     let mut out = String::new();
     for (i, c) in digits.chars().enumerate() {

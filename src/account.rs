@@ -32,6 +32,7 @@ pub enum SignInIssue {
     Timeout,
     WebView,
     MissingSession,
+    Proxy,
 }
 
 impl SignInIssue {
@@ -39,6 +40,7 @@ impl SignInIssue {
         match self {
             Self::Timeout => "Sign-in timed out. Please try again.",
             Self::WebView => "Couldn't open the sign-in window. Check that Microsoft Edge WebView2 is installed, then try again.",
+            Self::Proxy => "Check your proxy settings. WebView2 sign-in requires a SOCKS5 proxy without authentication.",
             Self::MissingSession => "YouTube Music did not return a session. Please try again.",
         }
     }
@@ -54,8 +56,8 @@ impl std::error::Error for SignInIssue {}
 
 /// Opens the sign-in window and waits for it: the session's cookies, or None if the
 /// window was closed first.
-pub fn sign_in(cancel: &AtomicBool) -> Result<Option<String>> {
-    let mut child = Command::new(helper()?).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().context("starting the sign-in window")?;
+pub fn sign_in(cancel: &AtomicBool, language: &str) -> Result<Option<String>> {
+    let mut child = Command::new(helper()?).arg(language).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().context("starting the sign-in window")?;
     let mut stdout = child.stdout.take().context("opening the sign-in response")?;
     let reader = std::thread::spawn(move || {
         let mut response = String::new();
@@ -79,13 +81,18 @@ pub fn sign_in(cancel: &AtomicBool) -> Result<Option<String>> {
         }
         std::thread::sleep(Duration::from_millis(100));
     };
+    anyhow::ensure!(status.code() != Some(3), SignInIssue::Proxy);
     anyhow::ensure!(status.success(), SignInIssue::WebView);
     let response = reader.join().map_err(|_| anyhow::anyhow!("reading the sign-in response"))??;
     let cookie = response.trim();
     if cookie.is_empty() || cancel.load(Ordering::Relaxed) {
         return Ok(None);
     }
-    anyhow::ensure!(authorization(cookie, 0).is_some(), SignInIssue::MissingSession);
+    let profile = nabytune::profile::Profile::parse(cookie).context(SignInIssue::MissingSession)?;
+    anyhow::ensure!(!profile.key.is_empty() && authorization(&profile.cookie, 0).is_some(), SignInIssue::MissingSession);
+    let client = crate::youtube::YouTube::new();
+    client.set_account(Some(profile));
+    client.account_info().map_err(|_| SignInIssue::MissingSession)?;
     Ok(Some(cookie.to_owned()))
 }
 
@@ -110,35 +117,16 @@ pub fn save(cookie: &str) -> Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    std::fs::write(path, protect(cookie.as_bytes(), true)?)?;
+    nabytune::writer::atomic_write(&path, &protect(cookie.as_bytes(), true)?)?;
     Ok(())
 }
 
-pub fn load() -> Option<String> {
+pub fn load() -> Option<nabytune::profile::Profile> {
     let sealed = std::fs::read(path()?).ok()?;
-    String::from_utf8(protect(&sealed, false).ok()?).ok()
+    nabytune::profile::Profile::parse(&String::from_utf8(protect(&sealed, false).ok()?).ok()?)
 }
 
-/// DPAPI: seals bytes so only this Windows user can open them (`seal` false opens them).
-fn protect(data: &[u8], seal: bool) -> Result<Vec<u8>> {
-    use windows_sys::Win32::Foundation::LocalFree;
-    use windows_sys::Win32::Security::Cryptography::{CryptProtectData, CryptUnprotectData, CRYPT_INTEGER_BLOB};
-    let input = CRYPT_INTEGER_BLOB { cbData: data.len() as u32, pbData: data.as_ptr() as *mut u8 };
-    let mut output = CRYPT_INTEGER_BLOB { cbData: 0, pbData: std::ptr::null_mut() };
-    let ok = unsafe {
-        if seal {
-            CryptProtectData(&input, std::ptr::null(), std::ptr::null(), std::ptr::null(), std::ptr::null(), 0, &mut output)
-        } else {
-            CryptUnprotectData(&input, std::ptr::null_mut(), std::ptr::null(), std::ptr::null(), std::ptr::null(), 0, &mut output)
-        }
-    };
-    if ok == 0 {
-        bail!("Windows couldn't {} the account data", if seal { "protect" } else { "read" });
-    }
-    let bytes = unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize) }.to_vec();
-    unsafe { LocalFree(output.pbData as _) };
-    Ok(bytes)
-}
+use nabytune::secrets::protect;
 
 /// The value of cookie `name` in a `Cookie` header.
 fn cookie_value<'a>(cookie: &'a str, name: &str) -> Option<&'a str> {

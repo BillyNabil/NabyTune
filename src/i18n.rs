@@ -1,48 +1,92 @@
-//! The words NabyTune shows, in the listener's language (Settings › Appearance › Language).
-//!
-//! The UI is written in English; `t` gives the Indonesian for each fixed string when the
-//! language is "id", from one table below. A string the table doesn't have stays English.
-//! Strings built from a template (counts, names, times) go through `tf`, whose template is
-//! looked up the same way and then filled in; `plural` handles "1 song" / "5 songs", which
-//! Indonesian says alike ("1 lagu", "5 lagu").
+//! Interface strings, shared by settings and first-run setup.
+#[path = "slavic.rs"]
+mod slavic;
 
 use std::collections::HashMap;
 use std::fmt::Display;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
 
-/// Whether the UI is in Indonesian (otherwise English).
-static INDONESIAN: AtomicBool = AtomicBool::new(false);
+static LANGUAGE: AtomicUsize = AtomicUsize::new(0);
 
-/// Takes `code` ("en" or "id") as the UI's language; anything else is English.
+pub const LANGUAGES: [(&str, &str); 4] = [
+    ("en", "English"), ("id", "Bahasa Indonesia"), ("ru", "Русский"), ("uk", "Українська"),
+];
+
+pub fn offset_seconds(ms: i64) -> String {
+    let value = format!("{:+.2}", ms as f64 / 1000.);
+    let value = if matches!(language(), "ru" | "uk") { value.replace('.', ",") } else { value };
+    tf("{} s", &[&value])
+}
+
 pub fn set_language(code: &str) {
-    INDONESIAN.store(code == "id", Ordering::Relaxed);
+    LANGUAGE.store(LANGUAGES.iter().position(|&(c, _)| c == code).unwrap_or_default(), Ordering::Relaxed);
 }
 
-/// The UI's language: "en" or "id".
 pub fn language() -> &'static str {
-    if indonesian() { "id" } else { "en" }
+    LANGUAGES[LANGUAGE.load(Ordering::Relaxed)].0
 }
 
-/// Whether the UI is in Indonesian.
-fn indonesian() -> bool {
-    INDONESIAN.load(Ordering::Relaxed)
+fn translate(english: &'static str, code: &str) -> &'static str {
+    type Pair = (&'static str, &'static str);
+    static MAP: OnceLock<HashMap<&str, Pair>> = OnceLock::new();
+    if matches!(code, "ru" | "uk") {
+        let map = MAP.get_or_init(|| slavic::STRINGS.iter().map(|&(key, ru, uk)| (key, (ru, uk))).collect());
+        return map.get(english).map_or(english, |&(ru, uk)| if code == "ru" { ru } else { uk });
+    }
+    lookup(english, code == "id")
 }
 
-/// `english` in the UI's language.
 pub fn t(english: &'static str) -> &'static str {
-    lookup(english, indonesian())
+    translate(english, language())
 }
 
-/// `template` in the UI's language, each `{}` filled with the next of `args`.
 pub fn tf(template: &'static str, args: &[&dyn Display]) -> String {
-    fill(lookup(template, indonesian()), args)
+    fill(t(template), args)
 }
 
-/// A count of things, as "1 song" or "5 songs": `one` for exactly one in English, `many`
-/// otherwise; Indonesian doesn't pluralise, so it always takes `many`'s translation.
+fn count_template(n: usize, one: &'static str, many: &'static str, code: &str) -> &'static str {
+    let uk = code == "uk";
+    match (n % 100, n % 10) {
+        (11..=14, _) => translate(many, code),
+        (_, 1) => translate(one, code),
+        (_, 2..=4) => match one {
+            "{} song" => if uk { "{} треки" } else { "{} трека" },
+            "{} artist" => if uk { "{} виконавці" } else { "{} исполнителя" },
+            "{} play" => if uk { "{} прослуховування" } else { "{} прослушивания" },
+            "{} minute" => if uk { "{} хвилини" } else { "{} минуты" },
+            "{} hour" => if uk { "{} години" } else { "{} часа" },
+            "Longest: {} day" => if uk { "Рекорд — {} дні" } else { "Рекорд — {} дня" },
+            "{} song keeps the source you picked for it" => if uk { "{} треки із вибраним джерелом" } else { "{} трека с выбранным источником" },
+            _ => translate(many, code),
+        },
+        _ => translate(many, code),
+    }
+}
+
 pub fn plural(n: usize, one: &'static str, many: &'static str) -> String {
-    plural_in(n, one, many, indonesian())
+    match language() {
+        code @ ("ru" | "uk") => fill(count_template(n, one, many, code), &[&n]),
+        code => plural_in(n, one, many, code == "id"),
+    }
+}
+
+pub fn minute_label(n: usize, music: bool) -> &'static str {
+    match language() {
+        code @ ("ru" | "uk") => {
+            let unit = count_template(n, "{} minute", "{} minutes", code).trim_start_matches("{} ");
+            if !music { return unit; }
+            match unit {
+                "минута" => "минута музыки",
+                "минуты" => "минуты музыки",
+                "минут" => "минут музыки",
+                "хвилина" => "хвилина музики",
+                "хвилини" => "хвилини музики",
+                _ => "хвилин музики",
+            }
+        }
+        _ => t(if music { "minutes of music" } else { "minutes" }),
+    }
 }
 
 /// "1 song", "5 songs".
@@ -80,6 +124,32 @@ fn plural_in(n: usize, one: &'static str, many: &'static str, indonesian: bool) 
 /// Indonesian music apps; brand names, file formats and key names stay as they are, and so
 /// does any word Indonesian says the same way (Karaoke, Crossfade, Equalizer, Lossless…).
 const TABLE: &[(&str, &str)] = &[
+    ("Network", "Jaringan"),
+    ("Use SOCKS5", "Gunakan SOCKS5"),
+    ("Proxy host", "Host proxy"),
+    ("Port", "Port"),
+    ("Username", "Nama pengguna"),
+    ("Password", "Kata sandi"),
+    ("Save", "Simpan"),
+    ("Test connection", "Uji koneksi"),
+    ("Testing connection…", "Menguji koneksi…"),
+    ("Unsaved changes", "Perubahan belum disimpan"),
+    ("Routes requests and DNS through your proxy. Save to apply.", "Permintaan dan DNS lewat proxy. Simpan untuk menerapkan."),
+    ("Hostname or IP address", "Nama host atau alamat IP"),
+    ("Optional. Leave both fields empty for no authentication.", "Opsional. Kosongkan kedua kolom jika tanpa autentikasi."),
+    ("Encrypted for your Windows account.", "Dienkripsi untuk akun Windows kamu."),
+    ("Check the host, port and both credential fields.", "Periksa host, port, nama pengguna, dan kata sandi."),
+    ("YouTube Music is reachable through the proxy.", "YouTube Music bisa diakses lewat proxy."),
+    ("Proxy connection failed.", "Gagal terhubung lewat proxy."),
+    ("Network settings saved.", "Pengaturan jaringan tersimpan."),
+    ("Could not save network settings.", "Gagal menyimpan pengaturan jaringan."),
+    ("Network blocked. Save your proxy settings again.", "Jaringan diblokir. Simpan ulang pengaturan proxy."),
+    ("Changing the route reconnects online playback.", "Perubahan koneksi akan menyambungkan ulang pemutaran online."),
+    ("WebView2 sign-in requires a proxy without authentication.", "Login WebView2 memerlukan proxy tanpa autentikasi."),
+    ("Check your proxy settings. WebView2 sign-in requires a SOCKS5 proxy without authentication.", "Periksa pengaturan proxy. Login WebView2 perlu proxy SOCKS5 tanpa autentikasi."),
+    ("Auto playlist", "Playlist otomatis"),
+    ("Switch account", "Ganti akun"),
+    ("Choose a Google account or YouTube channel", "Pilih akun Google atau channel YouTube"),
     ("Gallery", "Galeri"),
     ("Tracklist", "Daftar lagu"),
     ("Instant", "Instan"),
@@ -959,6 +1029,33 @@ const TABLE: &[(&str, &str)] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slavic_catalogs_are_complete() {
+        let mut seen = std::collections::HashSet::new();
+        for &(key, ru, uk) in slavic::STRINGS {
+            assert!(seen.insert(key), "{key}");
+            for value in [ru, uk] {
+                assert!(!value.trim().is_empty());
+                assert_eq!(key.matches("{}").count(), value.matches("{}").count(), "{key}");
+            }
+        }
+        for &(key, _) in TABLE { assert!(seen.contains(key), "{key}"); }
+    }
+
+    #[test]
+    fn slavic_numbers() {
+        for (numbers, ru, uk) in [
+            (&[1, 21, 101][..], "{} трек", "{} трек"),
+            (&[2, 3, 4, 22, 104], "{} трека", "{} треки"),
+            (&[0, 5, 10, 11, 12, 13, 14, 20, 111, 114], "{} треков", "{} треків"),
+        ] {
+            for &n in numbers {
+                assert_eq!(count_template(n, "{} song", "{} songs", "ru"), ru);
+                assert_eq!(count_template(n, "{} song", "{} songs", "uk"), uk);
+            }
+        }
+    }
 
     #[test]
     fn table_is_sound() {

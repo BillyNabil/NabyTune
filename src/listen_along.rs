@@ -262,7 +262,7 @@ impl Drop for Reader {
 
 pub fn client() -> reqwest::blocking::Client {
     // Long enough to wait out the relay's keepalives (every 45 s on ntfy) between messages.
-    reqwest::blocking::Client::builder().timeout(Duration::from_secs(90)).build().unwrap_or_default()
+    nabytune::network::relay()
 }
 
 /// What a reader hears of what was sent before it started.
@@ -297,7 +297,6 @@ fn parse_line(line: &str) -> Option<(String, Option<String>)> {
 }
 
 fn run_reader(relay: &str, topic: &str, catch_up: CatchUp, tx: &Sender<Heard>, stop: &AtomicBool) {
-    let http = client();
     let mut since: Option<String> = None;
     let past = match catch_up {
         CatchUp::Nothing => None,
@@ -305,7 +304,7 @@ fn run_reader(relay: &str, topic: &str, catch_up: CatchUp, tx: &Sender<Heard>, s
         CatchUp::All => Some("all"),
     };
     if let Some(past) = past {
-        match http.get(format!("{relay}/{topic}/json?poll=1&since={past}")).send() {
+        match client().get(format!("{relay}/{topic}/json?poll=1&since={past}")).send() {
             Ok(response) if response.status().is_success() => {
                 for line in std::io::BufReader::new(response).lines().map_while(Result::ok) {
                     if let Some((id, message)) = parse_line(&line) {
@@ -332,7 +331,7 @@ fn run_reader(relay: &str, topic: &str, catch_up: CatchUp, tx: &Sender<Heard>, s
             Some(id) => format!("{relay}/{topic}/json?since={id}"),
             None => format!("{relay}/{topic}/json"),
         };
-        match http.get(url).send() {
+        match client().get(url).send() {
             Ok(response) if response.status().is_success() => {
                 if tx.send(Heard::Connected).is_err() {
                     return;

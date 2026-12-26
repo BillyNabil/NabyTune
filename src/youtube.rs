@@ -2,6 +2,7 @@
 //! Keep transfer state and bounded reconnects on the decoder worker (delivery.rs).
 
 use std::sync::Mutex;
+use nabytune::i18n;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context as _, Result};
@@ -159,7 +160,7 @@ fn song(item: &Value, card: Option<&Card>) -> Option<SearchItem> {
         .iter()
         .filter(|p| !is_clock(p))
         .enumerate()
-        .filter_map(|(i, p)| (!(i == 0 && parts.len() > 1 && matches!(p.as_str(), "Song" | "Video" | "Lagu" | "Single"))).then_some(p))
+        .filter_map(|(i, p)| (!(i == 0 && parts.len() > 1 && matches!(p.as_str(), "Song" | "Video" | "Lagu" | "Single" | "Трек" | "Песня" | "Пісня" | "Видео" | "Відео" | "Сингл"))).then_some(p))
         .collect();
     let artist = named
         .first()
@@ -180,7 +181,8 @@ fn song(item: &Value, card: Option<&Card>) -> Option<SearchItem> {
 /// The artist out of a card's subtitle ("Single • Nabila Maharani & Tri Suaka • 2026"):
 /// without the kind of release and the year.
 fn card_artist(subtitle: &str) -> String {
-    const KINDS: [&str; 7] = ["Single", "Album", "EP", "Playlist", "Song", "Lagu", "Video"];
+    const KINDS: &[&str] = &["Single", "Album", "EP", "Playlist", "Song", "Lagu", "Video",
+        "Сингл", "Альбом", "Плейлист", "Плейліст", "Трек", "Песня", "Пісня", "Видео", "Відео"];
     subtitle
         .split(" • ")
         .filter(|part| !KINDS.contains(part) && !(part.len() == 4 && part.chars().all(|c| c.is_ascii_digit())))
@@ -440,10 +442,9 @@ pub struct Stream {
 }
 
 pub struct YouTube {
-    http: reqwest::blocking::Client,
     visitor: Mutex<Option<String>>,
     /// The signed-in session's cookies (account.rs), when there is one.
-    account: Mutex<Option<String>>,
+    account: Mutex<Option<nabytune::profile::Profile>>,
 }
 
 /// The signed-in account, as YouTube Music's menu names it.
@@ -611,18 +612,23 @@ fn quick_results(tracks: &Value, artists: &Value) -> (Vec<SearchItem>, Vec<Card>
     (songs, artists)
 }
 
+fn account_header(menu: &Value) -> &Value {
+    let mut headers = Vec::new();
+    find_all(menu, "activeAccountHeaderRenderer", &mut headers);
+    headers.first().copied().unwrap_or(&Value::Null)
+}
+
+fn account_text(value: &Value) -> String {
+    value["simpleText"].as_str().map(str::to_owned).unwrap_or_else(|| runs(value)).trim().to_owned()
+}
+
 impl YouTube {
     pub fn new() -> Self {
-        let http = reqwest::blocking::Client::builder()
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(20))
-            .build()
-            .expect("HTTP client");
-        Self { http, visitor: Mutex::new(None), account: Mutex::new(None) }
+        Self { visitor: Mutex::new(None), account: Mutex::new(None) }
     }
 
     fn suggestion_request(&self, query: &str, language: &str) -> reqwest::blocking::RequestBuilder {
-        self.http
+        self.client()
             .post("https://music.youtube.com/youtubei/v1/music/get_search_suggestions?prettyPrint=false")
             .header("origin", "https://music.youtube.com")
             .json(&json!({
@@ -634,7 +640,7 @@ impl YouTube {
     /// Anonymous, debounced quick results. Typing does not use an account cookie.
     pub fn quick_search(&self, query: &str) -> Result<(Vec<SearchItem>, Vec<Card>)> {
         let page = |params: &str| -> Result<Value> {
-            Ok(self.http.post("https://music.youtube.com/youtubei/v1/search?prettyPrint=false")
+            Ok(self.client().post("https://music.youtube.com/youtubei/v1/search?prettyPrint=false")
                 .header("origin","https://music.youtube.com")
                 .timeout(Duration::from_secs(4))
                 .json(&json!({"context":{"client":{"clientName":"WEB_REMIX","clientVersion":WEB_REMIX_VERSION,"hl":"en"}}, "query":query, "params":params}))
@@ -704,7 +710,7 @@ impl YouTube {
             target.extend(extra);
         }
         let player: Value = self
-            .http
+            .client()
             .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
             .header("user-agent", client.user_agent)
             .header("x-youtube-client-name", client.id)
@@ -746,7 +752,7 @@ impl YouTube {
     /// Songs matching `query`, as YouTube Music's search lists them (the "Songs" filter).
     pub fn search(&self, query: &str) -> Result<Vec<SearchItem>> {
         let response: Value = self
-            .http
+            .client()
             .post("https://music.youtube.com/youtubei/v1/search?prettyPrint=false")
             .header("origin", "https://music.youtube.com")
             .json(&json!({
@@ -782,18 +788,28 @@ impl YouTube {
 
     /// The HTTP client, for other services (lossless addons) to share its connections.
     pub fn client(&self) -> reqwest::blocking::Client {
-        self.http.clone()
+        nabytune::network::http()
+    }
+
+    pub fn reset_connection(&self) {
+        *self.visitor.lock().unwrap() = None;
+    }
+
+    /// Discard stale response context together with an expired media link. Delivery
+    /// owns the single refresh budget, checks the rendition and honors cancellation.
+    pub fn refresh_stream(&self, video_id: &str) -> Result<Stream> {
+        self.reset_connection();
+        self.resolve(video_id)
     }
 
     /// Signs requests with this session from now on (None: as a visitor again).
-    pub fn set_account(&self, cookie: Option<String>) {
+    pub fn set_account(&self, cookie: Option<nabytune::profile::Profile>) {
         *self.account.lock().unwrap() = cookie;
     }
 
     /// Pins the session for an operation queued by the UI, even if the account later changes.
     pub fn account_snapshot(&self) -> Self {
         Self {
-            http: self.http.clone(),
             visitor: Mutex::new(self.visitor.lock().unwrap().clone()),
             account: Mutex::new(self.account.lock().unwrap().clone()),
         }
@@ -809,22 +825,38 @@ impl YouTube {
     }
 
     fn music_with_timeout(&self, endpoint: &str, body: Value, limit: Option<Duration>) -> Result<Value> {
+        let profile = self.account.lock().unwrap().clone();
+        if let Some(active) = &profile {
+            active.verify(|| {
+                let menu = self.music_request("account/account_menu", json!({}), limit, Some(active))?;
+                Ok(account_text(&account_header(&menu)["channelHandle"]))
+            }).map_err(|_| crate::account::SignInIssue::MissingSession)?;
+        }
+        self.music_request(endpoint, body, limit, profile.as_ref())
+    }
+
+    fn music_request(&self, endpoint: &str, body: Value, limit: Option<Duration>, profile: Option<&nabytune::profile::Profile>) -> Result<Value> {
         let mut request = json!({
-            "context": { "client": { "clientName": "WEB_REMIX", "clientVersion": WEB_REMIX_VERSION, "hl": "en", "gl": "ID" } },
+            "context": { "client": { "clientName": "WEB_REMIX", "clientVersion": WEB_REMIX_VERSION, "hl": i18n::language(), "gl": "ID" } },
         });
         if let (Some(target), Some(extra)) = (request.as_object_mut(), body.as_object()) {
             target.extend(extra.clone());
         }
         let mut post = self
-            .http
+            .client()
             .post(format!("https://music.youtube.com/youtubei/v1/{endpoint}?prettyPrint=false"))
             .header("origin", "https://music.youtube.com")
             .header("x-origin", "https://music.youtube.com")
             .header("referer", "https://music.youtube.com/");
-        if let Some(cookie) = self.account.lock().unwrap().clone() {
+        if let Some(profile) = profile {
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-            post = post.header("cookie", cookie.as_str()).header("x-goog-authuser", "0");
-            if let Some(auth) = crate::account::authorization(&cookie, now) {
+            let cookie = &profile.cookie;
+            post = post.header("cookie", cookie.as_str()).header("x-goog-authuser", &profile.index);
+            if !profile.page.is_empty() {
+                post = post.header("x-goog-pageid", &profile.page);
+                request["context"]["user"]["onBehalfOfUser"] = json!(profile.page);
+            }
+            if let Some(auth) = crate::account::authorization(cookie, now) {
                 post = post.header("authorization", auth);
             }
         }
@@ -855,11 +887,15 @@ impl YouTube {
 
     /// Who is signed in: their name, handle and photo.
     pub fn account_info(&self) -> Result<Account> {
-        let menu = self.music("account/account_menu", json!({}))?;
-        let header = &menu["actions"][0]["openPopupAction"]["popup"]["multiPageMenuRenderer"]["header"]["activeAccountHeaderRenderer"];
-        let name = runs(&header["accountName"]);
+        let profile = self.account.lock().unwrap().clone();
+        let menu = self.music_request("account/account_menu", json!({}), None, profile.as_ref())?;
+        let header = account_header(&menu);
+        if let Some(active) = profile {
+            active.verify(|| Ok(account_text(&header["channelHandle"]))).map_err(|_| crate::account::SignInIssue::MissingSession)?;
+        }
+        let name = account_text(&header["accountName"]);
         anyhow::ensure!(!name.is_empty(), "YouTube Music didn't name the account");
-        Ok(Account { name, handle: runs(&header["channelHandle"]), photo: last_thumbnail(&header["accountPhoto"]) })
+        Ok(Account { name, handle: account_text(&header["channelHandle"]), photo: last_thumbnail(&header["accountPhoto"]) })
     }
 
     /// The account's playlists (its own and saved ones), as cards; "Liked music" first.
@@ -931,7 +967,7 @@ impl YouTube {
                 let title = runs(&shelf["header"]["musicCarouselShelfBasicHeaderRenderer"]["title"]);
                 // Podcast shelves ("Shows for you", "Podcasts", episodes): not playable here.
                 let lower = title.to_lowercase();
-                if title.is_empty() || ["podcast", "shows", "episode"].iter().any(|w| lower.contains(w)) {
+                if title.is_empty() || ["podcast", "shows", "episode", "подкаст", "эпизод", "епізод", "шоу"].iter().any(|w| lower.contains(w)) {
                     continue;
                 }
                 let Some(contents) = shelf["contents"].as_array() else { continue };
@@ -1317,7 +1353,7 @@ impl YouTube {
         let ((mut found, failed), plain) = std::thread::scope(|s| {
             let plain = s.spawn(|| self.song_lyrics(video_id, length.as_secs()));
             (
-                crate::lyrics::fetch_status(&self.http, title, artist, length),
+                crate::lyrics::fetch_status(&self.client(), title, artist, length),
                 plain.join().ok().and_then(Result::ok),
             )
         });
@@ -1333,7 +1369,7 @@ impl YouTube {
         require_id(video_id)?;
         let start = std::time::Instant::now();
         let response = self
-            .http
+            .client()
             .post("https://music.youtube.com/youtubei/v1/next?prettyPrint=false")
             .header("origin", "https://music.youtube.com")
             .timeout(Duration::from_millis(2600))
@@ -1371,14 +1407,14 @@ impl YouTube {
     }
 
     pub fn image(&self, url: &str) -> Result<image::RgbaImage> {
-        let bytes = self.http.get(url).send()?.error_for_status()?.bytes()?;
+        let bytes = self.client().get(url).send()?.error_for_status()?.bytes()?;
         Ok(image::load_from_memory(&bytes)?.to_rgba8())
     }
 
     /// For the command-line examples. Playback uses the progressive reader.
     #[allow(dead_code)]
     pub fn download(&self, stream: &Stream) -> Result<Vec<u8>> {
-        stream.download(&self.http, &std::sync::atomic::AtomicBool::new(false))
+        stream.download(&self.client(), &std::sync::atomic::AtomicBool::new(false))
     }
 }
 

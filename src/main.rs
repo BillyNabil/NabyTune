@@ -9,6 +9,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod account;
+use nabytune::profile;
 mod addon;
 mod ambient;
 mod appearance;
@@ -21,7 +22,7 @@ mod desktop_lyrics;
 mod floating_window;
 mod fluid;
 mod eq;
-mod i18n;
+use nabytune::i18n;
 mod integrations;
 mod listen_along;
 mod library;
@@ -834,6 +835,7 @@ struct NabyTune {
     high_contrast: bool,
     settings_group: usize,
     settings_filter: Entity<SearchBox>,
+    proxy: settings_page::ProxyForm,
     settings_query: String,
     /// A short note in the dock (a link copied…), and when it came.
     note: Option<(SharedString, Instant)>,
@@ -1255,6 +1257,8 @@ impl NabyTune {
         }
         let root = cx.focus_handle();
         root.focus(window, cx);
+        let session = account::load();
+        let scope = session.as_ref().map_or("", |p| p.key.as_str());
         let mut app = Self {
             root,
             search,
@@ -1270,6 +1274,7 @@ impl NabyTune {
             high_contrast: settings::get("high_contrast").as_deref() == Some("1"),
             settings_group: 0,
             settings_filter,
+            proxy: settings_page::ProxyForm::new(cx),
             settings_query: String::new(),
             reduced_motion: settings::get("reduce_motion").as_deref() == Some("1"),
             likes_error: false,
@@ -1387,7 +1392,7 @@ impl NabyTune {
             eq_gains: settings::get("eq_gains").and_then(|v| eq::parse(&v)).unwrap_or([0.0; 5]),
             eq_bars: Rc::new(RefCell::new(Vec::new())),
             lyric_offset: 0,
-            library: library::Library::load(),
+            library: library::Library::load(scope),
             recommended: Vec::new(),
             open_playlist: None,
             name_field,
@@ -1467,7 +1472,7 @@ impl NabyTune {
         app.refresh_lyrics_cache(false, cx);
         app.connect_addons(cx);
         // A session kept from last time: Home, library and requests as that account.
-        if let Some(cookie) = account::load() {
+        if let Some(cookie) = session {
             app.youtube.set_account(Some(cookie));
             app.load_account(cx);
         }

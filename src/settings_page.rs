@@ -2,6 +2,10 @@
 //! line on what it does, and its control on the right. Every change applies at once and is
 //! kept in the settings file (the sleep timer only lasts until NabyTune closes).
 
+#[path = "proxy_settings.rs"]
+mod proxy_settings;
+pub(crate) use proxy_settings::ProxyForm;
+
 use std::time::{Duration, Instant};
 
 use gpui::{div, prelude::*, px, rgb, rgba, AnyElement, Context, FontWeight, SharedString, Window};
@@ -144,6 +148,17 @@ pub(crate) fn switch(id: &'static str, on: bool) -> gpui::Stateful<gpui::Div> {
 }
 
 impl NabyTune {
+    pub(crate) fn language_choices(&self, id: &'static str, cx: &mut Context<Self>) -> gpui::Div {
+        let options = i18n::LANGUAGES.iter().map(|&(code, name)| (code, name.into())).collect();
+        self.segmented(id, options, i18n::language(), |app, code, _, cx| {
+            if code != i18n::language() {
+                i18n::set_language(code);
+                settings::set("language", code);
+                app.load_feed(cx);
+            }
+        }, cx)
+    }
+
     pub(crate) fn refresh_lyrics_cache(&mut self, clear: bool, cx: &mut Context<Self>) {
         if self.cache_busy {
             return;
@@ -186,8 +201,9 @@ impl NabyTune {
         };
         let mut sections = Vec::new();
         if show(1, &["Refresh Home","Recommended for you","Played lately","Show mixes first","Your playlists"]) { sections.push(self.home_preferences(cx)); }
-        if show(7, &["Sign in","Likes","YouTube Music","Sync now"]) { sections.push(self.account_section(cx)); }
+        if show(7, &["Sign in","Switch account","Likes","YouTube Music","Sync now"]) { sections.push(self.account_section(cx)); }
         if show(4, &["Discord","Blend","Local music on Discord","Online lyrics for local files","Listening history"]) { sections.push(self.privacy_preferences(cx)); }
+        if show(4, &["Proxy host","SOCKS5","Network","Use SOCKS5","Port","Username","Password"]) { sections.push(self.proxy_section(cx)); }
         if show(9, &["On this PC","Folders","Artwork cache","Lyrics cache","Stats"]) {
             sections.push(section("Library", vec![
                 row("On this PC", t("Manage local folders, playlists and backups"),
@@ -486,7 +502,7 @@ impl NabyTune {
                 .child(t(label))
         };
         let row_view = match (&self.account, self.sign_in_cancel.is_some(), self.youtube.signed_in()) {
-            (Some(account), _, _) => {
+            (Some(account), false, _) => {
                 let photo = self.art.get(&format!("account:{}", self.account_revision)).map(|a| a.small.clone());
                 let hint = if account.handle.is_empty() { t("Signed in to YouTube Music").to_string() } else { tf("{} · signed in to YouTube Music", &[&account.handle]) };
                 div()
@@ -512,7 +528,7 @@ impl NabyTune {
                     .child(pill("sign-out", "Sign out", false).on_click(cx.listener(|this, _, _, cx| this.sign_out(cx))))
                     .into_any_element()
             }
-            (None, true, _) => row(
+            (_, true, _) => row(
                 "YouTube Music",
                 t("Finish signing in in the window that opened…"),
                 pill("cancel-sign-in", "Cancel", false).on_click(cx.listener(|this, _, _, cx| this.cancel_sign_in(cx))),
@@ -537,6 +553,11 @@ impl NabyTune {
         };
         let mut rows = vec![row_view];
         if self.youtube.signed_in() && self.sign_in_cancel.is_none() {
+            rows.push(row(
+                "YouTube Music",
+                self.account_error.clone().unwrap_or_else(|| t("Choose a Google account or YouTube channel").into()),
+                pill("switch-account", "Switch account", false).on_click(cx.listener(|this, _, _, cx| this.sign_in(cx))),
+            ));
             rows.push(row(
                 "Sync likes with YouTube Music",
                 t("Songs you like here are liked on YouTube Music too, and the other way round"),
@@ -798,16 +819,7 @@ impl NabyTune {
                 row(
                     "Language",
                     t("Menus, buttons and messages in NabyTune"),
-                    self.segmented(
-                        "language",
-                        vec![("en", SharedString::from("English")), ("id", SharedString::from("Bahasa Indonesia"))],
-                        i18n::language(),
-                        |_, code, _, _| {
-                            i18n::set_language(code);
-                            settings::set("language", code);
-                        },
-                        cx,
-                    ),
+                    self.language_choices("language", cx),
                 ),
             ],
         )
@@ -1290,7 +1302,7 @@ impl NabyTune {
                 .items_center()
                 .gap(px(6.0))
                 .child(step("timing-earlier", "Earlier", -100))
-                .child(div().w(px(64.0)).text_center().text_size(crate::controls::text(13.0)).font_weight(FontWeight::SEMIBOLD).child(format!("{:+.2} s", offset as f32 / 1000.0)))
+                .child(div().w(px(64.0)).text_center().text_size(crate::controls::text(13.0)).font_weight(FontWeight::SEMIBOLD).child(crate::i18n::offset_seconds(offset)))
                 .child(step("timing-later", "Later", 100))
                 .child(step("timing-reset", "Reset", 0)),
         )

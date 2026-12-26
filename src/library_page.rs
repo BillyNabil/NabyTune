@@ -242,9 +242,11 @@ impl NabyTune {
     /// The signed-in account's playlists on YouTube Music, "Liked music" first; a click plays one.
     fn account_grid(&mut self, cx: &mut Context<Self>) -> gpui::Div {
         let mut grid = div().flex().flex_wrap().gap_5();
-        for (n, card) in self.account_playlists.clone().into_iter().enumerate() {
+        for (n, mut card) in self.account_playlists.clone().into_iter().enumerate() {
             let art = self.art.get(&crate::card_key(&card)).map(|a| a.small.clone());
             let tile = if card.browse_id.as_deref() == Some("VLLM") {
+                card.title = t("Liked songs").into();
+                card.subtitle = t("Auto playlist").into();
                 // Liked music: a heart on the accent, as YouTube Music shows it.
                 div()
                     .size(px(168.0))

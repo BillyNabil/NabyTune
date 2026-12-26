@@ -91,7 +91,7 @@ impl NabyTune {
             }
             .into(),
         }
-        .save();
+        .save(self.library.scope.clone());
     }
 
     /// Picks up what played last time: the queue, paused on its song where it was.
@@ -99,7 +99,7 @@ impl NabyTune {
         if settings::get("resume").is_some_and(|v| v == "0") {
             return;
         }
-        let Some(session) = library::Session::load() else { return };
+        let Some(session) = library::Session::load(&self.library.scope) else { return };
         self.queue = session.queue.iter().map(Track::from).collect();
         self.index = Some(session.index);
         self.shuffle = session.shuffle;

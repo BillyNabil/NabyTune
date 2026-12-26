@@ -38,7 +38,6 @@ pub(crate) struct Session {
     me: String,
     pub name: String,
     reader: Reader,
-    http: reqwest::blocking::Client,
     pub connected: bool,
     /// Why the relay isn't answering, while it isn't.
     pub trouble: Option<String>,
@@ -148,7 +147,6 @@ impl NabyTune {
             me: format!("{:x}", la::unix_ms() ^ ((std::process::id() as u64) << 20)),
             name: self.my_name(),
             reader,
-            http: la::client(),
             connected: false,
             trouble: None,
             friends: Vec::new(),
@@ -208,7 +206,7 @@ impl NabyTune {
             Role::Friend => (la::inbox_topic(&session.code), Message::Bye { from: session.me.clone() }),
         };
         if !session.ended {
-            let (http, relay) = (session.http.clone(), session.relay.clone());
+            let (http, relay) = (la::client(), session.relay.clone());
             cx.background_executor().spawn(async move { la::send(&http, &relay, &topic, &message) }).detach();
         }
         cx.notify();
@@ -262,7 +260,7 @@ impl NabyTune {
     /// Sends `message` to `topic` of the session, in the background.
     fn post(&mut self, topic: String, message: Message, cx: &mut Context<Self>) {
         let Some(s) = &self.together else { return };
-        let (http, relay) = (s.http.clone(), s.relay.clone());
+        let (http, relay) = (la::client(), s.relay.clone());
         let news = matches!(message, Message::State(_));
         cx.spawn(async move |this, cx| {
             let result = cx.background_executor().spawn(async move { la::send(&http, &relay, &topic, &message) }).await;

@@ -70,6 +70,9 @@ fn limit(header: &str, start: u64, length: u64) -> Option<u64> {
     (from.parse::<u64>().ok()? == start && total.parse::<u64>().ok()? == length && end >= start && end < length).then(|| end + 1)
 }
 
+// Small enough to arrive whole while the read-ahead buffer is full and nobody reads.
+const WINDOW: u64 = 256 * 1024;
+
 impl Delivery {
     pub(crate) fn new(client: Client, item: Stream) -> Self {
         Self {
@@ -87,9 +90,10 @@ impl Delivery {
         // Use the blocking client's per-read timeout. A RequestBuilder timeout
         // would also expire the stream while paused or playing a long track.
         let mut get = self.client.get(&self.item.url).header("user-agent", self.item.user_agent);
-        if start != 0 {
-            get = get.header("range", format!("bytes={start}-"));
-        }
+        // A window at a time: asked for a whole file, YouTube sends it at about the speed it
+        // plays (16 KB/s, or nothing for seconds), and a window at megabytes a second.
+        let last = (start + WINDOW).min(self.item.content_length) - 1;
+        get = get.header("range", format!("bytes={start}-{last}"));
         let response = get.send().map_err(|e| Problem::request(&e))?;
         let code = response.status().as_u16();
         let total = self.item.content_length;
@@ -325,6 +329,30 @@ mod tests {
     }
 
     #[test]
+    fn a_file_is_asked_for_in_windows() {
+        let size = WINDOW + 4;
+        let data: Vec<_> = (0..size).map(|i| (i % 251) as u8).collect();
+        let part = |a: u64, b: u64| {
+            (
+                format!(
+                    "206 Partial Content\r\nContent-Range: bytes {a}-{}/{size}\r\nContent-Length: {}",
+                    b - 1,
+                    b - a
+                ),
+                data[a as usize..b as usize].to_vec(),
+            )
+        };
+        let (url, worker) = origin(vec![part(0, WINDOW), part(WINDOW, size)]);
+        let mut d = fixture(url, size);
+        // One read across the edge between the two.
+        let actual = d.block(0, size - 1, &AtomicBool::new(false), |_| panic!()).unwrap();
+        assert_eq!(actual, data);
+        let requests = worker.join().unwrap();
+        assert!(requests[0].contains(&format!("range: bytes=0-{}\r", WINDOW - 1)));
+        assert!(requests[1].contains(&format!("range: bytes={WINDOW}-{}\r", size - 1)));
+    }
+
+    #[test]
     fn disconnect_resumes_from_the_first_uncommitted_block() {
         let (url, worker) = origin(vec![
             ("200 OK\r\nContent-Length: 8".into(), b"abcdX".to_vec()),
@@ -445,5 +473,97 @@ mod tests {
         assert!(d.block(4, 7, &AtomicBool::new(true), |_| panic!()).is_err());
         assert_eq!(d.block(4, 7, &AtomicBool::new(false), |_| panic!()), Err(NetworkFault::Limited));
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn denial_at_one_mib_resumes_at_that_byte_and_respects_cooldown() {
+        let (url, worker) = origin(vec![
+            (
+                "206 Partial Content\r\nContent-Range: bytes 1048572-1048575/1048584\r\nContent-Length: 4".into(),
+                b"abcd".to_vec(),
+            ),
+            ("403 Forbidden\r\nContent-Length: 0".into(), vec![]),
+            (
+                "206 Partial Content\r\nContent-Range: bytes 1048576-1048579/1048584\r\nContent-Length: 4".into(),
+                b"efgh".to_vec(),
+            ),
+            ("403 Forbidden\r\nContent-Length: 0".into(), vec![]),
+        ]);
+        let mut d = fixture(url, 1048584);
+        let stop = AtomicBool::new(false);
+        let mut fresh = d.item.clone();
+        fresh.url.push_str("?renewed");
+        assert_eq!(d.block(1048572, 1048575, &stop, |_| panic!()).unwrap(), b"abcd");
+        assert_eq!(d.block(1048576, 1048579, &stop, |_| Ok(fresh.clone())).unwrap(), b"efgh");
+        assert_eq!(d.block(1048580, 1048583, &stop, |_| panic!()), Err(NetworkFault::Denied));
+        let requests = worker.join().unwrap();
+        assert!(requests[1..3].iter().all(|r| r.contains("range: bytes=1048576-")));
+        assert!(requests[2].starts_with("get /audio?renewed "));
+    }
+
+    #[test]
+    fn authentication_and_rate_limits_stop_even_after_a_refresh() {
+        for (status, expected) in [
+            ("401 Unauthorized", NetworkFault::Denied),
+            ("429 Too Many Requests", NetworkFault::Limited),
+        ] {
+            let (url, worker) = origin(vec![
+                ("410 Gone\r\nContent-Length: 0".into(), vec![]),
+                (format!("{status}\r\nContent-Length: 0"), vec![]),
+            ]);
+            let mut d = fixture(url, 4);
+            let mut next = d.item.clone();
+            next.url.push_str("?renewed");
+            assert_eq!(d.block(0, 3, &AtomicBool::new(false), |_| Ok(next.clone())), Err(expected));
+            assert_eq!(worker.join().unwrap().len(), 2);
+        }
+    }
+
+    // Run explicitly with --ignored --nocapture. No login, signed URLs in output or saved media.
+    #[test]
+    #[ignore = "uses live YouTube endpoints"]
+    fn live_speech_ranges() {
+        let yt = crate::youtube::YouTube::new();
+        let mut failures = Vec::new();
+        for id in ["jNQXAC9IVRw", "J7DzL2_Na80"] {
+            let stream = match yt.resolve(id) {
+                Ok(s) => s,
+                Err(e) => {
+                    let http = e.downcast_ref::<reqwest::Error>();
+                    eprintln!(
+                        "sample={id} stage=resolve denied={} status={:?} timeout={} connect={}",
+                        e.is::<crate::youtube::PlaybackDenied>(),
+                        http.and_then(|e| e.status()),
+                        http.is_some_and(|e| e.is_timeout()),
+                        http.is_some_and(|e| e.is_connect())
+                    );
+                    failures.push(id);
+                    continue;
+                }
+            };
+            let size = stream.content_length;
+            let mut reader = Delivery::new(yt.client(), stream);
+            let stop = AtomicBool::new(false);
+            let offsets = if size > 2 * 1024 * 1024 {
+                (0..6).map(|n| n * WINDOW).chain([size / 2, size - 4096]).collect::<Vec<_>>()
+            } else {
+                (0..size).step_by(WINDOW as usize).collect()
+            };
+            for start in offsets {
+                let end = (start + WINDOW).min(size) - 1;
+                let result = reader.block(start, end, &stop, |video| yt.refresh_stream(video));
+                eprintln!(
+                    "sample={id} stage=read offset={start} length={size} result={:?} refreshed={}",
+                    result.as_ref().map(Vec::len),
+                    reader.last_refresh.is_some()
+                );
+                if result.is_err() {
+                    failures.push(id);
+                    break;
+                }
+                assert_eq!(result.unwrap().len() as u64, end - start + 1);
+            }
+        }
+        assert!(failures.is_empty(), "live sample failures: {failures:?}");
     }
 }

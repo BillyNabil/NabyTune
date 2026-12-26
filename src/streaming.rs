@@ -125,7 +125,7 @@ pub fn open(
         stream.bitrate,
         stream.length,
         progress.clone(),
-        move |start, end, stop| reader.block(start, end, stop, |id| provider.resolve(id)),
+        move |start, end, stop| reader.block(start, end, stop, |id| provider.refresh_stream(id)),
     )
     .map_err(|e| e.to_string())?;
     let window = Window::new(stream.content_length, cancel.clone(), move |start, _| ahead.block(start));
