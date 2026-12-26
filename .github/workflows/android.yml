@@ -30,11 +30,13 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: flutter/flutter
-          ref: fd84ba6db81a704a5cc59ea539c3ecc244c930b3
+          ref: refs/tags/3.50.4
           path: flutter-sdk
           persist-credentials: false
       - name: Add Flutter tools
-        run: echo "$GITHUB_WORKSPACE/flutter-sdk/bin" >> "$GITHUB_PATH"
+        run: |
+          test "$(git -C flutter-sdk rev-parse HEAD)" = fd84ba6db81a704a5cc59ea539c3ecc244c930b3
+          echo "$GITHUB_WORKSPACE/flutter-sdk/bin" >> "$GITHUB_PATH"
       - name: Test the Flutter client
         working-directory: nabytune_flutter
         run: |
