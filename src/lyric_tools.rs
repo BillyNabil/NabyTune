@@ -31,8 +31,8 @@ impl Preferences {
     }
     pub fn font(&self) -> &'static str {
         match self.family {
-            1 => "Georgia",
-            2 => "Bahnschrift",
+            1 => crate::fonts::family("Georgia"),
+            2 => crate::fonts::family("Bahnschrift"),
             _ => display_font(),
         }
     }

@@ -17,5 +17,9 @@ BiniLyrics, [BetterLyrics](https://github.com/better-lyrics/better-lyrics),
 [LyricsPlus](https://github.com/ibratabian17/YouLyPlus), [Unison](https://unison.boidu.dev),
 [KuGou](https://www.kugou.com), [LRCLIB](https://lrclib.net) and YouTube Music.
 
+On Linux, where Windows' fonts are missing, NabyTune carries [Inter](https://rsms.me/inter/)
+(SIL Open Font License) and the icons it uses from [Uno Fluent Icons](https://github.com/unoplatform/uno.fonts)
+(Apache License 2.0); their licences are in `assets/fonts`.
+
 NabyTune also uses open-source Rust libraries (GPUI, rodio, symphonia, lindera, reqwest and
 others); their licences come with their crates (see `Cargo.lock` for the full list).

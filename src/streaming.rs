@@ -134,7 +134,12 @@ pub fn open(
         Err(e) if progress.network_fault().is_some() || nabytune::loading::stopped() || cancel.load(Ordering::Acquire) => return Err(e),
         Err(_) => {
             // Missing early metadata, or a host that ignored byte ranges.
-            let bytes = stream.download(http, cancel).map_err(|e| e.to_string())?;
+            let bytes = stream.download(http, cancel).map_err(|e| {
+                if let Some(fault) = crate::youtube::playback_fault(&e) {
+                    progress.set_network_fault(Some(fault));
+                }
+                "could not load the audio fallback".to_owned()
+            })?;
             AudioSource::new(bytes)?
         }
     };

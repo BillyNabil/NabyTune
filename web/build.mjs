@@ -13,7 +13,7 @@ await writeFile('dist/site.css',(await read('dist/site.css')).replaceAll('../ass
 const domain=process.env.VERCEL_PROJECT_PRODUCTION_URL;
 const origin=domain&&/^[a-z0-9.-]+$/i.test(domain)?'https://'+domain+'/':'';
 const source='https://github.com/BillyNabil/NabyTune';
-const version='0.4.3';
+const version='0.4.4';
 const notes=source+'/releases/tag/v'+version;
 const download=source+'/releases/download/v'+version+'/';
 const product={

@@ -14,6 +14,7 @@ pub(crate) struct Playback {
     started: bool,
     terminal: bool,
     media_playing: bool,
+    media_told: Option<Instant>,
     restoring: bool,
     retry_from: Option<Duration>,
     access_denied: bool,
@@ -496,7 +497,12 @@ impl NabyTune {
         let fault = self.playback.progress.as_ref().and_then(|p| p.network_fault());
         self.playback.access_denied = fault == Some(loading::NetworkFault::Denied);
         let message = match fault {
-            Some(loading::NetworkFault::Denied) => t("Playback denied by YouTube."),
+            Some(loading::NetworkFault::Denied) => {
+                match self.playback.progress.as_ref().map(|p| p.stage()) {
+                    Some(loading::AUDIO | loading::DECODE) => t("YouTube denied the audio stream."),
+                    _ => t("YouTube denied playback before the track started."),
+                }
+            }
             Some(loading::NetworkFault::Limited) => t("YouTube is limiting requests. Please retry later."),
             Some(loading::NetworkFault::Timeout) => t("The music server timed out. Press Play to retry."),
             Some(loading::NetworkFault::Interrupted) => t("Audio connection interrupted. Press Play to resume."),
@@ -581,7 +587,12 @@ impl NabyTune {
             None if status.ready && self.playback_error.take().is_some() => cx.notify(),
             _ => {}
         }
-        if self.playback.media_playing != self.playback_active() {
+        // MPRIS is asked where the song is, and answers with what it was last told.
+        #[cfg(not(windows))]
+        let stale = self.playback_active() && self.playback.media_told.is_none_or(|at| at.elapsed() >= Duration::from_secs(1));
+        #[cfg(windows)]
+        let stale = false;
+        if stale || self.playback.media_playing != self.playback_active() {
             self.report_media(status.position);
             cx.notify();
         }
@@ -676,6 +687,7 @@ impl NabyTune {
     pub(crate) fn report_media(&mut self, position: Duration) {
         let playing = self.playback_active();
         self.playback.media_playing = playing;
+        self.playback.media_told = Some(Instant::now());
         if let Some(media) = &mut self.media {
             media.state(playing, position);
         }

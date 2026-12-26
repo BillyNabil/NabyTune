@@ -16,7 +16,24 @@ pub(crate) struct ProxyForm {
 
 impl ProxyForm {
     pub(crate) fn new(cx: &mut Context<NabyTune>) -> Self {
-        let saved = Config::load();
+        #[cfg(target_os = "linux")]
+        {
+            let mut form = Self::from_saved(Ok(Config::default()), cx);
+            if Config::needs_unlock() {
+                form.status = "Waiting for the system keyring to open your sign-in…";
+                form.busy = true;
+            }
+            form
+        }
+        #[cfg(not(target_os = "linux"))]
+        Self::from_saved(Config::load(), cx)
+    }
+
+    pub(crate) fn loading(&self) -> bool {
+        self.busy
+    }
+
+    fn from_saved(saved: anyhow::Result<Config>, cx: &mut Context<NabyTune>) -> Self {
         let status = if saved.is_err() {
             "Network blocked. Save your proxy settings again."
         } else {
@@ -65,6 +82,28 @@ impl ProxyForm {
 }
 
 impl NabyTune {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn restore_proxy(&mut self, cx: &mut Context<Self>) {
+        self.proxy.busy = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let saved = cx.background_executor().spawn(async { Config::restore() }).await;
+            let _ = this.update(cx, |app, cx| {
+                let ready = saved.is_ok();
+                app.proxy = ProxyForm::from_saved(saved, cx);
+                if ready {
+                    app.connect_addons(cx);
+                    app.resume_blend();
+                    app.load_feed(cx);
+                    app.reload_network_audio(cx);
+                    app.unlock_account(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn apply_proxy(&mut self, test: bool, cx: &mut Context<Self>) {
         if self.proxy.busy {
             return;
@@ -133,7 +172,27 @@ impl NabyTune {
                 t("Optional. Leave both fields empty for no authentication."),
                 form.username.clone(),
             ));
-            rows.push(row("Password", t("Encrypted for your Windows account."), form.password.clone()));
+            rows.push(row(
+                "Password",
+                t(if cfg!(windows) {
+                    "Encrypted for your Windows account."
+                } else {
+                    "Kept the same way as your sign-in."
+                }),
+                form.password.clone(),
+            ));
+        }
+        #[cfg(target_os = "linux")]
+        if form.status == "Network blocked. Save your proxy settings again." && !form.enabled {
+            rows.push(row(
+                "Network",
+                t(form.status),
+                button("proxy-retry", "\u{E72C}", t("Try again"), true).on_click(cx.listener(|app, _, _, cx| {
+                    if !app.proxy.busy {
+                        app.restore_proxy(cx);
+                    }
+                })),
+            ));
         }
         let buttons = div()
             .flex()
@@ -150,7 +209,11 @@ impl NabyTune {
         let hint = if !form.status.is_empty() {
             form.status
         } else if form.enabled && !form.username.read(cx).text().is_empty() {
-            "WebView2 sign-in requires a proxy without authentication."
+            if cfg!(windows) {
+                "WebView2 sign-in requires a proxy without authentication."
+            } else {
+                "Sign-in requires a proxy without authentication."
+            }
         } else {
             "Changing the route reconnects online playback."
         };

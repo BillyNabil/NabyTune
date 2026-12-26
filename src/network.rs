@@ -121,6 +121,21 @@ impl Config {
         Self::read_at(&Self::path()?)
     }
 
+    // A keyring prompt must never run while creating a GPUI window. Until a saved
+    // route has been opened, even early artwork and update requests must stay offline.
+    #[cfg(target_os = "linux")]
+    pub fn needs_unlock() -> bool {
+        Self::path().and_then(|p| Ok(p.try_exists()?)).unwrap_or(true)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn restore() -> Result<Self> {
+        let config = Self::load()?;
+        let clients = Clients::new(&config)?;
+        *routes().write().unwrap_or_else(|e| e.into_inner()) = clients;
+        Ok(config)
+    }
+
     fn write_at(&self, path: &Path) -> Result<()> {
         self.validate()?;
         let bytes = serde_json::to_vec(&(1u8, self.enabled, &self.host, self.port, &self.username, &self.password))?;
@@ -132,9 +147,12 @@ impl Config {
     pub fn apply(&self) -> Result<()> {
         self.validate()?;
         let clients = Clients::new(self)?;
-        let mut active = routes().write().unwrap_or_else(|e| e.into_inner());
+        // Serialize saves separately from readers while the keyring is prompting.
+        static SAVING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _save = SAVING.lock().unwrap_or_else(|e| e.into_inner());
+        let active = routes();
         self.write_at(&Self::path()?)?;
-        *active = clients;
+        *active.write().unwrap_or_else(|e| e.into_inner()) = clients;
         Ok(())
     }
 }
@@ -170,6 +188,14 @@ impl Clients {
 fn routes() -> &'static RwLock<Clients> {
     static ACTIVE: OnceLock<RwLock<Clients>> = OnceLock::new();
     ACTIVE.get_or_init(|| {
+        #[cfg(target_os = "linux")]
+        {
+            if Config::needs_unlock() {
+                return RwLock::new(Clients::blocked());
+            }
+            RwLock::new(Clients::new(&Config::default()).unwrap_or_else(|_| Clients::blocked()))
+        }
+        #[cfg(not(target_os = "linux"))]
         RwLock::new(
             Config::load()
                 .and_then(|config| Clients::new(&config))

@@ -5,4 +5,5 @@ pub mod profile;
 pub mod transport;
 pub mod writer;
 pub mod network;
+#[cfg_attr(not(windows), path = "secrets_linux.rs")]
 pub mod secrets;

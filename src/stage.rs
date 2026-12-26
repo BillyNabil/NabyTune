@@ -433,7 +433,7 @@ impl NabyTune {
                 .justify_center()
                 .font_family(icon_font())
                 .text_size(px(10.0))
-                .window_control_area(area)
+                .frame_area(area)
                 .hover(move |s| if close { s.bg(rgb(0xc42b1c)) } else { s.bg(rgba(SUBTLE_STRONG)) })
                 .child(glyph)
         };
@@ -457,7 +457,7 @@ impl NabyTune {
                     .items_center()
                     .gap(px(8.0))
                     .opacity(0.62)
-                    .window_control_area(WindowControlArea::Drag)
+                    .frame_area(WindowControlArea::Drag)
                     .child(
                         div()
                             .flex()
@@ -466,7 +466,7 @@ impl NabyTune {
                             .child(div().font_family(display_font()).font_weight(FontWeight::SEMIBOLD).child("Naby"))
                             .child(
                                 div()
-                                    .font_family("Georgia")
+                                    .font_family(crate::fonts::family("Georgia"))
                                     .italic()
                                     .text_size(px(16.0))
                                     .text_color(rgba(0xffffffd9))
@@ -485,21 +485,15 @@ impl NabyTune {
                 this.set_full_screen(false);
                 cx.notify();
             })))
-            .child(
-                div()
-                    .id("stage-drag")
-                    .flex_1()
-                    .h_full()
-                    .window_control_area(WindowControlArea::Drag),
-            )
-            .child(
+            .child(div().id("stage-drag").flex_1().h_full().frame_area(WindowControlArea::Drag))
+            .children((!crate::window_frame::framed_by_system(window)).then(|| {
                 div()
                     .flex()
                     .self_start()
                     .child(caption("s-min", "\u{E921}", WindowControlArea::Min, false))
                     .child(caption("s-max", "\u{E922}", WindowControlArea::Max, false))
-                    .child(caption("s-close", "\u{E8BB}", WindowControlArea::Close, true)),
-            );
+                    .child(caption("s-close", "\u{E8BB}", WindowControlArea::Close, true))
+            }));
 
         let lyric_style = |text: f32, anchor: f32| LyricStyle {
             text,

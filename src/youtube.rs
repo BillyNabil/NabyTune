@@ -696,6 +696,7 @@ impl YouTube {
                 Err(e) => {
                     let code = e.downcast_ref::<reqwest::Error>().and_then(|e| e.status()).map(|s| s.as_u16());
                     crate::audio::log(format!("player lookup failed status={code:?} denied={}", e.is::<PlaybackDenied>()));
+                    if access_denied(&e) { return Err(e); }
                     failed.push(e);
                 }
             }
@@ -1494,9 +1495,26 @@ impl Stream {
     }
 }
 
+/// Preserve the reason at every lookup, including alternate search, decoder
+/// restarts and a metadata refresh. Only this category may cross into the UI.
+pub(crate) fn playback_fault(error: &anyhow::Error) -> Option<nabytune::loading::NetworkFault> {
+    use nabytune::loading::NetworkFault;
+    if error.is::<PlaybackDenied>() {
+        return Some(NetworkFault::Denied);
+    }
+    let http = error.downcast_ref::<reqwest::Error>()?;
+    Some(match http.status().map(|s| s.as_u16()) {
+        Some(401 | 403 | 410) => NetworkFault::Denied,
+        Some(429) => NetworkFault::Limited,
+        Some(408 | 504) => NetworkFault::Timeout,
+        _ if http.is_timeout() => NetworkFault::Timeout,
+        _ => NetworkFault::Interrupted,
+    })
+}
+
 fn access_denied(error: &anyhow::Error) -> bool {
-    error.downcast_ref::<reqwest::Error>().and_then(|e| e.status())
-        .is_some_and(|s| matches!(s.as_u16(), 401 | 403 | 410 | 429))
+    use nabytune::loading::NetworkFault;
+    matches!(playback_fault(error), Some(NetworkFault::Denied | NetworkFault::Limited))
 }
 
 fn check_cancelled(cancel: &std::sync::atomic::AtomicBool) -> Result<()> {

@@ -34,9 +34,23 @@ impl NabyTune {
 
     /// Every tick (a few times a second).
     pub(crate) fn tick_integrations(&mut self, cx: &mut Context<Self>) {
+        #[cfg(not(windows))]
+        if crate::window_frame::asked_to_end() {
+            self.save_session();
+            self.finish();
+            crate::window_frame::quit(cx);
+            return;
+        }
+        #[cfg(not(windows))]
+        for token in crate::instance::asked() {
+            crate::main_window::show(token, cx);
+        }
         for event in self.tray.as_ref().map(|t| t.events()).unwrap_or_default() {
             match event {
+                #[cfg(windows)]
                 tray::TrayEvent::Show => show_window(self.hwnd),
+                #[cfg(not(windows))]
+                tray::TrayEvent::Show(token) => crate::main_window::show(token, cx),
                 tray::TrayEvent::PlayPause => self.toggle(cx),
                 tray::TrayEvent::Next => self.skip(1, cx),
                 tray::TrayEvent::Previous => self.skip(-1, cx),
@@ -46,7 +60,7 @@ impl NabyTune {
                     self.retry_listens(true);
                     crate::writer::disk().flush();
                     self.install_on_exit();
-                    cx.quit();
+                    crate::window_frame::quit(cx);
                 }
             }
             cx.notify();
@@ -65,7 +79,11 @@ impl NabyTune {
         }
         self.retry_listens(false);
         self.listen_tick();
-        if let Some(tray) = &self.tray { tray.set_playing(self.playback_active()); }
+        let active = self.playback_active();
+        if self.tray_playing != active {
+            self.tray_playing = active;
+            if let Some(tray) = &self.tray { tray.set_playing(active); }
+        }
         self.update_presence();
         if self.playing && self.session_saved.elapsed() > Duration::from_secs(10) {
             self.save_session();
@@ -127,33 +145,36 @@ impl NabyTune {
         }
         self.tray = tray::Tray::new(include_bytes!("../assets/nabytune.ico"));
         self.update_tray();
-        // The close button: to the tray when asked to (and there is one), else quit.
-        let this = cx.weak_entity();
-        window.on_window_should_close(cx, move |_, cx| {
-            let hide = this.update(cx, |app, _| {
-                app.save_session();
-                app.close_to_tray && app.tray.is_some()
-            });
-            match hide {
-                Ok(true) => {
-                    if let Ok(hwnd) = this.read_with(cx, |app, _| app.hwnd) {
-                        hide_window(hwnd);
+        self.watch_close(window, cx);
+        #[cfg(not(windows))]
+        {
+            // The page's own close button (window_frame.rs): the compositor isn't asked.
+            let this = cx.weak_entity();
+            gpui::App::on_action(cx, move |_: &crate::CloseWindow, cx: &mut gpui::App| {
+                let hide = this.update(cx, |app, _| {
+                    app.save_session();
+                    if !app.hides_to_tray() {
+                        app.finish();
                     }
-                    false
+                    app.hides_to_tray()
+                });
+                if hide.unwrap_or(false) {
+                    crate::main_window::close_to_tray(cx);
+                } else {
+                    crate::window_frame::quit(cx);
                 }
-                // Closing the main window ends NabyTune, the mini player with it.
-                _ => {
-                    let _ = this.update(cx, |app, _| {
-                        app.listen_flush();
-                        app.retry_listens(true);
-                        app.install_on_exit();
-                    });
-                    crate::writer::disk().flush();
-                    cx.quit();
-                    true
+            });
+            // The wallpaper behind Mica, looked at again now and then: it may change.
+            cx.spawn(async move |this, cx| loop {
+                let wanted = this.read_with(cx, |app, _| matches!(app.material, crate::Material::Mica | crate::Material::MicaAlt));
+                let Ok(wanted) = wanted else { break };
+                if wanted && cx.background_executor().spawn(async { crate::mica::refresh() }).await {
+                    let _ = this.update(cx, |_, cx| cx.notify());
                 }
-            }
-        });
+                cx.background_executor().timer(Duration::from_secs(if wanted { 10 } else { 1 })).await;
+            })
+            .detach();
+        }
         self.audio.eq().set(self.eq_on, self.eq_gains);
         // The music folders, read again (new files show).
         self.scan_local(cx);
@@ -162,6 +183,50 @@ impl NabyTune {
         if settings::get("desk_lyrics").is_some_and(|v| v == "1") {
             self.open_desktop_lyrics(cx);
         }
+    }
+
+    /// The close button: to the tray when asked to (and there is one), else quit.
+    pub(crate) fn watch_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let this = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            let hide = this.update(cx, |app, _| {
+                app.save_session();
+                app.hides_to_tray()
+            });
+            match hide {
+                #[cfg(not(windows))]
+                Ok(true) => {
+                    crate::main_window::hiding(window);
+                    true
+                }
+                #[cfg(windows)]
+                Ok(true) => {
+                    let _ = window;
+                    if let Ok(hwnd) = this.read_with(cx, |app, _| app.hwnd) {
+                        hide_window(hwnd);
+                    }
+                    false
+                }
+                // Closing the main window ends NabyTune, the mini player with it.
+                _ => {
+                    let _ = this.update(cx, |app, _| app.finish());
+                    crate::window_frame::quit(cx);
+                    true
+                }
+            }
+        });
+    }
+
+    fn hides_to_tray(&self) -> bool {
+        self.close_to_tray && self.tray.as_ref().is_some_and(|t| t.available())
+    }
+
+    /// What has to be on disk before NabyTune ends.
+    fn finish(&mut self) {
+        self.listen_flush();
+        self.retry_listens(true);
+        self.install_on_exit();
+        crate::writer::disk().flush();
     }
 
     pub(crate) fn update_tray(&self) {
@@ -213,6 +278,7 @@ impl NabyTune {
 
 }
 
+#[cfg(windows)]
 pub(crate) fn show_window(hwnd: isize) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW};
     if hwnd == 0 {
@@ -225,6 +291,10 @@ pub(crate) fn show_window(hwnd: isize) {
     }
 }
 
+#[cfg(not(windows))]
+pub(crate) fn minimize_window(_hwnd: isize) {}
+
+#[cfg(windows)]
 pub(crate) fn minimize_window(hwnd: isize) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_MINIMIZE};
     if hwnd != 0 {
@@ -234,6 +304,7 @@ pub(crate) fn minimize_window(hwnd: isize) {
     }
 }
 
+#[cfg(windows)]
 pub(crate) fn hide_window(hwnd: isize) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
     if hwnd != 0 {

@@ -61,6 +61,13 @@ pub fn icon_control(d: gpui::Stateful<gpui::Div>, id: &'static str) -> gpui::Sta
     control(d, label).tooltip(move |_, cx| cx.new(|_| Hint(label.into())).into())
 }
 
+#[cfg(not(windows))]
+pub fn is_visible(_hwnd: isize) -> bool {
+    // Wayland tells a covered window nothing but to draw no more, which GPUI follows by itself.
+    !crate::main_window::hidden()
+}
+
+#[cfg(windows)]
 pub fn is_visible(hwnd: isize) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
     unsafe { IsIconic(hwnd as _) == 0 && IsWindowVisible(hwnd as _) != 0 }

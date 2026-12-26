@@ -24,11 +24,11 @@ impl NabyTune {
                 .justify_center()
                 .font_family(icon_font())
                 .text_size(crate::controls::text(10.0))
-                .window_control_area(area)
+                .frame_area(area)
                 .hover(move |s| if close { s.bg(rgb(0xc42b1c)) } else { s.bg(rgba(SUBTLE_STRONG)) })
                 .child(glyph)
         };
-        let drag = |id: &'static str| div().id(id).flex_1().min_w(px(16.0)).h_full().window_control_area(WindowControlArea::Drag);
+        let drag = |id: &'static str| div().id(id).flex_1().min_w(px(16.0)).h_full().frame_area(WindowControlArea::Drag);
         let tab = |id: &'static str, label: &'static str, this: Tab, current: Tab| {
             let active = this == current;
             controls::control(div().id(id), label).aria_selected(active)
@@ -73,7 +73,7 @@ impl NabyTune {
                     .items_center()
                     .gap(px(10.0))
                     .pr(px(if compact { 6. } else { 20. }))
-                    .window_control_area(WindowControlArea::Drag)
+                    .frame_area(WindowControlArea::Drag)
                     .child(brand_mark(18.0))
                     .child(
                         div()
@@ -81,7 +81,7 @@ impl NabyTune {
                             .items_baseline()
                             .text_size(crate::controls::text(15.0))
                             .child(div().font_family(display_font()).font_weight(FontWeight::SEMIBOLD).child("Naby"))
-                            .child(div().font_family("Georgia").italic().text_size(crate::controls::text(16.0)).text_color(rgba(0xffffffb3)).child("Tune")),
+                            .child(div().font_family(crate::fonts::family("Georgia")).italic().text_size(crate::controls::text(16.0)).text_color(rgba(0xffffffb3)).child("Tune")),
                     ),
             )
             .child(tab("tab-home", t("Home"), Tab::Home, self.tab).on_click(cx.listener(|this, _, _, cx| {
@@ -128,14 +128,14 @@ impl NabyTune {
                         cx.notify();
                     })),
             )
-            .child(
+            .children((!crate::window_frame::framed_by_system(window)).then(|| {
                 div()
                     .flex()
                     .self_start()
                     .child(caption("min", "\u{E921}", WindowControlArea::Min, false))
                     .child(caption("max", "\u{E922}", WindowControlArea::Max, false))
-                    .child(caption("close", "\u{E8BB}", WindowControlArea::Close, true)),
-            )
+                    .child(caption("close", "\u{E8BB}", WindowControlArea::Close, true))
+            }))
     }
 
     pub(crate) fn up_next_panel(&mut self, cx: &mut Context<Self>) -> AnyElement {

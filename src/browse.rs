@@ -238,20 +238,29 @@ impl NabyTune {
         cx.spawn(async move |this, cx| {
             let worker_cancel = cancel.clone();
             let result = cx.background_executor().spawn(async move { account::sign_in(&worker_cancel, i18n::language()) }).await;
+            let prepared = match result {
+                Ok(Some(cookie)) if !cancel.load(std::sync::atomic::Ordering::Acquire) => {
+                    cx.background_executor().spawn(async move { account::PreparedSession::prepare(&cookie).map(Some) }).await
+                }
+                Ok(_) => Ok(None),
+                Err(e) => Err(e),
+            };
             let _ = this.update(cx, |app, cx| {
                 app.sign_in_cancel = None;
-                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                if cancel.load(std::sync::atomic::Ordering::Acquire) {
                     cx.notify();
                     return;
                 }
-                match result.and_then(|cookie| {
-                    if let Some(cookie) = &cookie {
-                        account::save(cookie)?;
-                    }
-                    Ok(cookie)
+                // This update is synchronous with Cancel and Sign out.
+                match prepared.and_then(|session| match session {
+                    Some(session) => session.commit(&cancel),
+                    None => Ok(None),
                 }) {
-                    Ok(Some(cookie)) => {
-                        let Some(profile) = profile::Profile::parse(&cookie) else { return };
+                    Ok(Some(profile)) => {
+                        #[cfg(not(windows))]
+                        {
+                            app.account_locked = false;
+                        }
                         app.change_profile(Some(profile), cx);
                         app.load_account(cx);
                         app.load_feed(cx);
@@ -267,9 +276,41 @@ impl NabyTune {
         .detach();
     }
 
+    /// Opens the session saved behind the system keyring, which may take its owner's password
+    /// or card: the app is there meanwhile, as a guest.
+    #[cfg(not(windows))]
+    pub(crate) fn unlock_account(&mut self, cx: &mut Context<Self>) {
+        if !account::locked() {
+            return;
+        }
+        self.account_locked = true;
+        self.account_error = None;
+        let revision = self.account_revision;
+        cx.spawn(async move |this, cx| {
+            let found = cx.background_executor().spawn(async { account::load() }).await;
+            let _ = this.update(cx, |app, cx| {
+                // Signed in or out while the keyring was asking.
+                if app.account_revision != revision || !app.account_locked {
+                    return;
+                }
+                match found {
+                    Ok(profile) => {
+                        app.account_locked = false;
+                        app.change_profile(Some(profile), cx);
+                        app.load_account(cx);
+                        app.load_feed(cx);
+                    }
+                    Err(e) => app.account_error = Some(format!("{e:#}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(crate) fn cancel_sign_in(&mut self, cx: &mut Context<Self>) {
         if let Some(cancel) = &self.sign_in_cancel {
-            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            cancel.store(true, std::sync::atomic::Ordering::Release);
             cx.notify();
         }
     }
@@ -279,6 +320,10 @@ impl NabyTune {
         if let Err(error) = account::sign_out() {
             self.note(tf("Couldn't sign out: {}", &[&format!("{error:#}")]), cx);
             return;
+        }
+        #[cfg(not(windows))]
+        {
+            self.account_locked = false;
         }
         cx.background_executor().spawn(async { account::clear_legacy_browser_data() }).detach();
         self.change_profile(None, cx);

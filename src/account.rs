@@ -1,6 +1,7 @@
 //! The YouTube Music account: signing in through naby-login.exe (Google's own page), and
 //! the session it hands back, kept encrypted for this Windows user (DPAPI) in
-//! %APPDATA%\NabyTune\account.bin. Requests are signed as music.youtube.com signs its own:
+//! %APPDATA%\NabyTune\account.bin (on Linux, with a key from the system keyring: see
+//! secrets_linux.rs). Requests are signed as music.youtube.com signs its own:
 //! the cookies, and `Authorization: SAPISIDHASH <time>_<sha1(time SAPISID origin)>`.
 
 use std::io::Read;
@@ -20,9 +21,9 @@ fn path() -> Option<PathBuf> {
 /// naby-login.exe, beside NabyTune's own exe.
 fn helper() -> Result<PathBuf> {
     let me = std::env::current_exe()?;
-    let helper = me.with_file_name("naby-login.exe");
+    let helper = me.with_file_name(if cfg!(windows) { "naby-login.exe" } else { "naby-login" });
     if !helper.exists() {
-        bail!("naby-login.exe is missing beside {}", me.display());
+        bail!("the sign-in helper is missing beside {}", me.display());
     }
     Ok(helper)
 }
@@ -39,7 +40,13 @@ impl SignInIssue {
     pub fn message(&self) -> &'static str {
         match self {
             Self::Timeout => "Sign-in timed out. Please try again.",
+            #[cfg(not(windows))]
+            Self::WebView => "Couldn't open the sign-in window. Check that WebKitGTK (webkit2gtk-4.1) is installed, then try again.",
+            #[cfg(windows)]
             Self::WebView => "Couldn't open the sign-in window. Check that Microsoft Edge WebView2 is installed, then try again.",
+            #[cfg(not(windows))]
+            Self::Proxy => "Sign-in requires a proxy without authentication.",
+            #[cfg(windows)]
             Self::Proxy => "Check your proxy settings. WebView2 sign-in requires a SOCKS5 proxy without authentication.",
             Self::MissingSession => "YouTube Music did not return a session. Please try again.",
         }
@@ -112,18 +119,43 @@ pub fn clear_legacy_browser_data() {
     }
 }
 
-pub fn save(cookie: &str) -> Result<()> {
-    let path = path().context("no %APPDATA%")?;
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    nabytune::writer::atomic_write(&path, &protect(cookie.as_bytes(), true)?)?;
-    Ok(())
+/// A keyring may block. Only prepare the protected bytes on the worker. The UI
+/// rechecks the current request before committing the file and changing profiles.
+pub struct PreparedSession {
+    profile: nabytune::profile::Profile,
+    sealed: Vec<u8>,
 }
 
-pub fn load() -> Option<nabytune::profile::Profile> {
-    let sealed = std::fs::read(path()?).ok()?;
-    nabytune::profile::Profile::parse(&String::from_utf8(protect(&sealed, false).ok()?).ok()?)
+impl PreparedSession {
+    pub fn prepare(cookie: &str) -> Result<Self> {
+        let profile = nabytune::profile::Profile::parse(cookie).context(SignInIssue::MissingSession)?;
+        Ok(Self { profile, sealed: protect(cookie.as_bytes(), true)? })
+    }
+
+    pub fn commit(self, cancelled: &AtomicBool) -> Result<Option<nabytune::profile::Profile>> {
+        self.commit_at(&path().context("no %APPDATA%")?, cancelled)
+    }
+
+    fn commit_at(self, file: &std::path::Path, cancelled: &AtomicBool) -> Result<Option<nabytune::profile::Profile>> {
+        if cancelled.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        nabytune::writer::atomic_write(file, &self.sealed)?;
+        Ok(Some(self.profile))
+    }
+}
+
+/// Whether the saved session waits for the system keyring, which may ask its owner first.
+/// Load it on a background thread in the desktop app.
+#[cfg(not(windows))]
+pub fn locked() -> bool {
+    path().is_some_and(|path| path.exists())
+}
+
+/// Restore the saved session. Linux desktop callers run this on a worker.
+pub fn load() -> Result<nabytune::profile::Profile> {
+    let session = protect(&std::fs::read(path().context("no %APPDATA%")?)?, false)?;
+    nabytune::profile::Profile::parse(&String::from_utf8(session)?).context(SignInIssue::MissingSession)
 }
 
 use nabytune::secrets::protect;
@@ -146,6 +178,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cancelled_keyring_prompt_preserves_previous_session_and_guest_state() {
+        let dir = std::env::temp_dir().join(format!("naby-cancel-save-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("account.bin");
+        for previous in [None, Some(b"previous session")] {
+            if let Some(data) = previous { std::fs::write(&file, data).unwrap(); }
+            let cancelled = AtomicBool::new(false);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let pending = std::thread::spawn(move || {
+                rx.recv().unwrap();
+                PreparedSession {
+                    profile: nabytune::profile::Profile::parse("fixture=dummy").unwrap(),
+                    sealed: b"new protected content".to_vec(),
+                }
+            });
+            cancelled.store(true, Ordering::Release);
+            tx.send(()).unwrap();
+            let result = pending.join().unwrap().commit_at(&file, &cancelled).unwrap();
+            assert!(result.is_none());
+            assert_eq!(std::fs::read(&file).ok().as_deref(), previous.map(|v| v.as_slice()));
+        }
+        std::fs::remove_file(file).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
     fn signs_with_sapisid() {
         let cookie = "PREF=x; SAPISID=abc123/def; __Secure-3PAPISID=zzz";
         // sha1("1700000000 abc123/def https://music.youtube.com")
@@ -155,6 +213,7 @@ mod tests {
         assert_eq!(cookie_value("a=1; b=2", "b"), Some("2"));
     }
 
+    #[cfg(windows)]
     #[test]
     fn seals_and_opens() {
         let sealed = protect(b"SAPISID=secret", true).unwrap();

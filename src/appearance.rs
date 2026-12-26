@@ -4,6 +4,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use gpui::Window;
+#[cfg(windows)]
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 /// NabyTune's own lime, the accent until another is picked.
@@ -127,7 +128,13 @@ pub fn cover_colour() -> Option<u32> {
     Some(COVER.load(Ordering::Relaxed)).filter(|c| *c != 0)
 }
 
+#[cfg(not(windows))]
+pub fn system_accent() -> Option<u32> {
+    None
+}
+
 /// Windows' accent colour (Settings › Personalisation › Colours), as 0xRRGGBB.
+#[cfg(windows)]
 pub fn system_accent() -> Option<u32> {
     use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
     let key: Vec<u16> = "Software\\Microsoft\\Windows\\DWM\0".encode_utf16().collect();
@@ -252,8 +259,19 @@ impl Material {
         Self::ALL.into_iter().find(|m| m.key() == key)
     }
 
+    /// Acrylic is the compositor's blur (KDE and niri have one; elsewhere the window is only
+    /// see-through). Mica and Mica Alt are pictures the page draws under itself (mica.rs).
+    #[cfg(not(windows))]
+    pub fn apply(self, window: &Window) {
+        use gpui::WindowBackgroundAppearance::{Blurred, Opaque};
+        window.set_background_appearance(if self == Material::Acrylic { Blurred } else { Opaque });
+        // GPUI asks KWin for the blur; niri and others take the newer protocol.
+        crate::blur::set(window, self == Material::Acrylic);
+    }
+
     /// Asks Windows (DWM) for this material behind the window. GPUI's own switch only knows
     /// Mica and leaves it on under the others, so the system backdrop is set here directly.
+    #[cfg(windows)]
     pub fn apply(self, window: &Window) {
         use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
         // DWMWA_SYSTEMBACKDROP_TYPE: 1 none, 2 Mica, 3 Acrylic, 4 Mica Alt.
