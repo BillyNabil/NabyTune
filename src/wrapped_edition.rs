@@ -47,7 +47,9 @@ impl Print<'_> {
     }
 
     fn mark(&self, pos: Line, value: impl AsRef<str>) -> gpui::Div {
-        self.line(pos, 13., value).font_family(MONO).font_weight(FontWeight::SEMIBOLD)
+        self.line(pos, 13., value)
+            .font_family(crate::fonts::family(MONO))
+            .font_weight(FontWeight::SEMIBOLD)
     }
 
     fn title(&self, pos: Line, size: f32, value: impl AsRef<str>) -> gpui::Div {
@@ -81,7 +83,7 @@ impl Print<'_> {
         let size = w.min(h) * 0.38;
         base.child(
             self.line((0., h * 0.5 - size * 0.61, w), size, number)
-                .font_family(MONO)
+                .font_family(crate::fonts::family(MONO))
                 .text_center(),
         )
     }
@@ -234,7 +236,7 @@ pub(super) fn render(style: WrappedStyle, d: &CardData, small: bool) -> gpui::Di
                 .child(p.rule(26., 60., 428.))
                 .child(
                     p.title((26., 74., 236.), 59., &minutes)
-                        .font_family(SERIF)
+                        .font_family(crate::fonts::family(SERIF))
                         .font_weight(FontWeight::NORMAL),
                 )
                 .child(p.line((28., 149., 222.), 16., crate::i18n::minute_label(d.minutes as usize, true)))
@@ -268,7 +270,7 @@ pub(super) fn render(style: WrappedStyle, d: &CardData, small: bool) -> gpui::Di
                 .child(p.mark((26., 96., 418.), t("TOP ARTIST")))
                 .child(
                     p.title((24., 115., 432.), 64., p.lead_artist())
-                        .font_family(IMPACT)
+                        .font_family(crate::fonts::family(IMPACT))
                         .font_weight(FontWeight::NORMAL),
                 )
                 .child(p.art(0, 25., 220., 178., 178.))
@@ -322,7 +324,7 @@ pub(super) fn render(style: WrappedStyle, d: &CardData, small: bool) -> gpui::Di
                 let size = [77., 55., 43., 34., 28.][n];
                 page = page.child(
                     p.title((24., y, 432.), size, act.name.to_uppercase())
-                        .font_family(IMPACT)
+                        .font_family(crate::fonts::family(IMPACT))
                         .font_weight(FontWeight::NORMAL)
                         .text_center(),
                 );
@@ -332,10 +334,13 @@ pub(super) fn render(style: WrappedStyle, d: &CardData, small: bool) -> gpui::Di
         Postcard => p
             .sheet()
             .child(p.art(0, 18., 18., 444., 321.))
-            .child(p.line((27., 356., 423.), 15., d.label.to_uppercase()).font_family(MONO))
+            .child(
+                p.line((27., 356., 423.), 15., d.label.to_uppercase())
+                    .font_family(crate::fonts::family(MONO)),
+            )
             .child(
                 p.title((26., 388., 429.), 39., song)
-                    .font_family(SERIF)
+                    .font_family(crate::fonts::family(SERIF))
                     .font_weight(FontWeight::NORMAL)
                     .italic(),
             )
@@ -369,7 +374,7 @@ pub(super) fn render(style: WrappedStyle, d: &CardData, small: bool) -> gpui::Di
             .sheet()
             .child(
                 p.title((17., 3., 446.), 98., "WRAPPED")
-                    .font_family(IMPACT)
+                    .font_family(crate::fonts::family(IMPACT))
                     .font_weight(FontWeight::NORMAL),
             )
             .child(p.block(24., 130., 432., 6., fg))
@@ -380,7 +385,7 @@ pub(super) fn render(style: WrappedStyle, d: &CardData, small: bool) -> gpui::Di
             .child(p.title((266., 282., 191.), 48., grouped(d.plays)))
             .child(
                 p.title((20., 397., 440.), 68., artist.to_uppercase())
-                    .font_family(IMPACT)
+                    .font_family(crate::fonts::family(IMPACT))
                     .font_weight(FontWeight::NORMAL),
             )
             .child(p.line((26., 481., 426.), 20., song))
@@ -393,7 +398,7 @@ pub(super) fn render(style: WrappedStyle, d: &CardData, small: bool) -> gpui::Di
                 .child(p.art(0, 151., 118., 178., 178.))
                 .child(
                     p.title((26., 322., 428.), 28., song)
-                        .font_family(SERIF)
+                        .font_family(crate::fonts::family(SERIF))
                         .font_weight(FontWeight::NORMAL)
                         .text_center(),
                 )
@@ -405,7 +410,7 @@ pub(super) fn render(style: WrappedStyle, d: &CardData, small: bool) -> gpui::Di
                 .sheet()
                 .child(
                     p.line((36., 30., 408.), 26., "NabyTune")
-                        .font_family(TYPEWRITER)
+                        .font_family(crate::fonts::family(TYPEWRITER))
                         .font_weight(FontWeight::BOLD)
                         .text_center(),
                 )
@@ -416,8 +421,12 @@ pub(super) fn render(style: WrappedStyle, d: &CardData, small: bool) -> gpui::Di
             for (n, s) in d.songs_top.iter().enumerate() {
                 let y = 162. + n as f32 * 33.;
                 page = page
-                    .child(p.line((32., y, 312.), 17., &s.title).font_family(TYPEWRITER))
-                    .child(p.line((359., y, 89.), 17., grouped(s.plays)).font_family(TYPEWRITER).text_right());
+                    .child(p.line((32., y, 312.), 17., &s.title).font_family(crate::fonts::family(TYPEWRITER)))
+                    .child(
+                        p.line((359., y, 89.), 17., grouped(s.plays))
+                            .font_family(crate::fonts::family(TYPEWRITER))
+                            .text_right(),
+                    );
             }
             page = page.child(p.rule(32., 348., 416.));
             for (n, (label, num)) in [("SONGS", d.songs), ("ARTISTS", d.artists), ("MINUTES LISTENED", d.minutes)]
@@ -425,14 +434,16 @@ pub(super) fn render(style: WrappedStyle, d: &CardData, small: bool) -> gpui::Di
                 .enumerate()
             {
                 let y = 370. + n as f32 * 36.;
-                page = page
-                    .child(p.mark((32., y, 265.), t(label)))
-                    .child(p.line((297., y, 151.), 17., grouped(num)).font_family(TYPEWRITER).text_right());
+                page = page.child(p.mark((32., y, 265.), t(label))).child(
+                    p.line((297., y, 151.), 17., grouped(num))
+                        .font_family(crate::fonts::family(TYPEWRITER))
+                        .text_right(),
+                );
             }
             page.child(p.rule(32., 491., 416.))
                 .child(
                     p.line((32., 520., 416.), 18., p.lead_artist())
-                        .font_family(TYPEWRITER)
+                        .font_family(crate::fonts::family(TYPEWRITER))
                         .text_center(),
                 )
                 .child(p.mark((32., 550., 416.), t("TOP ARTIST")).text_center())
@@ -454,7 +465,7 @@ pub(super) fn render(style: WrappedStyle, d: &CardData, small: bool) -> gpui::Di
             let mut page = p
                 .mast()
                 .child(p.art(0, 26., 76., 428., 222.))
-                .child(p.title((26., 320., 428.), 30., song).font_family(SERIF))
+                .child(p.title((26., 320., 428.), 30., song).font_family(crate::fonts::family(SERIF)))
                 .child(p.line((27., 365., 426.), 17., artist));
             for (n, _) in d.songs_top.iter().enumerate() {
                 page = page.child(p.art(n, 26. + n as f32 * 87., 412., 80., 80.));
@@ -491,7 +502,7 @@ pub(super) fn render(style: WrappedStyle, d: &CardData, small: bool) -> gpui::Di
             .child(p.art(0, 23., 23., 434., 434.))
             .child(
                 p.title((27., 478., 420.), 28., song)
-                    .font_family(SERIF)
+                    .font_family(crate::fonts::family(SERIF))
                     .italic()
                     .font_weight(FontWeight::NORMAL),
             )
@@ -532,11 +543,16 @@ pub(super) fn render(style: WrappedStyle, d: &CardData, small: bool) -> gpui::Di
         }
         Magazine => p
             .sheet()
-            .child(p.line((21., 10., 437.), 74., "NabyTune").font_family(SERIF).italic().text_center())
+            .child(
+                p.line((21., 10., 437.), 74., "NabyTune")
+                    .font_family(crate::fonts::family(SERIF))
+                    .italic()
+                    .text_center(),
+            )
             .child(p.mark((24., 112., 151.), "WRAPPED"))
             .child(p.mark((185., 112., 269.), d.label.to_uppercase()).text_right())
             .child(p.art(0, 0., 146., 480., 294.))
-            .child(p.title((25., 453., 432.), 40., artist).font_family(SERIF))
+            .child(p.title((25., 453., 432.), 40., artist).font_family(crate::fonts::family(SERIF)))
             .child(p.rule(26., 515., 428.))
             .child(p.line((26., 536., 244.), 19., song))
             .child(

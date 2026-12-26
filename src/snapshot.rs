@@ -1,10 +1,15 @@
 //! PNG export from a dedicated Wrapped window. Windows Graphics Capture targets
 //! just that DirectComposition surface, even when another app covers it.
-use anyhow::{ensure, Context};
+use anyhow::ensure;
+#[cfg(windows)]
+use anyhow::Context;
 use image::GenericImageView;
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
 use std::sync::mpsc;
+#[cfg(windows)]
 use std::time::Duration;
+#[cfg(windows)]
 use windows_capture::{
     capture::{self, GraphicsCaptureApiHandler},
     frame::Frame,
@@ -13,8 +18,10 @@ use windows_capture::{
     window::Window,
 };
 
+#[cfg(windows)]
 struct Picture(mpsc::Sender<anyhow::Result<image::RgbaImage>>);
 
+#[cfg(windows)]
 impl GraphicsCaptureApiHandler for Picture {
     type Flags = mpsc::Sender<anyhow::Result<image::RgbaImage>>;
     type Error = String;
@@ -37,6 +44,12 @@ impl GraphicsCaptureApiHandler for Picture {
     }
 }
 
+#[cfg(not(windows))]
+pub fn capture_preview(_hwnd: isize) -> anyhow::Result<image::RgbaImage> {
+    anyhow::bail!("not available on Linux yet")
+}
+
+#[cfg(windows)]
 pub fn capture_preview(hwnd: isize) -> anyhow::Result<image::RgbaImage> {
     use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
     let mut pid = 0;
@@ -100,8 +113,30 @@ fn card_region_accepts_windows_scaling_and_excludes_padding() {
     }
 }
 
+/// The listener's Pictures folder as xdg-user-dirs has it, else ~/Pictures, else the temp folder.
+#[cfg(not(windows))]
+pub fn pictures_dir() -> PathBuf {
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+        return std::env::temp_dir();
+    };
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map_or_else(|| home.join(".config"), PathBuf::from);
+    let dirs = std::fs::read_to_string(config.join("user-dirs.dirs")).unwrap_or_default();
+    let named = dirs.lines().find_map(|l| l.trim().strip_prefix("XDG_PICTURES_DIR=")).map(|v| {
+        let v = v.trim().trim_matches('"');
+        v.strip_prefix("$HOME/").map_or_else(|| PathBuf::from(v), |rest| home.join(rest))
+    });
+    named
+        .into_iter()
+        .chain([home.join("Pictures")])
+        .find(|d| d.is_dir())
+        .unwrap_or_else(std::env::temp_dir)
+}
+
 /// The listener's Pictures folder (wherever Windows keeps it, OneDrive included), else
 /// %USERPROFILE%\Pictures, else the temp folder.
+#[cfg(windows)]
 pub fn pictures_dir() -> PathBuf {
     use windows_sys::Win32::UI::Shell::{SHGetFolderPathW, CSIDL_MYPICTURES};
     let mut buf = [0u16; 260];

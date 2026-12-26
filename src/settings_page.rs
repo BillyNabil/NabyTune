@@ -545,6 +545,21 @@ impl NabyTune {
                     pill("sign-out", "Sign out", false).on_click(cx.listener(|this, _, _, cx| this.sign_out(cx))),
                 ),
             },
+            #[cfg(not(windows))]
+            (None, false, false) if self.account_locked => row(
+                "YouTube Music",
+                self.account_error.clone().unwrap_or_else(|| t("Waiting for the system keyring to open your sign-in…").into()),
+                div()
+                    .flex()
+                    .gap_2()
+                    .children(self.account_error.is_some().then(|| {
+                        pill("unlock-account", "Try again", true).on_click(cx.listener(|this, _, _, cx| {
+                            this.unlock_account(cx);
+                            cx.notify();
+                        }))
+                    }))
+                    .child(pill("sign-in", "Sign in", false).on_click(cx.listener(|this, _, _, cx| this.sign_in(cx)))),
+            ),
             (None, false, false) => row(
                 "YouTube Music",
                 self.account_error.clone().unwrap_or_else(|| t("Sign in for your library, your playlists and a Home made for you").into()),
@@ -601,6 +616,12 @@ impl NabyTune {
                 rows.push(row("Liked songs", hint, control));
             }
         }
+        #[cfg(not(windows))]
+        rows.push(row(
+            "Keep the sign-in out of the keyring",
+            t("It is encrypted with a key from the system keyring, if there is one. With this on, it's an unencrypted file only your user can read, and the keyring is never asked"),
+            switch("secrets-in-files", self.secrets_in_files).on_click(cx.listener(|this, _, _, cx| this.keep_secrets_in_files(!this.secrets_in_files, cx))),
+        ));
         section("Account", rows)
     }
 
@@ -1331,7 +1352,7 @@ impl NabyTune {
                 ),
                 row(
                     "Keep running in the tray",
-                    if self.tray.is_some() { t("The close button hides NabyTune by the clock instead of quitting; the music goes on") } else { t("The tray icon isn't available right now") },
+                    if self.tray.as_ref().is_some_and(|t| t.available()) { t("The close button hides NabyTune by the clock instead of quitting; the music goes on") } else { t("The tray icon isn't available right now") },
                     switch("close-to-tray", self.close_to_tray).on_click(cx.listener(|this, _, _, cx| {
                         this.close_to_tray = !this.close_to_tray;
                         settings::set("close_to_tray", if this.close_to_tray { "1" } else { "0" });
@@ -1519,7 +1540,7 @@ impl NabyTune {
                         .child(t("Open folder"))
                         .on_click(cx.listener(move |_, _, _, _| {
                             if let Some(folder) = &folder {
-                                let _ = std::process::Command::new("explorer").arg(folder).spawn();
+                                let _ = std::process::Command::new(if cfg!(windows) { "explorer" } else { "xdg-open" }).arg(folder).spawn();
                             }
                         })),
                 ),

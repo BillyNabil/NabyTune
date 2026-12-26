@@ -165,6 +165,11 @@ impl Tray {
         }
     }
 
+    /// Whether the icon can be reached (always, once added; the Linux tray comes and goes).
+    pub fn available(&self) -> bool {
+        true
+    }
+
     /// Whether the menu offers "Pause" (playing) or "Play".
     pub fn set_playing(&self, playing: bool) {
         self.shared.playing.store(playing, Ordering::Relaxed);

@@ -128,7 +128,7 @@ impl NabyTune {
         let release = release.clone();
         if !can_install() {
             if !background {
-                let _ = std::process::Command::new("explorer").arg(&release.page).spawn();
+                cx.open_url(&release.page);
             }
             return;
         }
@@ -185,7 +185,7 @@ impl NabyTune {
                 self.listen_flush();
                 self.retry_listens(true);
                 crate::writer::disk().flush();
-                cx.quit();
+                crate::window_frame::quit(cx);
             }
             Err(e) => self.update_failure(e, false),
         }

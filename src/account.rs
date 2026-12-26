@@ -1,6 +1,7 @@
 //! The YouTube Music account: signing in through naby-login.exe (Google's own page), and
 //! the session it hands back, kept encrypted for this Windows user (DPAPI) in
-//! %APPDATA%\NabyTune\account.bin. Requests are signed as music.youtube.com signs its own:
+//! %APPDATA%\NabyTune\account.bin (on Linux, with a key from the system keyring: see
+//! secrets_linux.rs). Requests are signed as music.youtube.com signs its own:
 //! the cookies, and `Authorization: SAPISIDHASH <time>_<sha1(time SAPISID origin)>`.
 
 use std::io::Read;
@@ -20,9 +21,9 @@ fn path() -> Option<PathBuf> {
 /// naby-login.exe, beside NabyTune's own exe.
 fn helper() -> Result<PathBuf> {
     let me = std::env::current_exe()?;
-    let helper = me.with_file_name("naby-login.exe");
+    let helper = me.with_file_name(if cfg!(windows) { "naby-login.exe" } else { "naby-login" });
     if !helper.exists() {
-        bail!("naby-login.exe is missing beside {}", me.display());
+        bail!("the sign-in helper is missing beside {}", me.display());
     }
     Ok(helper)
 }
@@ -39,6 +40,9 @@ impl SignInIssue {
     pub fn message(&self) -> &'static str {
         match self {
             Self::Timeout => "Sign-in timed out. Please try again.",
+            #[cfg(not(windows))]
+            Self::WebView => "Couldn't open the sign-in window. Check that WebKitGTK (webkit2gtk-4.1) is installed, then try again.",
+            #[cfg(windows)]
             Self::WebView => "Couldn't open the sign-in window. Check that Microsoft Edge WebView2 is installed, then try again.",
             Self::Proxy => "Check your proxy settings. WebView2 sign-in requires a SOCKS5 proxy without authentication.",
             Self::MissingSession => "YouTube Music did not return a session. Please try again.",
@@ -126,6 +130,30 @@ pub fn load() -> Option<nabytune::profile::Profile> {
     nabytune::profile::Profile::parse(&String::from_utf8(protect(&sealed, false).ok()?).ok()?)
 }
 
+/// Whether the saved session waits for the system keyring, which may ask its owner first.
+/// `load` would hold the window up; `unlock` is for a background thread.
+#[cfg(not(windows))]
+pub fn locked() -> bool {
+    path().and_then(|path| std::fs::read(path).ok()).is_some_and(|data| nabytune::secrets::sealed(&data))
+}
+
+/// The session behind the keyring, or why it stays there.
+#[cfg(not(windows))]
+pub fn unlock() -> Result<nabytune::profile::Profile> {
+    let session = protect(&std::fs::read(path().context("no %APPDATA%")?)?, false)?;
+    nabytune::profile::Profile::parse(&String::from_utf8(session)?).context(SignInIssue::MissingSession)
+}
+
+/// Keeps saved secrets with the keyring's key, or in files only their permissions guard, and
+/// writes those there are again that way.
+#[cfg(not(windows))]
+pub fn keep_in_files(on: bool) -> Result<()> {
+    nabytune::secrets::keep_in_files(on);
+    let account = path().context("no %APPDATA%")?;
+    nabytune::secrets::rewrite(&account.with_file_name("proxy.bin"))?;
+    nabytune::secrets::rewrite(&account)
+}
+
 use nabytune::secrets::protect;
 
 /// The value of cookie `name` in a `Cookie` header.
@@ -155,6 +183,7 @@ mod tests {
         assert_eq!(cookie_value("a=1; b=2", "b"), Some("2"));
     }
 
+    #[cfg(windows)]
     #[test]
     fn seals_and_opens() {
         let sealed = protect(b"SAPISID=secret", true).unwrap();

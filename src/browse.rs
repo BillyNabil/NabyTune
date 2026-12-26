@@ -238,20 +238,25 @@ impl NabyTune {
         cx.spawn(async move |this, cx| {
             let worker_cancel = cancel.clone();
             let result = cx.background_executor().spawn(async move { account::sign_in(&worker_cancel, i18n::language()) }).await;
+            let cancelled = cancel.load(std::sync::atomic::Ordering::Relaxed);
+            // Not on the thread that draws: a system keyring may ask for its password first.
+            let result = match result {
+                Ok(Some(cookie)) if !cancelled => cx.background_executor().spawn(async move { account::save(&cookie).map(|()| Some(cookie)) }).await,
+                other => other,
+            };
             let _ = this.update(cx, |app, cx| {
                 app.sign_in_cancel = None;
-                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                if cancelled {
                     cx.notify();
                     return;
                 }
-                match result.and_then(|cookie| {
-                    if let Some(cookie) = &cookie {
-                        account::save(cookie)?;
-                    }
-                    Ok(cookie)
-                }) {
+                match result {
                     Ok(Some(cookie)) => {
                         let Some(profile) = profile::Profile::parse(&cookie) else { return };
+                        #[cfg(not(windows))]
+                        {
+                            app.account_locked = false;
+                        }
                         app.change_profile(Some(profile), cx);
                         app.load_account(cx);
                         app.load_feed(cx);
@@ -260,6 +265,60 @@ impl NabyTune {
                     Err(e) => app.account_error = Some(e.downcast_ref::<account::SignInIssue>()
                         .map(|issue| t(issue.message()).to_owned())
                         .unwrap_or_else(|| format!("{e:#}"))),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Opens the session saved behind the system keyring, which may take its owner's password
+    /// or card: the app is there meanwhile, as a guest.
+    #[cfg(not(windows))]
+    pub(crate) fn unlock_account(&mut self, cx: &mut Context<Self>) {
+        if !account::locked() {
+            return;
+        }
+        self.account_locked = true;
+        self.account_error = None;
+        let revision = self.account_revision;
+        cx.spawn(async move |this, cx| {
+            let found = cx.background_executor().spawn(async { account::unlock() }).await;
+            let _ = this.update(cx, |app, cx| {
+                // Signed in or out while the keyring was asking.
+                if app.account_revision != revision || !app.account_locked {
+                    return;
+                }
+                match found {
+                    Ok(profile) => {
+                        app.account_locked = false;
+                        app.change_profile(Some(profile), cx);
+                        app.load_account(cx);
+                        app.load_feed(cx);
+                    }
+                    Err(e) => app.account_error = Some(format!("{e:#}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Moves saved secrets into plain files, or back behind the keyring.
+    #[cfg(not(windows))]
+    pub(crate) fn keep_secrets_in_files(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.secrets_in_files = on;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let done = cx.background_executor().spawn(async move { account::keep_in_files(on) }).await;
+            let _ = this.update(cx, |app, cx| {
+                match done {
+                    Ok(()) => settings::set("secrets_in_files", if on { "1" } else { "0" }),
+                    Err(e) => {
+                        nabytune::secrets::keep_in_files(!on);
+                        app.secrets_in_files = !on;
+                        app.note(format!("{e:#}"), cx);
+                    }
                 }
                 cx.notify();
             });
@@ -279,6 +338,10 @@ impl NabyTune {
         if let Err(error) = account::sign_out() {
             self.note(tf("Couldn't sign out: {}", &[&format!("{error:#}")]), cx);
             return;
+        }
+        #[cfg(not(windows))]
+        {
+            self.account_locked = false;
         }
         cx.background_executor().spawn(async { account::clear_legacy_browser_data() }).detach();
         self.change_profile(None, cx);

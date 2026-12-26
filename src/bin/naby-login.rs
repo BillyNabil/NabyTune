@@ -5,7 +5,7 @@
 //!
 //! `naby-login --sign-out` forgets the session this window keeps between sign-ins.
 
-#![windows_subsystem = "windows"]
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -61,8 +61,17 @@ fn main() {
     } else {
         webview
     };
-    let webview = webview.with_url(SIGN_IN)
-        .build(&window);
+    let webview = webview.with_url(SIGN_IN);
+    #[cfg(windows)]
+    let webview = webview.build(&window);
+    // Wayland has no child windows: the page goes into the window's own GTK box.
+    #[cfg(not(windows))]
+    let webview = {
+        use tao::platform::unix::WindowExtUnix;
+        use wry::WebViewBuilderExtUnix;
+        let Some(place) = window.default_vbox() else { std::process::exit(2) };
+        webview.build_gtk(place)
+    };
     let Ok(webview) = webview else { std::process::exit(2) };
 
     let mut next_check = Instant::now();

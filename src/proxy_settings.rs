@@ -133,7 +133,15 @@ impl NabyTune {
                 t("Optional. Leave both fields empty for no authentication."),
                 form.username.clone(),
             ));
-            rows.push(row("Password", t("Encrypted for your Windows account."), form.password.clone()));
+            rows.push(row(
+                "Password",
+                t(if cfg!(windows) {
+                    "Encrypted for your Windows account."
+                } else {
+                    "Kept the same way as your sign-in."
+                }),
+                form.password.clone(),
+            ));
         }
         let buttons = div()
             .flex()

@@ -314,10 +314,21 @@ pub fn visible(listens: &[Listen], hidden: &Hidden) -> Vec<Listen> {
         .collect()
 }
 
+#[cfg(not(windows))]
+pub fn local_offset() -> i64 {
+    // SAFETY: both calls only write to what they're given.
+    unsafe {
+        let now = libc::time(std::ptr::null_mut());
+        let mut local: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&now, &mut local).is_null() { 0 } else { local.tm_gmtoff as i64 }
+    }
+}
+
 /// The listener's current offset from UTC, in seconds (east positive: +25200 in Jakarta),
 /// from Windows' time-zone settings, daylight saving included. 0 when it can't be read.
 /// One offset is used for the whole history, so listens from before a daylight-saving
 /// change land an hour off; for a weekly or yearly picture that doesn't matter.
+#[cfg(windows)]
 pub fn local_offset() -> i64 {
     use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD};
     let key: Vec<u16> = "SYSTEM\\CurrentControlSet\\Control\\TimeZoneInformation\0".encode_utf16().collect();
