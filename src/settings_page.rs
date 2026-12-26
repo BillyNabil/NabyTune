@@ -2,6 +2,10 @@
 //! line on what it does, and its control on the right. Every change applies at once and is
 //! kept in the settings file (the sleep timer only lasts until NabyTune closes).
 
+#[path = "proxy_settings.rs"]
+mod proxy_settings;
+pub(crate) use proxy_settings::ProxyForm;
+
 use std::time::{Duration, Instant};
 
 use gpui::{div, prelude::*, px, rgb, rgba, AnyElement, Context, FontWeight, SharedString, Window};
@@ -199,6 +203,7 @@ impl NabyTune {
         if show(1, &["Refresh Home","Recommended for you","Played lately","Show mixes first","Your playlists"]) { sections.push(self.home_preferences(cx)); }
         if show(7, &["Sign in","Switch account","Likes","YouTube Music","Sync now"]) { sections.push(self.account_section(cx)); }
         if show(4, &["Discord","Blend","Local music on Discord","Online lyrics for local files","Listening history"]) { sections.push(self.privacy_preferences(cx)); }
+        if show(4, &["Proxy host","SOCKS5","Network","Use SOCKS5","Port","Username","Password"]) { sections.push(self.proxy_section(cx)); }
         if show(9, &["On this PC","Folders","Artwork cache","Lyrics cache","Stats"]) {
             sections.push(section("Library", vec![
                 row("On this PC", t("Manage local folders, playlists and backups"),

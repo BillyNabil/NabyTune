@@ -442,7 +442,6 @@ pub struct Stream {
 }
 
 pub struct YouTube {
-    http: reqwest::blocking::Client,
     visitor: Mutex<Option<String>>,
     /// The signed-in session's cookies (account.rs), when there is one.
     account: Mutex<Option<nabytune::profile::Profile>>,
@@ -625,16 +624,11 @@ fn account_text(value: &Value) -> String {
 
 impl YouTube {
     pub fn new() -> Self {
-        let http = reqwest::blocking::Client::builder()
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(20))
-            .build()
-            .expect("HTTP client");
-        Self { http, visitor: Mutex::new(None), account: Mutex::new(None) }
+        Self { visitor: Mutex::new(None), account: Mutex::new(None) }
     }
 
     fn suggestion_request(&self, query: &str, language: &str) -> reqwest::blocking::RequestBuilder {
-        self.http
+        self.client()
             .post("https://music.youtube.com/youtubei/v1/music/get_search_suggestions?prettyPrint=false")
             .header("origin", "https://music.youtube.com")
             .json(&json!({
@@ -646,7 +640,7 @@ impl YouTube {
     /// Anonymous, debounced quick results. Typing does not use an account cookie.
     pub fn quick_search(&self, query: &str) -> Result<(Vec<SearchItem>, Vec<Card>)> {
         let page = |params: &str| -> Result<Value> {
-            Ok(self.http.post("https://music.youtube.com/youtubei/v1/search?prettyPrint=false")
+            Ok(self.client().post("https://music.youtube.com/youtubei/v1/search?prettyPrint=false")
                 .header("origin","https://music.youtube.com")
                 .timeout(Duration::from_secs(4))
                 .json(&json!({"context":{"client":{"clientName":"WEB_REMIX","clientVersion":WEB_REMIX_VERSION,"hl":"en"}}, "query":query, "params":params}))
@@ -716,7 +710,7 @@ impl YouTube {
             target.extend(extra);
         }
         let player: Value = self
-            .http
+            .client()
             .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
             .header("user-agent", client.user_agent)
             .header("x-youtube-client-name", client.id)
@@ -758,7 +752,7 @@ impl YouTube {
     /// Songs matching `query`, as YouTube Music's search lists them (the "Songs" filter).
     pub fn search(&self, query: &str) -> Result<Vec<SearchItem>> {
         let response: Value = self
-            .http
+            .client()
             .post("https://music.youtube.com/youtubei/v1/search?prettyPrint=false")
             .header("origin", "https://music.youtube.com")
             .json(&json!({
@@ -794,7 +788,18 @@ impl YouTube {
 
     /// The HTTP client, for other services (lossless addons) to share its connections.
     pub fn client(&self) -> reqwest::blocking::Client {
-        self.http.clone()
+        nabytune::network::http()
+    }
+
+    pub fn reset_connection(&self) {
+        *self.visitor.lock().unwrap() = None;
+    }
+
+    /// Discard stale response context together with an expired media link. Delivery
+    /// owns the single refresh budget, checks the rendition and honors cancellation.
+    pub fn refresh_stream(&self, video_id: &str) -> Result<Stream> {
+        self.reset_connection();
+        self.resolve(video_id)
     }
 
     /// Signs requests with this session from now on (None: as a visitor again).
@@ -805,7 +810,6 @@ impl YouTube {
     /// Pins the session for an operation queued by the UI, even if the account later changes.
     pub fn account_snapshot(&self) -> Self {
         Self {
-            http: self.http.clone(),
             visitor: Mutex::new(self.visitor.lock().unwrap().clone()),
             account: Mutex::new(self.account.lock().unwrap().clone()),
         }
@@ -839,7 +843,7 @@ impl YouTube {
             target.extend(extra.clone());
         }
         let mut post = self
-            .http
+            .client()
             .post(format!("https://music.youtube.com/youtubei/v1/{endpoint}?prettyPrint=false"))
             .header("origin", "https://music.youtube.com")
             .header("x-origin", "https://music.youtube.com")
@@ -1349,7 +1353,7 @@ impl YouTube {
         let ((mut found, failed), plain) = std::thread::scope(|s| {
             let plain = s.spawn(|| self.song_lyrics(video_id, length.as_secs()));
             (
-                crate::lyrics::fetch_status(&self.http, title, artist, length),
+                crate::lyrics::fetch_status(&self.client(), title, artist, length),
                 plain.join().ok().and_then(Result::ok),
             )
         });
@@ -1365,7 +1369,7 @@ impl YouTube {
         require_id(video_id)?;
         let start = std::time::Instant::now();
         let response = self
-            .http
+            .client()
             .post("https://music.youtube.com/youtubei/v1/next?prettyPrint=false")
             .header("origin", "https://music.youtube.com")
             .timeout(Duration::from_millis(2600))
@@ -1403,14 +1407,14 @@ impl YouTube {
     }
 
     pub fn image(&self, url: &str) -> Result<image::RgbaImage> {
-        let bytes = self.http.get(url).send()?.error_for_status()?.bytes()?;
+        let bytes = self.client().get(url).send()?.error_for_status()?.bytes()?;
         Ok(image::load_from_memory(&bytes)?.to_rgba8())
     }
 
     /// For the command-line examples. Playback uses the progressive reader.
     #[allow(dead_code)]
     pub fn download(&self, stream: &Stream) -> Result<Vec<u8>> {
-        stream.download(&self.http, &std::sync::atomic::AtomicBool::new(false))
+        stream.download(&self.client(), &std::sync::atomic::AtomicBool::new(false))
     }
 }
 

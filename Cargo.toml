@@ -1,7 +1,7 @@
 [package]
 name = "nabytune"
 default-run = "nabytune-gpui-proto"
-version = "0.4.2"
+version = "0.4.3"
 description = "Native Windows music player for YouTube Music and local files"
 edition = "2021"
 license = "GPL-3.0-only"
@@ -21,7 +21,7 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 anyhow = "1"
 serde_json = "1"
 # InnerTube and googlevideo over HTTPS, from a worker thread.
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls", "http2"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls", "http2", "socks"] }
 # Output through WASAPI (cpal); decoded by symphonia, in pure Rust: AAC in MP4 (YouTube's itag 140),
 # and from lossless addons FLAC and ALAC (plain, or in MP4 from DASH/HLS), MP3, Ogg Vorbis and WAV.
 rodio = { version = "0.20", default-features = false }

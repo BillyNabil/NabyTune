@@ -55,7 +55,7 @@ of your own whenever you want it.
 | 🔗 **Share a song** | Copy any song's YouTube Music link from its menu or the dock; paste a link into search to open it. |
 | 💿 **Your own files too** | Add music folders (MP3, FLAC, M4A, OGG, WAV) and they play beside YouTube Music, in search as well. |
 | 🎚️ **Sound** | Five-band equalizer with presets, volume normalisation, crossfade, and lossless audio from addons. |
-| 🎨 **Make it yours** | Accent colour from the album cover (or any colour you like), Mica, Mica Alt, Acrylic or Solid, and the whole app in English or Bahasa Indonesia. |
+| 🎨 **Make it yours** | Accent colour from the album cover (or any colour you like), Mica, Mica Alt, Acrylic or Solid, and the whole app in English, Bahasa Indonesia, Russian or Ukrainian. |
 | 🧩 **Fits into Windows** | Media keys and the Windows media flyout, a tray icon, Discord "Listening to", a sleep timer, and keyboard shortcuts for everything. |
 
 ### Home, search and listening
@@ -145,10 +145,27 @@ on top songs and artists to leave specific items off a shared card.
 **No installer?** Download **`NabyTune-portable.zip`** from the same release instead, extract it
 anywhere (keep the files together), and open `NabyTune.exe`.
 
+### Profiles and connection settings
+
+In **Settings › Account**, confirm the YouTube channel you want to use, including a Brand Account.
+Pending likes and unlikes stay with that profile when you switch channels.
+
+To use a SOCKS5 proxy, open **Settings › Privacy › SOCKS5** and turn on **Use SOCKS5**.
+Enter a hostname or IP address and port. Leave both credentials blank for an open proxy.
+Select **Test connection** to check YouTube Music, then **Save** to apply the settings.
+Online playback reconnects. Requests already in progress may finish on the previous route.
+
+Playback, artwork, lyrics, updates and Listen Along use the saved proxy, including remote DNS
+for destination hosts. If the proxy fails, requests fail without switching to a direct connection.
+Credentials are encrypted on disk for your Windows account. Use a trusted proxy because
+SOCKS5 alone does not encrypt its authentication exchange. WebView2 sign-in only works
+with an unauthenticated proxy or with the proxy disabled. An existing session can use
+a proxy with a username and password.
+
 ### Updates
 
 **Coming from 0.4.1?** Open **Settings › About › Check for updates** and choose
-**Update to 0.4.2**, or run the new installer over your current installation.
+**Update to 0.4.3**, or run the new installer over your current installation.
 
 Starting with 0.4.2, the installed app checks for new releases daily, downloads and verifies
 the installer in the background, and applies it when you quit the app completely. You can

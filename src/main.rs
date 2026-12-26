@@ -835,6 +835,7 @@ struct NabyTune {
     high_contrast: bool,
     settings_group: usize,
     settings_filter: Entity<SearchBox>,
+    proxy: settings_page::ProxyForm,
     settings_query: String,
     /// A short note in the dock (a link copied…), and when it came.
     note: Option<(SharedString, Instant)>,
@@ -1273,6 +1274,7 @@ impl NabyTune {
             high_contrast: settings::get("high_contrast").as_deref() == Some("1"),
             settings_group: 0,
             settings_filter,
+            proxy: settings_page::ProxyForm::new(cx),
             settings_query: String::new(),
             reduced_motion: settings::get("reduce_motion").as_deref() == Some("1"),
             likes_error: false,

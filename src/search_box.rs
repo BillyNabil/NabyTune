@@ -135,6 +135,7 @@ pub struct SearchBox {
     placeholder: &'static str,
     width: f32,
     shortcut: bool,
+    secret: bool,
     pub(crate) local_only: bool,
     suggestions: Option<Suggestions>,
 }
@@ -206,9 +207,19 @@ impl SearchBox {
             placeholder,
             width,
             shortcut: false,
+            secret: false,
             local_only: false,
             suggestions: None,
         }
+    }
+
+    pub fn password(width: f32, cx: &mut Context<Self>) -> Self {
+        Self { secret: true, ..Self::field("Password", width, cx) }
+    }
+
+    /// A single ASCII mask per UTF-8 byte preserves all of the existing caret offsets.
+    fn display_text(&self) -> String {
+        if self.secret { "*".repeat(self.text.len()) } else { self.text.clone() }
     }
 
     /// What's typed.
@@ -518,22 +529,23 @@ impl SearchBox {
         self.blink(cx);
     }
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.selected.is_empty() {
+        if !self.secret && !self.selected.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(self.text[self.selected.clone()].to_string()));
         }
     }
     fn cut(&mut self, _: &Cut, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.selected.is_empty() {
+        if !self.secret && !self.selected.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(self.text[self.selected.clone()].to_string()));
             self.replace(self.selected.clone(), "", cx);
         }
     }
     fn paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            self.replace(self.selected.clone(), text.trim(), cx);
+            self.replace(self.selected.clone(), if self.secret { &text } else { text.trim() }, cx);
         }
     }
     fn submit(&mut self, _: &Submit, _: &mut Window, cx: &mut Context<Self>) {
+        if self.secret { return; }
         if let Some(index) = self.suggestions.as_ref().and_then(|state| state.selected) {
             self.choose_suggestion(index, cx);
         } else {
@@ -560,7 +572,10 @@ impl SearchBox {
     /// The byte offset under a point in the window.
     fn index_at(&self, position: gpui::Point<Pixels>) -> usize {
         match (&self.last_line, self.last_bounds) {
-            (Some(line), Some(bounds)) if !self.text.is_empty() => line.closest_index_for_x(position.x - bounds.left() + self.scroll).min(self.text.len()),
+            (Some(line), Some(bounds)) if !self.text.is_empty() => {
+                let at = line.closest_index_for_x(position.x - bounds.left() + self.scroll).min(self.text.len());
+                self.text.floor_char_boundary(at)
+            }
             _ => 0,
         }
     }
@@ -618,6 +633,7 @@ impl EntityInputHandler for SearchBox {
     fn text_for_range(&mut self, range: Range<usize>, actual: &mut Option<Range<usize>>, _: &mut Window, _: &mut Context<Self>) -> Option<String> {
         let r = from_utf16(&self.text, range.start)..from_utf16(&self.text, range.end);
         actual.replace(to_utf16(&self.text, r.start)..to_utf16(&self.text, r.end));
+        if self.secret { return None; }
         Some(self.text[r].to_string())
     }
     fn selected_text_range(&mut self, _: bool, _: &mut Window, _: &mut Context<Self>) -> Option<UTF16Selection> {
@@ -924,7 +940,7 @@ impl Element for Field {
         let font_size = style.font_size.to_pixels(window.rem_size());
         let empty = b.text.is_empty();
         let (text, color): (SharedString, _) =
-            if empty { (crate::i18n::t(b.placeholder).into(), gpui::hsla(0., 0., 1., 0.45)) } else { (b.text.clone().into(), style.color) };
+            if empty { (crate::i18n::t(b.placeholder).into(), gpui::hsla(0., 0., 1., 0.45)) } else { (b.display_text().into(), style.color) };
         let run = |len: usize, underline: bool| TextRun {
             len,
             font: style.font(),

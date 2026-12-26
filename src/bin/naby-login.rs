@@ -31,6 +31,11 @@ fn main() {
         return;
     }
 
+    // Chromium has no SOCKS username/password support. Never silently sign in directly.
+    let Ok(proxy) = nabytune::network::Config::load() else { std::process::exit(3) };
+    if proxy.enabled && !proxy.username.is_empty() {
+        std::process::exit(3);
+    }
     let (title, hint, confirm) = match std::env::args().nth(1).as_deref() {
         Some("ru") => ("Вход в YouTube Music", "Откройте меню профиля и выберите канал", "Подтвердить"),
         Some("uk") => ("Вхід до YouTube Music", "Відкрийте меню профілю й виберіть канал", "Підтвердити"),
@@ -47,8 +52,16 @@ fn main() {
     let Ok(window) = window else { std::process::exit(2) };
     let mut context = WebContext::new(data_dir().map(|dir| dir.with_file_name("SignInPrivate")));
     let webview = WebViewBuilder::new_with_web_context(&mut context)
-        .with_incognito(true)
-        .with_url(SIGN_IN)
+        .with_incognito(true);
+    let webview = if proxy.enabled {
+        webview.with_proxy_config(wry::ProxyConfig::Socks5(wry::ProxyEndpoint {
+            host: proxy.authority_host(),
+            port: proxy.port.to_string(),
+        }))
+    } else {
+        webview
+    };
+    let webview = webview.with_url(SIGN_IN)
         .build(&window);
     let Ok(webview) = webview else { std::process::exit(2) };
 

@@ -358,6 +358,20 @@ impl NabyTune {
         }
     }
 
+    pub(crate) fn reload_network_audio(&mut self, cx: &mut Context<Self>) {
+        cancel(&mut self.playback.ahead);
+        self.playback.upcoming = None;
+        self.prefetching = None;
+        self.prefetched = None;
+        if self.current().is_some_and(|song| !crate::local::is_local(&song.video_id)) && !self.playback.terminal {
+            self.resume_at = self.resume_at.or_else(|| Some(self.now()));
+            self.playback.restoring = false;
+            self.start(cx);
+        } else {
+            self.prefetch_next(cx);
+        }
+    }
+
     pub(crate) fn invalidate_prefetch(&mut self, cx: &mut Context<Self>) {
         cancel(&mut self.playback.ahead);
         self.playback.upcoming = None;
