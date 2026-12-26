@@ -538,28 +538,16 @@ fn fetch_in_budget(youtube: &Arc<youtube::YouTube>, request: &LoadRequest) -> an
     request.progress.at(loading::SOURCE);
     let (stream, alternate) = match youtube.resolve(&request.video_id) {
         Ok(stream) => (stream, false),
-        Err(e) if e.is::<youtube::PlaybackDenied>() => {
-            request.progress.set_network_fault(Some(loading::NetworkFault::Denied));
-            return Err(e);
-        }
-        Err(e) if !cancelled() && e.is::<reqwest::Error>() => {
-            // Searching for another upload cannot fix an API timeout or rate limit.
-            if let Some(http) = e.downcast_ref::<reqwest::Error>() {
-                let issue = match http.status().map(|s| s.as_u16()) {
-                    Some(401 | 403) => loading::NetworkFault::Denied,
-                    Some(429) => loading::NetworkFault::Limited,
-                    _ if http.is_timeout() => loading::NetworkFault::Timeout,
-                    _ => loading::NetworkFault::Interrupted,
-                };
-                request.progress.set_network_fault(Some(issue));
+        Err(e) => {
+            // A network error or playback refusal is not a missing format.
+            if cancelled() || record_playback_fault(&request.progress, &e) {
+                return Err(e);
             }
-            return Err(e);
+            match stand_in(youtube, request) {
+                Some(stream) => (stream, true),
+                None => return Err(e),
+            }
         }
-        Err(e) if !cancelled() => match stand_in(youtube, request) {
-            Some(stream) => (stream, true),
-            None => return Err(e),
-        },
-        Err(e) => return Err(e),
     };
     anyhow::ensure!(!cancelled(), "load cancelled");
     request.progress.at(loading::AUDIO);
@@ -585,10 +573,7 @@ fn fetch_in_budget(youtube: &Arc<youtube::YouTube>, request: &LoadRequest) -> an
                 return Err("audio is unavailable".into());
             }
             None => provider.resolve(&id).map_err(|e| {
-                if e.is::<youtube::PlaybackDenied>() || e.downcast_ref::<reqwest::Error>()
-                    .and_then(|e| e.status()).is_some_and(|s| matches!(s.as_u16(), 401 | 403 | 410)) {
-                    progress.set_network_fault(Some(loading::NetworkFault::Denied));
-                }
+                record_playback_fault(&progress, &e);
                 "could not renew audio stream"
             })?,
         };
@@ -613,10 +598,29 @@ fn alternate_upload_needs_the_full_title_and_artist() {
     assert!(!same_song("One", "", "One", ""));
 }
 
+/// True means stop looking for alternatives. Never log the raw error or a signed URL.
+fn record_playback_fault(progress: &loading::Progress, error: &anyhow::Error) -> bool {
+    let Some(fault) = youtube::playback_fault(error) else { return false };
+    progress.set_network_fault(Some(fault));
+    progress.report("network_error");
+    true
+}
+
+#[test]
+fn alternate_search_stops_on_refusal_but_allows_a_missing_format() {
+    let progress = loading::Progress::new(Arc::default());
+    progress.at(loading::ALTERNATE);
+    assert!(!record_playback_fault(&progress, &anyhow::anyhow!("missing format")));
+    assert_eq!(progress.network_fault(), None);
+    assert!(record_playback_fault(&progress, &youtube::PlaybackDenied.into()));
+    assert_eq!(progress.network_fault(), Some(loading::NetworkFault::Denied));
+}
+
 /// Only consider another upload with the same title and artist.
 fn stand_in(youtube: &youtube::YouTube, request: &LoadRequest) -> Option<youtube::Stream> {
     request.progress.at(loading::ALTERNATE);
-    let results = youtube.search(&format!("{} {}", request.title, request.artist)).ok()?;
+    let results = youtube.search(&format!("{} {}", request.title, request.artist))
+        .inspect_err(|e| { record_playback_fault(&request.progress, e); }).ok()?;
     for item in results.iter().filter(|i| i.video_id != request.video_id).take(6) {
         let close = match (request.seconds, clock_seconds(&item.duration)) {
             (Some(a), Some(b)) => (a - b).abs() <= 5.0,
@@ -628,8 +632,10 @@ fn stand_in(youtube: &youtube::YouTube, request: &LoadRequest) -> Option<youtube
         if request.progress.cancelled() {
             return None;
         }
-        if let Ok(stream) = youtube.resolve(&item.video_id) {
-            return Some(stream);
+        match youtube.resolve(&item.video_id) {
+            Ok(stream) => return Some(stream),
+            Err(e) if record_playback_fault(&request.progress, &e) => return None,
+            Err(_) => continue,
         }
     }
     None

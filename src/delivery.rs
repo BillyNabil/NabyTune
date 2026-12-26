@@ -212,12 +212,10 @@ impl Delivery {
                             self.explicit_ranges = false;
                             continue;
                         }
-                        Err(e)
-                            if e.downcast_ref::<reqwest::Error>()
-                                .and_then(|e| e.status())
-                                .is_some_and(|s| s.as_u16() == 429) =>
-                        {
-                            return Err(NetworkFault::Limited);
+                        Err(e) => {
+                            let fault = crate::youtube::playback_fault(&e).unwrap_or(NetworkFault::Interrupted);
+                            crate::audio::log(format!("audio renewal failed reason={fault:?} offset={start}"));
+                            return Err(fault);
                         }
                         _ => {}
                     }
@@ -515,6 +513,29 @@ mod tests {
             let mut next = d.item.clone();
             next.url.push_str("?renewed");
             assert_eq!(d.block(0, 3, &AtomicBool::new(false), |_| Ok(next.clone())), Err(expected));
+            assert_eq!(worker.join().unwrap().len(), 2);
+        }
+    }
+
+    #[test]
+    fn failed_renewal_reports_the_new_failure_instead_of_the_stale_403() {
+        for (code, expected) in [
+            (429, NetworkFault::Limited),
+            (504, NetworkFault::Timeout),
+            (503, NetworkFault::Interrupted),
+            (401, NetworkFault::Denied),
+        ] {
+            let (url, worker) = origin(vec![
+                ("403 Forbidden\r\nContent-Length: 0".into(), vec![]),
+                (format!("{code} Error\r\nContent-Length: 0"), vec![]),
+            ]);
+            let mut d = fixture(url.clone(), 4);
+            let client = d.client.clone();
+            let failure = d.block(0, 3, &AtomicBool::new(false), |_| {
+                let response = client.get(&url).send()?;
+                Err(response.error_for_status().unwrap_err().into())
+            });
+            assert_eq!(failure, Err(expected));
             assert_eq!(worker.join().unwrap().len(), 2);
         }
     }

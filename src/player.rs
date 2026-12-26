@@ -496,7 +496,12 @@ impl NabyTune {
         let fault = self.playback.progress.as_ref().and_then(|p| p.network_fault());
         self.playback.access_denied = fault == Some(loading::NetworkFault::Denied);
         let message = match fault {
-            Some(loading::NetworkFault::Denied) => t("Playback denied by YouTube."),
+            Some(loading::NetworkFault::Denied) => {
+                match self.playback.progress.as_ref().map(|p| p.stage()) {
+                    Some(loading::AUDIO | loading::DECODE) => t("YouTube denied the audio stream."),
+                    _ => t("YouTube denied playback before the track started."),
+                }
+            }
             Some(loading::NetworkFault::Limited) => t("YouTube is limiting requests. Please retry later."),
             Some(loading::NetworkFault::Timeout) => t("The music server timed out. Press Play to retry."),
             Some(loading::NetworkFault::Interrupted) => t("Audio connection interrupted. Press Play to resume."),
