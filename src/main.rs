@@ -585,7 +585,7 @@ fn fetch_in_budget(youtube: &Arc<youtube::YouTube>, request: &LoadRequest) -> an
         let original = first.lock().unwrap_or_else(|e| e.into_inner()).take();
         let stream = match original {
             Some(stream) => stream,
-            None if matches!(progress.network_fault(), Some(loading::NetworkFault::Denied | loading::NetworkFault::Limited)) => {
+            None if progress.network_fault().is_some_and(loading::NetworkFault::stops_playback) => {
                 return Err("audio is unavailable".into());
             }
             None => provider.resolve(&id).map_err(|e| {
@@ -628,8 +628,8 @@ fn alternate_search_stops_on_refusal_but_allows_a_missing_format() {
     progress.at(loading::ALTERNATE);
     assert!(!record_playback_fault(&progress, &anyhow::anyhow!("missing format")));
     assert_eq!(progress.network_fault(), None);
-    assert!(record_playback_fault(&progress, &youtube::PlaybackDenied.into()));
-    assert_eq!(progress.network_fault(), Some(loading::NetworkFault::Denied));
+    assert!(record_playback_fault(&progress, &youtube::PlaybackDenied(loading::NetworkFault::LoginRequired).into()));
+    assert_eq!(progress.network_fault(), Some(loading::NetworkFault::LoginRequired));
 }
 
 /// Only consider another upload with the same title and artist.

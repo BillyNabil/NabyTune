@@ -407,7 +407,27 @@ impl NabyTune {
             )));
             rows += 1.0;
         }
-        if crate::youtube::VideoId::parse(&track.video_id).is_some() {
+        if let Some(id) = crate::youtube::VideoId::parse(&track.video_id) {
+            // Use the browser's own session. Never forward an app cookie or a temporary stream URL.
+            let url = crate::share::song_link(id.get());
+            card = card.child(item("tm-youtube", "\u{E8A7}", t("Open in YouTube Music").into()).on_click(cx.listener(move |this, _, _, cx| {
+                this.close_track_menu();
+                cx.open_url(&url);
+                cx.notify();
+            })));
+            rows += 1.0;
+            if playing && self.playback_details(&track.video_id).is_some() {
+                let expected = track.video_id.clone();
+                card = card.child(item("tm-playback-info", "\u{E8C8}", t("Copy playback details").into()).on_click(cx.listener(move |app, _, _, cx| {
+                    app.close_track_menu();
+                    if let Some(details) = app.playback_details(&expected) {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(details));
+                        app.note(t("Playback details copied"), cx);
+                    }
+                    cx.notify();
+                })));
+                rows += 1.0;
+            }
             let radio_seed = track.clone();
             card = card.child(item("tm-radio", "\u{EC05}", t("Start radio").into()).on_click(cx.listener(move |this, _, _, cx| {
                 this.close_track_menu();

@@ -162,10 +162,26 @@ SOCKS5 alone does not encrypt its authentication exchange. WebView2 sign-in only
 with an unauthenticated proxy or with the proxy disabled. An existing session can use
 a proxy with a username and password.
 
+### If YouTube declines playback
+
+Right-click a track and choose **Open in YouTube Music** to use your browser's account
+and complete any sign-in or confirmation there. The browser uses its own network settings.
+NabyTune's native player uses a guest session even when your library is signed in.
+Opening the official player requires a click. It does not send your library cookies to the player.
+
+When a stream link expires, the player can request a new link and resume at the same byte
+if YouTube provides the same recording and audio format. A restriction or sign-in requirement
+stops playback. A rate limit means you should wait before retrying.
+
+For a playback report, right-click the current track in the bottom bar and choose
+**Copy playback details**. This copies the app version, OS, CPU architecture, playback
+stage and reason code. Include whether the track started and whether it plays on the
+official site. Never post cookies, private links or raw logs.
+
 ### Updates
 
 **Coming from 0.4.1?** Open **Settings › About › Check for updates** and choose
-**Update to 0.4.4**, or run the new installer over your current installation.
+**Update to 0.4.5**, or run the new installer over your current installation.
 
 Starting with 0.4.2, the installed app checks for new releases daily, downloads and verifies
 the installer in the background, and applies it when you quit the app completely. You can

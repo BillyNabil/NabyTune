@@ -490,10 +490,10 @@ impl NabyTune {
 
     pub(crate) fn dock(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let note = self.current_note();
-        let status: Option<(SharedString, u32)> = if let Some(e) = self.playback_error.as_ref().or(self.error.as_ref()) {
-            Some((e.clone().into(), 0xffaca4ff))
-        } else if let Some(n) = note {
+        let status: Option<(SharedString, u32)> = if let Some(n) = note {
             Some((n, SECONDARY))
+        } else if let Some(e) = self.playback_error.as_ref().or(self.error.as_ref()) {
+            Some((e.clone().into(), 0xffaca4ff))
         } else if self.loading {
             Some((self.loading_label().into(), SECONDARY))
         } else if self.audio.status().buffering {

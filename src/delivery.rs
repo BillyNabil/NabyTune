@@ -29,6 +29,7 @@ pub(crate) struct Delivery {
 #[derive(Debug, Copy, Clone, PartialEq)]
 enum Problem {
     Status(u16),
+    Expired,
     Interrupted,
     Timeout,
     Invalid,
@@ -46,9 +47,9 @@ impl Problem {
 
     fn fault(self) -> NetworkFault {
         match self {
-            Self::Status(401 | 403 | 410) => NetworkFault::Denied,
-            Self::Status(429) => NetworkFault::Limited,
-            Self::Timeout | Self::Status(408 | 504) => NetworkFault::Timeout,
+            Self::Status(code) => NetworkFault::from_status(code),
+            Self::Expired => NetworkFault::Expired,
+            Self::Timeout => NetworkFault::Timeout,
             _ => NetworkFault::Interrupted,
         }
     }
@@ -128,9 +129,15 @@ impl Delivery {
         let mut at = start;
         while at <= end {
             check(stop)?;
-            if !self.explicit_ranges && self.body.as_ref().is_none_or(|b| b.next != at || b.limit <= at) {
-                self.connect(at)?;
-                check(stop)?;
+            if self.explicit_ranges || self.body.as_ref().is_none_or(|b| b.next != at || b.limit <= at) {
+                // Finish an open body. Only a new request needs a current link.
+                if self.item.expires_at.is_some_and(|expiry| Instant::now() >= expiry) {
+                    return Err(Problem::Expired);
+                }
+                if !self.explicit_ranges {
+                    self.connect(at)?;
+                    check(stop)?;
+                }
             }
             if self.explicit_ranges {
                 return self
@@ -155,6 +162,30 @@ impl Delivery {
             self.body = None;
         }
         Ok(data)
+    }
+
+    /// Containers with late metadata may require a bounded, fully buffered read.
+    /// Preserve completed windows and the same renewal budget as the initial probe.
+    pub(crate) fn buffered(
+        &mut self,
+        stop: &AtomicBool,
+        mut renew: impl FnMut(&str) -> anyhow::Result<Stream>,
+    ) -> Result<Vec<u8>, NetworkFault> {
+        let size = self.item.content_length;
+        if !(1..=32 * 1024 * 1024).contains(&size) {
+            return Err(NetworkFault::Interrupted);
+        }
+        let mut bytes = Vec::with_capacity(size as usize);
+        while (bytes.len() as u64) < size {
+            let start = bytes.len() as u64;
+            let end = (start + WINDOW).min(size) - 1;
+            let data = self.block(start, end, stop, &mut renew)?;
+            if data.len() as u64 != end - start + 1 {
+                return Err(NetworkFault::Interrupted);
+            }
+            bytes.extend_from_slice(&data);
+        }
+        Ok(bytes)
     }
 
     pub(crate) fn block(
@@ -191,12 +222,12 @@ impl Delivery {
             match err {
                 // One fresh metadata lookup for a potentially stale URL. No
                 // credential changes, client rotation, or replay of a denied URL.
-                Problem::Status(403 | 410)
+                Problem::Expired | Problem::Status(403 | 410)
                     if !refreshed
                         && self.item.rendition.is_some()
                         && self.last_refresh.is_none_or(|t| t.elapsed() >= Duration::from_secs(120)) =>
                 {
-                    if !backoff(stop, 1500) {
+                    if err != Problem::Expired && !backoff(stop, 1500) {
                         return Err(NetworkFault::Interrupted);
                     }
                     self.last_refresh = Some(Instant::now());
@@ -300,6 +331,7 @@ mod tests {
             content_length: size,
             video_id: "abcdefghijk".into(),
             rendition: Some((140, "test".into())),
+            expires_at: None,
             bitrate: None,
             length: Duration::from_secs(190),
             loudness_db: 0.0,
@@ -394,6 +426,68 @@ mod tests {
     }
 
     #[test]
+    fn long_pause_renews_before_sending_an_expired_request_and_keeps_the_offset() {
+        let (url, worker) = origin(vec![(
+            "206 Partial Content\r\nContent-Range: bytes 4-7/8\r\nContent-Length: 4".into(),
+            b"efgh".to_vec(),
+        )]);
+        let mut d = fixture(url, 8);
+        let mut fresh = d.item.clone();
+        fresh.url.push_str("?fresh");
+        d.item.expires_at = Some(Instant::now());
+        assert_eq!(d.block(4, 7, &AtomicBool::new(false), |_| Ok(fresh.clone())).unwrap(), b"efgh");
+        let logs = worker.join().unwrap();
+        assert!(logs[0].contains("get /audio?fresh "));
+        assert!(logs[0].contains("range: bytes=4-7"));
+    }
+
+    #[test]
+    fn expired_link_respects_cancellation_and_a_login_decision() {
+        let mut d = fixture("http://127.0.0.1:1/audio".into(), 8);
+        d.item.expires_at = Some(Instant::now());
+        assert_eq!(d.buffered(&AtomicBool::new(true), |_| panic!()), Err(NetworkFault::Interrupted));
+        let fault = NetworkFault::LoginRequired;
+        assert_eq!(
+            d.buffered(&AtomicBool::new(false), |_| Err(crate::youtube::PlaybackDenied(fault).into())),
+            Err(fault)
+        );
+        assert_eq!(d.buffered(&AtomicBool::new(false), |_| panic!()), Err(NetworkFault::Expired));
+        d.item.content_length = 32 * 1024 * 1024 + 1;
+        assert_eq!(d.buffered(&AtomicBool::new(false), |_| panic!()), Err(NetworkFault::Interrupted));
+    }
+
+    #[test]
+    fn buffered_renewal_keeps_the_first_window_and_never_replays_it() {
+        let size = WINDOW + 4;
+        let (url, worker) = origin(vec![
+            (
+                format!(
+                    "206 Partial Content\r\nContent-Range: bytes 0-{}/{size}\r\nContent-Length: {WINDOW}",
+                    WINDOW - 1
+                ),
+                vec![42; WINDOW as usize],
+            ),
+            ("410 Gone\r\nContent-Length: 0".into(), vec![]),
+            (
+                format!(
+                    "206 Partial Content\r\nContent-Range: bytes {WINDOW}-{}/{size}\r\nContent-Length: 4",
+                    size - 1
+                ),
+                b"abcd".to_vec(),
+            ),
+        ]);
+        let mut d = fixture(url, size);
+        let mut fresh = d.item.clone();
+        fresh.url.push_str("?fresh");
+        let data = d.buffered(&AtomicBool::new(false), |_| Ok(fresh.clone())).unwrap();
+        assert!(data[..WINDOW as usize].iter().all(|v| *v == 42));
+        assert_eq!(&data[WINDOW as usize..], b"abcd");
+        let logs = worker.join().unwrap();
+        assert!(logs[1..].iter().all(|r| r.contains(&format!("range: bytes={WINDOW}-"))));
+        assert!(logs[2].contains("get /audio?fresh "));
+    }
+
+    #[test]
     fn fresh_metadata_can_recover_an_expired_start_link() {
         let (url, worker) = origin(vec![
             ("403 Forbidden\r\nContent-Length: 0".into(), vec![]),
@@ -411,7 +505,10 @@ mod tests {
     fn authorization_errors_and_cancelled_waits_do_not_issue_more_requests() {
         let (url, worker) = origin(vec![("401 Unauthorized\r\nContent-Length: 0".into(), vec![])]);
         let mut d = fixture(url, 8);
-        assert_eq!(d.block(0, 7, &AtomicBool::new(false), |_| panic!()), Err(NetworkFault::Denied));
+        assert_eq!(
+            d.block(0, 7, &AtomicBool::new(false), |_| panic!()),
+            Err(NetworkFault::Unauthorized)
+        );
         assert_eq!(worker.join().unwrap().len(), 1);
         assert!(!backoff(&AtomicBool::new(true), 1500));
     }
@@ -502,7 +599,7 @@ mod tests {
     #[test]
     fn authentication_and_rate_limits_stop_even_after_a_refresh() {
         for (status, expected) in [
-            ("401 Unauthorized", NetworkFault::Denied),
+            ("401 Unauthorized", NetworkFault::Unauthorized),
             ("429 Too Many Requests", NetworkFault::Limited),
         ] {
             let (url, worker) = origin(vec![
@@ -523,7 +620,7 @@ mod tests {
             (429, NetworkFault::Limited),
             (504, NetworkFault::Timeout),
             (503, NetworkFault::Interrupted),
-            (401, NetworkFault::Denied),
+            (401, NetworkFault::Unauthorized),
         ] {
             let (url, worker) = origin(vec![
                 ("403 Forbidden\r\nContent-Length: 0".into(), vec![]),

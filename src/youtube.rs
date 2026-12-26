@@ -22,7 +22,21 @@ impl<'a> VideoId<'a> {
 
 /// A playback decision is distinct from a server timeout or a damaged file.
 #[derive(Debug)]
-pub struct PlaybackDenied;
+pub struct PlaybackDenied(pub(crate) nabytune::loading::NetworkFault);
+
+fn check_playability(player: &Value) -> Result<()> {
+    use nabytune::loading::NetworkFault::*;
+    let fault = match player["playabilityStatus"]["status"].as_str() {
+        Some("OK") => return Ok(()),
+        Some("LOGIN_REQUIRED") => LoginRequired,
+        Some("AGE_CHECK_REQUIRED") => AgeCheck,
+        Some("CONTENT_CHECK_REQUIRED") => ContentCheck,
+        Some("RESTRICTED") => Restricted,
+        Some("UNPLAYABLE") => Unavailable,
+        _ => bail!("YouTube player unavailable"),
+    };
+    Err(PlaybackDenied(fault).into())
+}
 
 impl std::fmt::Display for PlaybackDenied {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -433,6 +447,8 @@ pub struct Stream {
     pub content_length: u64,
     // A refreshed URL must still refer to the exact same encoded representation.
     pub rendition: Option<(u64, String)>,
+    /// Relative lifetime supplied by the player. A long pause may outlive this URL.
+    pub expires_at: Option<std::time::Instant>,
     pub bitrate: Option<u64>,
     pub length: Duration,
     /// How much louder than YouTube's reference the track is; NabyTune turns it down by as much.
@@ -695,7 +711,7 @@ impl YouTube {
                 Ok(stream) => return Ok(stream),
                 Err(e) => {
                     let code = e.downcast_ref::<reqwest::Error>().and_then(|e| e.status()).map(|s| s.as_u16());
-                    crate::audio::log(format!("player lookup failed status={code:?} denied={}", e.is::<PlaybackDenied>()));
+                    crate::audio::log(format!("player lookup failed status={code:?} reason={:?}", playback_fault(&e)));
                     if access_denied(&e) { return Err(e); }
                     failed.push(e);
                 }
@@ -705,31 +721,31 @@ impl YouTube {
         Err(failed.into_iter().next().unwrap_or_else(|| anyhow!("no player client")))
     }
 
-    fn resolve_as(&self, client: &PlayerClient, video_id: &str, visitor: &str) -> Result<Stream> {
+    // Library credentials stay on the library route. The official browser player
+    // owns its own session and any age or content confirmation required there.
+    fn player_request(&self, client: &PlayerClient, video_id: &str, visitor: &str) -> reqwest::blocking::RequestBuilder {
         let mut context = json!({ "clientName": client.name, "clientVersion": client.version, "hl": "en", "visitorData": visitor });
         if let (Some(target), Some(extra)) = (context.as_object_mut(), (client.context)().as_object().cloned()) {
             target.extend(extra);
         }
-        let player: Value = self
-            .client()
+        self.client()
             .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
             .header("user-agent", client.user_agent)
             .header("x-youtube-client-name", client.id)
             .header("x-youtube-client-version", client.version)
             .header("x-goog-visitor-id", visitor)
-            .json(&json!({ "context": { "client": context }, "videoId": video_id, "contentCheckOk": true, "racyCheckOk": true }))
+            .json(&json!({ "context": { "client": context }, "videoId": video_id }))
             .timeout(nabytune::loading::timeout(Duration::from_secs(12)))
+    }
+
+    fn resolve_as(&self, client: &PlayerClient, video_id: &str, visitor: &str) -> Result<Stream> {
+        let requested = std::time::Instant::now();
+        let player: Value = self.player_request(client, video_id, visitor)
             .send()?
             .error_for_status()?
             .json()?;
 
-        let status = player["playabilityStatus"]["status"].as_str().unwrap_or("?");
-        if status != "OK" {
-            if matches!(status, "LOGIN_REQUIRED" | "AGE_CHECK_REQUIRED" | "CONTENT_CHECK_REQUIRED" | "UNPLAYABLE" | "RESTRICTED") {
-                return Err(PlaybackDenied.into());
-            }
-            bail!("YouTube player unavailable: {status}");
-        }
+        check_playability(&player)?;
         let formats = player["streamingData"]["adaptiveFormats"].as_array().context("no adaptiveFormats")?;
         let format = [140, 139]
             .iter()
@@ -742,6 +758,7 @@ impl YouTube {
             video_id: video_id.to_owned(),
             url: format["url"].as_str().unwrap().to_string(),
             content_length,
+            expires_at: stream_expiry(&player, requested),
             rendition: format["itag"].as_u64().zip(format["lastModified"].as_str().filter(|v| !v.is_empty()).map(str::to_owned)),
             bitrate: format["averageBitrate"].as_u64().or_else(|| format["bitrate"].as_u64()).filter(|n| *n > 0),
             length,
@@ -1419,6 +1436,12 @@ impl YouTube {
     }
 }
 
+fn stream_expiry(player: &Value, requested: std::time::Instant) -> Option<std::time::Instant> {
+    let value = &player["streamingData"]["expiresInSeconds"];
+    let seconds = value.as_u64().or_else(|| value.as_str()?.parse().ok())?;
+    requested.checked_add(Duration::from_secs(seconds))
+}
+
 // The video duration is rounded to seconds and may include a longer video
 // track. Prefer the actual audio rendition's timing when available.
 fn stream_duration(format: &Value, player: &Value) -> Duration {
@@ -1499,22 +1522,19 @@ impl Stream {
 /// restarts and a metadata refresh. Only this category may cross into the UI.
 pub(crate) fn playback_fault(error: &anyhow::Error) -> Option<nabytune::loading::NetworkFault> {
     use nabytune::loading::NetworkFault;
-    if error.is::<PlaybackDenied>() {
-        return Some(NetworkFault::Denied);
+    if let Some(reason) = error.downcast_ref::<PlaybackDenied>() {
+        return Some(reason.0);
     }
     let http = error.downcast_ref::<reqwest::Error>()?;
     Some(match http.status().map(|s| s.as_u16()) {
-        Some(401 | 403 | 410) => NetworkFault::Denied,
-        Some(429) => NetworkFault::Limited,
-        Some(408 | 504) => NetworkFault::Timeout,
+        Some(code) => NetworkFault::from_status(code),
         _ if http.is_timeout() => NetworkFault::Timeout,
         _ => NetworkFault::Interrupted,
     })
 }
 
 fn access_denied(error: &anyhow::Error) -> bool {
-    use nabytune::loading::NetworkFault;
-    matches!(playback_fault(error), Some(NetworkFault::Denied | NetworkFault::Limited))
+    playback_fault(error).is_some_and(nabytune::loading::NetworkFault::stops_playback)
 }
 
 fn check_cancelled(cancel: &std::sync::atomic::AtomicBool) -> Result<()> {
@@ -1538,6 +1558,63 @@ fn read_audio(mut response: reqwest::blocking::Response, count: u64, cancel: &st
     }
     anyhow::ensure!(bytes.len() as u64 == count, "incomplete audio response");
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod playability_tests {
+    use super::*;
+    use nabytune::loading::{NetworkFault::*, SOURCE};
+
+    #[test]
+    fn native_player_never_transfers_library_credentials_or_confirms_on_behalf_of_a_listener() {
+        let yt = YouTube::new();
+        for profile in [None, Some(nabytune::profile::Profile::parse("fixture=private-value").unwrap())] {
+            yt.set_account(profile);
+            let request = yt.player_request(&PLAYER_CLIENTS[0], "abcdefghijk", "visitor").build().unwrap();
+            for header in ["cookie", "authorization", "x-goog-authuser", "x-goog-pageid"] {
+                assert!(!request.headers().contains_key(header));
+            }
+            let body = request.body().unwrap().as_bytes().unwrap();
+            let json: Value = serde_json::from_slice(body).unwrap();
+            assert_eq!(json["videoId"], "abcdefghijk");
+            assert!(!json.to_string().contains("private-value"));
+            assert!(json.get("contentCheckOk").is_none() && json.get("racyCheckOk").is_none());
+        }
+    }
+
+    #[test]
+    fn expiry_uses_the_supplied_lifetime_only() {
+        let start = std::time::Instant::now();
+        for value in [json!("60"), json!(60)] {
+            assert_eq!(stream_expiry(&json!({"streamingData":{"expiresInSeconds": value}}), start),
+                Some(start + Duration::from_secs(60)));
+        }
+        assert!(stream_expiry(&json!({}), start).is_none());
+        assert!(stream_expiry(&json!({"streamingData":{"expiresInSeconds": "-1"}}), start).is_none());
+    }
+
+    #[test]
+    fn decisions_keep_the_reason_without_leaking_provider_text() {
+        for (status, fault) in [
+            ("LOGIN_REQUIRED", LoginRequired), ("AGE_CHECK_REQUIRED", AgeCheck),
+            ("CONTENT_CHECK_REQUIRED", ContentCheck), ("RESTRICTED", Restricted), ("UNPLAYABLE", Unavailable),
+        ] {
+            let reply = json!({"playabilityStatus":{"status":status,"reason":"dummy@example.com https://example.com/?secret"}});
+            let error = check_playability(&reply).unwrap_err().context("lookup");
+            assert!(access_denied(&error));
+            assert_eq!(playback_fault(&error), Some(fault));
+            let report = fault.diagnostics(SOURCE);
+            assert!(report.ends_with(&format!("stage=source | reason={status}")));
+            assert!(!report.contains("example"));
+            assert!(!error.to_string().contains("secret"));
+        }
+        assert!(check_playability(&json!({"playabilityStatus":{"status":"OK"}})).is_ok());
+        for reply in [json!({}), json!({"playabilityStatus":{"status":"secret"}})] {
+            let err = check_playability(&reply).unwrap_err();
+            assert!(!err.to_string().contains("secret"));
+            assert!(!access_denied(&err));
+        }
+    }
 }
 
 #[cfg(test)]
