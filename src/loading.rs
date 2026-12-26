@@ -19,10 +19,70 @@ pub const DECODE: u8 = 4;
 /// Public-facing categories only. Never expose signed playback URLs in logs or UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NetworkFault {
+    LoginRequired,
+    AgeCheck,
+    ContentCheck,
+    Restricted,
+    Unavailable,
+    Unauthorized,
+    Gone,
+    Expired,
     Denied,
     Limited,
     Timeout,
     Interrupted,
+}
+
+impl NetworkFault {
+    pub fn from_status(status: u16) -> Self {
+        match status {
+            401 => Self::Unauthorized,
+            403 => Self::Denied,
+            410 => Self::Gone,
+            429 => Self::Limited,
+            408 | 504 => Self::Timeout,
+            _ => Self::Interrupted,
+        }
+    }
+
+    pub fn stops_playback(self) -> bool {
+        !matches!(self, Self::Timeout | Self::Interrupted)
+    }
+
+    /// Strictly allowlisted support data. Never include any provider text, account, URL or track ID.
+    pub fn diagnostics(self, stage: u8) -> String {
+        let reason = match self {
+            Self::LoginRequired => "LOGIN_REQUIRED",
+            Self::AgeCheck => "AGE_CHECK_REQUIRED",
+            Self::ContentCheck => "CONTENT_CHECK_REQUIRED",
+            Self::Restricted => "RESTRICTED",
+            Self::Unavailable => "UNPLAYABLE",
+            Self::Unauthorized => "HTTP_401",
+            Self::Denied => "HTTP_403",
+            Self::Gone => "HTTP_410",
+            Self::Expired => "LINK_EXPIRED",
+            Self::Limited => "HTTP_429",
+            Self::Timeout => "TIMEOUT",
+            Self::Interrupted => "INTERRUPTED",
+        };
+        format!(
+            "NabyTune {} | {} {} | stage={} | reason={reason}",
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            stage_name(stage)
+        )
+    }
+}
+
+fn stage_name(stage: u8) -> &'static str {
+    match stage {
+        ADDON => "addon",
+        ALTERNATE => "alternate",
+        AUDIO => "audio",
+        DECODE => "decode",
+        _ => "source",
+    }
 }
 
 #[derive(Debug)]
@@ -74,13 +134,7 @@ impl Progress {
         self.stage.load(Ordering::Relaxed)
     }
     pub fn report(&self, outcome: &str) {
-        let stage = match self.stage() {
-            ADDON => "addon",
-            ALTERNATE => "alternate",
-            AUDIO => "audio",
-            DECODE => "decode",
-            _ => "source",
-        };
+        let stage = stage_name(self.stage());
         if let Some(log) = LOG.get() {
             log(format!(
                 "load {} {} elapsed_ms={}",

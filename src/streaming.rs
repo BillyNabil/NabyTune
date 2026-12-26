@@ -117,15 +117,21 @@ pub fn open(
     provider: &Arc<crate::youtube::YouTube>,
     progress: &Arc<nabytune::loading::Progress>,
 ) -> Result<AudioSource, String> {
-    let mut reader = crate::delivery::Delivery::new(http.clone(), stream.clone());
-    let provider = provider.clone();
+    // Only a failed probe hands the reader back to this load worker.
+    // The UI and audio output callback never wait on this lock.
+    let reader = Arc::new(std::sync::Mutex::new(crate::delivery::Delivery::new(http.clone(), stream.clone())));
+    let ahead_reader = reader.clone();
+    let service = provider.clone();
     progress.set_network_fault(None);
     let ahead = crate::readahead::Ahead::start(
         stream.content_length,
         stream.bitrate,
         stream.length,
         progress.clone(),
-        move |start, end, stop| reader.block(start, end, stop, |id| provider.refresh_stream(id)),
+        move |start, end, stop| {
+            let mut reader = ahead_reader.lock().unwrap_or_else(|e| e.into_inner());
+            reader.block(start, end, stop, |id| service.refresh_stream(id))
+        },
     )
     .map_err(|e| e.to_string())?;
     let window = Window::new(stream.content_length, cancel.clone(), move |start, _| ahead.block(start));
@@ -134,10 +140,9 @@ pub fn open(
         Err(e) if progress.network_fault().is_some() || nabytune::loading::stopped() || cancel.load(Ordering::Acquire) => return Err(e),
         Err(_) => {
             // Missing early metadata, or a host that ignored byte ranges.
-            let bytes = stream.download(http, cancel).map_err(|e| {
-                if let Some(fault) = crate::youtube::playback_fault(&e) {
-                    progress.set_network_fault(Some(fault));
-                }
+            let mut reader = reader.lock().unwrap_or_else(|e| e.into_inner());
+            let bytes = reader.buffered(cancel, |id| provider.refresh_stream(id)).map_err(|fault| {
+                progress.set_network_fault(Some(fault));
                 "could not load the audio fallback".to_owned()
             })?;
             AudioSource::new(bytes)?
@@ -155,6 +160,30 @@ mod tests {
     use rodio::Source;
     use std::sync::atomic::AtomicUsize;
     use std::time::Duration;
+
+    #[test]
+    #[ignore = "uses a short public speech sample, no playback device or saved audio"]
+    fn live_speech_decode_to_end() {
+        let yt = Arc::new(crate::youtube::YouTube::new());
+        let stream = yt
+            .resolve("jNQXAC9IVRw")
+            .unwrap_or_else(|e| panic!("lookup: {:?}", crate::youtube::playback_fault(&e)));
+        let cancel = Arc::default();
+        let progress = Arc::new(nabytune::loading::Progress::new(Arc::clone(&cancel)));
+        let mut source = open(&yt.client(), &stream, &cancel, &yt, &progress).unwrap();
+        let rate = u64::from(source.sample_rate()) * u64::from(source.channels());
+        let mut packet = vec![];
+        let mut samples = 0u64;
+        while source.read_into(&mut packet) {
+            samples += packet.len() as u64;
+            packet.clear();
+        }
+        assert_eq!(progress.network_fault(), None);
+        assert_eq!(source.failure(), None);
+        let seconds = samples as f64 / rate as f64;
+        eprintln!("speech decoded={seconds:.2}s expected={:.2}s", stream.length.as_secs_f64());
+        assert!(seconds > 15.0 && (seconds - stream.length.as_secs_f64()).abs() < 1.0);
+    }
 
     #[test]
     fn reads_only_the_requested_window_and_rejects_bad_ranges() {

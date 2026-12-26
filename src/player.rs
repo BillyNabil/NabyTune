@@ -17,7 +17,7 @@ pub(crate) struct Playback {
     media_told: Option<Instant>,
     restoring: bool,
     retry_from: Option<Duration>,
-    access_denied: bool,
+    failure: Option<(loading::NetworkFault, u8)>,
     autoplay_revision: u64,
     covers: HashSet<String>,
 }
@@ -41,7 +41,7 @@ impl Playback {
         }
         self.restoring = resume_at.is_some();
         self.retry_from = *resume_at;
-        self.access_denied = false;
+        self.failure = None;
         self.progress = None;
         self.upcoming = None;
         self.started = false;
@@ -495,14 +495,20 @@ impl NabyTune {
             _ => "playback error load",
         });
         let fault = self.playback.progress.as_ref().and_then(|p| p.network_fault());
-        self.playback.access_denied = fault == Some(loading::NetworkFault::Denied);
+        let stage = self.playback.progress.as_ref().map_or(loading::SOURCE, |p| p.stage());
+        self.playback.failure = fault.map(|reason| (reason, stage));
         let message = match fault {
-            Some(loading::NetworkFault::Denied) => {
-                match self.playback.progress.as_ref().map(|p| p.stage()) {
-                    Some(loading::AUDIO | loading::DECODE) => t("YouTube denied the audio stream."),
-                    _ => t("YouTube denied playback before the track started."),
-                }
-            }
+            Some(loading::NetworkFault::LoginRequired) => t("Sign in on YouTube Music to play this track."),
+            Some(loading::NetworkFault::AgeCheck) => t("Verify your age on YouTube Music."),
+            Some(loading::NetworkFault::ContentCheck) => t("Confirm this content on YouTube Music."),
+            Some(loading::NetworkFault::Restricted) => t("YouTube restricts this track."),
+            Some(loading::NetworkFault::Unavailable) => t("YouTube marked this track unavailable."),
+            Some(loading::NetworkFault::Unauthorized) => t("YouTube requires authorization. Open YT Music."),
+            Some(loading::NetworkFault::Gone | loading::NetworkFault::Expired) => t("The audio link is no longer available."),
+            Some(loading::NetworkFault::Denied) => match stage {
+                loading::AUDIO | loading::DECODE => t("YouTube denied the audio stream."),
+                _ => t("YouTube denied playback before the track started."),
+            },
             Some(loading::NetworkFault::Limited) => t("YouTube is limiting requests. Please retry later."),
             Some(loading::NetworkFault::Timeout) => t("The music server timed out. Press Play to retry."),
             Some(loading::NetworkFault::Interrupted) => t("Audio connection interrupted. Press Play to resume."),
@@ -613,9 +619,16 @@ impl NabyTune {
 
     // Only an explicit click can leave the app. Never send a signed URL.
     pub(crate) fn official_playback(&self) -> Option<String> {
-        if !self.playback.access_denied || !self.retryable_error() { return None; }
+        let (fault, _) = self.playback.failure?;
+        if !fault.stops_playback() || !self.retryable_error() { return None; }
         let id = youtube::VideoId::parse(&self.current()?.video_id)?;
         Some(crate::share::song_link(id.get()))
+    }
+
+    pub(crate) fn playback_details(&self, video_id: &str) -> Option<String> {
+        let (fault, stage) = self.playback.failure?;
+        if !self.retryable_error() || self.current()?.video_id != video_id { return None; }
+        Some(fault.diagnostics(stage))
     }
 
     pub(crate) fn retryable_error(&self) -> bool {
@@ -873,7 +886,9 @@ mod tests {
         assert!(first.load(Ordering::Acquire));
         assert!(playback.finish_once());
         assert!(!playback.finish_once());
+        playback.failure = Some((loading::NetworkFault::LoginRequired, loading::SOURCE));
         playback.begin(&mut resume);
+        assert!(playback.failure.is_none());
         assert!(playback.finish_once());
     }
 
