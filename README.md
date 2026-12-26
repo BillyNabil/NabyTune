@@ -165,7 +165,7 @@ a proxy with a username and password.
 ### Updates
 
 **Coming from 0.4.1?** Open **Settings › About › Check for updates** and choose
-**Update to 0.4.3**, or run the new installer over your current installation.
+**Update to 0.4.4**, or run the new installer over your current installation.
 
 Starting with 0.4.2, the installed app checks for new releases daily, downloads and verifies
 the installer in the background, and applies it when you quit the app completely. You can
@@ -211,10 +211,12 @@ If you use the portable version, quit NabyTune and extract the new ZIP to update
   your own server in Settings). Review the Blend preview before sharing. You can choose whether to
   include likes or your first name in Privacy. Blend excludes hidden songs, hidden artists and local files.
 
-### On Linux
+### Linux and Android previews
 
-NabyTune also builds and runs on Linux (Wayland and X11): see [docs/linux.md](docs/linux.md) for
-what's there, what isn't yet, and how to build the AppImage.
+The [Windows release](../../releases/latest) includes the installer and portable ZIP.
+Linux and Android are available as source previews. See the [Linux build instructions](docs/linux.md)
+for Wayland, X11, keyring requirements and limitations, or the [Android guide](nabytune_flutter/README.md)
+for Flutter setup and device checks.
 
 ### Build it yourself
 
