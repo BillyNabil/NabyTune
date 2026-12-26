@@ -3,11 +3,15 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 import 'package:http/http.dart' as http;
+import '../models/track.dart';
+import 'lossless_service.dart';
 import 'youtube_service.dart';
 
 class _CachedTrack {
-  _CachedTrack(this.info);
+  _CachedTrack(this.info, {this.track, this.isLossless = false});
   StreamInfo info;
+  Track? track;
+  bool isLossless;
   final Map<int, Future<Uint8List>> inFlight = {};
   Future<StreamInfo>? refreshFuture;
   bool prefetching = false;
@@ -53,8 +57,16 @@ class AudioProxyServer {
   File _chunkFile(Directory dir, String videoId, int blockIndex) =>
       File('${dir.path}/${videoId}_$blockIndex.bin');
 
+  static String _extForMime(String mimeType) {
+    final m = mimeType.toLowerCase();
+    if (m.contains('flac')) return 'flac';
+    if (m.contains('mpeg') || m.contains('mp3')) return 'mp3';
+    if (m.contains('webm')) return 'webm';
+    return 'm4a';
+  }
+
   File _fullFile(Directory dir, String videoId, String mimeType) {
-    final ext = mimeType.contains('webm') ? 'webm' : 'm4a';
+    final ext = _extForMime(mimeType);
     return File('${dir.path}/$videoId.$ext');
   }
 
@@ -75,15 +87,34 @@ class AudioProxyServer {
   /// Prepares an audio source URI:
   /// - Returns `Uri.file(...)` when the track is `<= 25 MB` (fully downloaded & verified).
   /// - Returns `http://127.0.0.1:<port>/...` for oversized or unknown-length streams.
-  Future<Uri> prepareAudioUri(String videoId, StreamInfo info) async {
+  Future<Uri> prepareAudioUri(
+    String videoId,
+    StreamInfo info, {
+    Track? track,
+    bool isLossless = false,
+  }) async {
     final dir = await _ensureCacheDir();
     final totalLen = info.contentLength;
 
     if (totalLen != null && totalLen > 0 && totalLen <= _maxDirectFileBytes) {
       try {
-        final file = await _downloadFullTrack(dir, videoId, info);
+        final file = await _downloadFullTrack(
+          dir,
+          videoId,
+          info,
+          track: track,
+          isLossless: isLossless,
+        );
         return Uri.file(file.path);
       } catch (_) {
+        if (isLossless) {
+          return await registerStream(
+            videoId,
+            info,
+            track: track,
+            isLossless: isLossless,
+          );
+        }
         try {
           final refreshed = await YouTubeService.instance.resolveStream(videoId);
           final refreshedLen = refreshed.contentLength;
@@ -100,7 +131,12 @@ class AudioProxyServer {
       }
     }
 
-    return registerStream(videoId, info);
+    return registerStream(
+      videoId,
+      info,
+      track: track,
+      isLossless: isLossless,
+    );
   }
 
   /// Silently prefetches the next track to disk in the background so track
@@ -123,8 +159,10 @@ class AudioProxyServer {
   Future<File> _downloadFullTrack(
     Directory dir,
     String videoId,
-    StreamInfo info,
-  ) async {
+    StreamInfo info, {
+    Track? track,
+    bool isLossless = false,
+  }) async {
     final target = _fullFile(dir, videoId, info.mimeType);
     final totalLen = info.contentLength!;
 
@@ -142,8 +180,13 @@ class AudioProxyServer {
 
     final future = () async {
       await _evictOldTracksIfNeeded(keepVideoId: videoId);
-      final entry = _tracks.putIfAbsent(videoId, () => _CachedTrack(info));
+      final entry = _tracks.putIfAbsent(
+        videoId,
+        () => _CachedTrack(info, track: track, isLossless: isLossless),
+      );
       entry.info = info;
+      entry.track = track ?? entry.track;
+      entry.isLossless = isLossless;
       entry.lastAccess = DateTime.now();
 
       final blocks = (totalLen + _chunkSize - 1) ~/ _chunkSize;
@@ -214,25 +257,38 @@ class AudioProxyServer {
     return _server!.port;
   }
 
-  Future<Uri> registerStream(String videoId, StreamInfo info) async {
+  Future<Uri> registerStream(
+    String videoId,
+    StreamInfo info, {
+    Track? track,
+    bool isLossless = false,
+  }) async {
     final port = await ensureStarted();
     await _ensureCacheDir();
 
     final existing = _tracks[videoId];
     if (existing != null) {
-      if (existing.info.contentLength != info.contentLength) {
+      if (existing.info.contentLength != info.contentLength ||
+          existing.info.mimeType != info.mimeType ||
+          existing.isLossless != isLossless) {
         await _removeTrackFiles(videoId);
       }
       existing.info = info;
+      existing.track = track ?? existing.track;
+      existing.isLossless = isLossless;
       existing.lastAccess = DateTime.now();
     } else {
       await _evictOldTracksIfNeeded(keepVideoId: videoId);
-      _tracks[videoId] = _CachedTrack(info);
+      _tracks[videoId] = _CachedTrack(
+        info,
+        track: track,
+        isLossless: isLossless,
+      );
     }
 
     final entry = _tracks[videoId]!;
     unawaited(_prefetchAll(videoId, entry));
-    final ext = info.mimeType.contains('webm') ? 'webm' : 'm4a';
+    final ext = _extForMime(info.mimeType);
     return Uri.parse('http://127.0.0.1:$port/audio/$videoId.$ext');
   }
 
@@ -336,7 +392,17 @@ class AudioProxyServer {
 
     final future = () async {
       final prevLen = entry.info.contentLength;
-      final refreshed = await YouTubeService.instance.resolveStream(videoId);
+      StreamInfo? refreshed;
+      if (entry.isLossless && entry.track != null) {
+        final lossless = await LosslessAddonService.instance
+            .resolveLosslessStream(entry.track!);
+        if (lossless != null) {
+          refreshed = lossless.streamInfo;
+        } else {
+          entry.isLossless = false;
+        }
+      }
+      refreshed ??= await YouTubeService.instance.resolveStream(videoId);
       if (prevLen != null &&
           refreshed.contentLength != null &&
           refreshed.contentLength != prevLen) {
@@ -407,7 +473,7 @@ class AudioProxyServer {
 
   Future<void> _handleRequest(HttpRequest req) async {
     try {
-      final match = RegExp(r'^/audio/([A-Za-z0-9_-]{11})\.(m4a|webm)$')
+      final match = RegExp(r'^/audio/([A-Za-z0-9_-]{11})\.(m4a|webm|flac|mp3)$')
           .firstMatch(req.uri.path);
       if (match == null) {
         req.response.statusCode = HttpStatus.notFound;
@@ -574,6 +640,14 @@ class AudioProxyServer {
     final streamed = await _http.send(request).timeout(const Duration(seconds: 15));
     req.response.statusCode = streamed.statusCode;
     req.response.headers.set(HttpHeaders.contentTypeHeader, info.mimeType);
+    final cl = streamed.headers[HttpHeaders.contentLengthHeader];
+    if (cl != null) {
+      req.response.headers.set(HttpHeaders.contentLengthHeader, cl);
+    }
+    final ar = streamed.headers[HttpHeaders.acceptRangesHeader];
+    if (ar != null) {
+      req.response.headers.set(HttpHeaders.acceptRangesHeader, ar);
+    }
     await streamed.stream.pipe(req.response);
   }
 }

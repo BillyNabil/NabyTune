@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:just_audio_background/just_audio_background.dart';
 import 'services/library_service.dart';
+import 'services/lossless_service.dart';
 import 'ui/home_page.dart';
 import 'ui/library_page.dart';
 import 'ui/mini_player.dart';
@@ -36,6 +37,10 @@ Future<void> main() async {
 
   try {
     await LibraryService.instance.init();
+  } catch (_) {}
+
+  try {
+    await LosslessAddonService.instance.init();
   } catch (_) {}
 
   runApp(const NabyTuneApp());

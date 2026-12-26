@@ -7,6 +7,7 @@ import 'package:just_audio_background/just_audio_background.dart';
 import '../models/track.dart';
 import 'audio_proxy.dart';
 import 'library_service.dart';
+import 'lossless_service.dart';
 import 'lyrics_service.dart';
 import 'youtube_service.dart';
 
@@ -62,6 +63,7 @@ class PlayerService extends ChangeNotifier {
 
   Duration _duration = Duration.zero;
   bool _isPlaying = false;
+  LosslessStreamResult? _losslessInfo;
 
   Timer? _sleepTimer;
   Timer? _sleepTicker;
@@ -86,6 +88,7 @@ class PlayerService extends ChangeNotifier {
   Duration get bufferedPosition => bufferedNotifier.value;
   Duration get duration => _duration;
   bool get isPlaying => _isPlaying;
+  LosslessStreamResult? get losslessInfo => _losslessInfo;
 
   bool get hasSleepTimer => _sleepEndOfTrack || _sleepUntil != null;
   bool get sleepEndOfTrack => _sleepEndOfTrack;
@@ -254,13 +257,29 @@ class PlayerService extends ChangeNotifier {
       }
 
       try {
-        final stream = await YouTubeService.instance.resolveStream(track.videoId);
+        LosslessStreamResult? lossless;
+        if (LosslessAddonService.instance.isReady) {
+          lossless = await LosslessAddonService.instance.resolveLosslessStream(track);
+        }
         if (token != _loadToken) {
           _isRecovering = false;
           return;
         }
 
-        final audioUri = await AudioProxyServer.instance.prepareAudioUri(track.videoId, stream);
+        final stream = lossless?.streamInfo ??
+            await YouTubeService.instance.resolveStream(track.videoId);
+        if (token != _loadToken) {
+          _isRecovering = false;
+          return;
+        }
+        _losslessInfo = lossless;
+
+        final audioUri = await AudioProxyServer.instance.prepareAudioUri(
+          track.videoId,
+          stream,
+          track: track,
+          isLossless: lossless != null,
+        );
         if (token != _loadToken) {
           _isRecovering = false;
           return;
@@ -519,6 +538,7 @@ class PlayerService extends ChangeNotifier {
     _shufflePlayedIds.add(track.videoId);
     _isLoading = true;
     _error = null;
+    _losslessInfo = null;
     _lyricsOffset = Duration.zero;
     positionNotifier.value = Duration.zero;
     bufferedNotifier.value = Duration.zero;
@@ -536,12 +556,23 @@ class PlayerService extends ChangeNotifier {
         await _audio.pause();
       }
       StreamInfo stream;
-      try {
-        stream = await YouTubeService.instance.resolveStream(track.videoId);
-      } catch (_) {
-        await Future.delayed(const Duration(milliseconds: 400));
+      LosslessStreamResult? lossless;
+      if (LosslessAddonService.instance.isReady) {
+        lossless = await LosslessAddonService.instance.resolveLosslessStream(track);
         if (token != _loadToken) return;
-        stream = await YouTubeService.instance.resolveStream(track.videoId);
+      }
+
+      if (lossless != null) {
+        stream = lossless.streamInfo;
+        _losslessInfo = lossless;
+      } else {
+        try {
+          stream = await YouTubeService.instance.resolveStream(track.videoId);
+        } catch (_) {
+          await Future.delayed(const Duration(milliseconds: 400));
+          if (token != _loadToken) return;
+          stream = await YouTubeService.instance.resolveStream(track.videoId);
+        }
       }
       if (token != _loadToken) return;
 
@@ -568,23 +599,45 @@ class PlayerService extends ChangeNotifier {
         notifyListeners();
       }
 
-      final audioUri = await AudioProxyServer.instance.prepareAudioUri(activeTrack.videoId, stream);
+      var audioUri = await AudioProxyServer.instance.prepareAudioUri(
+        activeTrack.videoId,
+        stream,
+        track: activeTrack,
+        isLossless: lossless != null,
+      );
       if (token != _loadToken) return;
 
       final artUri = Uri.tryParse(activeTrack.sizedThumbnail(544));
-      final source = AudioSource.uri(
-        audioUri,
-        tag: MediaItem(
-          id: activeTrack.videoId,
-          title: activeTrack.title,
-          artist: activeTrack.artist,
-          album: activeTrack.album.isNotEmpty ? activeTrack.album : 'NabyTune',
-          duration: stream.duration ?? activeTrack.parsedDuration,
-          artUri: artUri,
-        ),
-      );
+      AudioSource buildSource(Uri uri, StreamInfo s) => AudioSource.uri(
+            uri,
+            tag: MediaItem(
+              id: activeTrack.videoId,
+              title: activeTrack.title,
+              artist: activeTrack.artist,
+              album: activeTrack.album.isNotEmpty ? activeTrack.album : 'NabyTune',
+              duration: s.duration ?? activeTrack.parsedDuration,
+              artUri: artUri,
+            ),
+          );
 
-      await _audio.setAudioSource(source);
+      try {
+        await _audio.setAudioSource(buildSource(audioUri, stream));
+      } catch (e) {
+        if (lossless != null && token == _loadToken) {
+          // Lossless stream failed to load — fall back seamlessly to YouTube
+          _losslessInfo = null;
+          stream = await YouTubeService.instance.resolveStream(activeTrack.videoId);
+          if (token != _loadToken) return;
+          audioUri = await AudioProxyServer.instance.prepareAudioUri(
+            activeTrack.videoId,
+            stream,
+          );
+          if (token != _loadToken) return;
+          await _audio.setAudioSource(buildSource(audioUri, stream));
+        } else {
+          rethrow;
+        }
+      }
       if (token != _loadToken) return;
       if (stream.duration != null && _duration == Duration.zero) {
         _duration = stream.duration!;

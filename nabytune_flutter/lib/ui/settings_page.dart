@@ -2,6 +2,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../services/audio_proxy.dart';
 import '../services/library_service.dart';
+import '../services/lossless_service.dart';
+import '../services/player_service.dart';
 import 'theme.dart';
 
 class SettingsPage extends StatefulWidget {
@@ -14,11 +16,47 @@ class SettingsPage extends StatefulWidget {
 
 class _SettingsPageState extends State<SettingsPage> {
   String _cacheLabel = 'Calculating…';
+  final TextEditingController _addonController = TextEditingController();
+  bool _addingAddon = false;
+  String? _addonError;
 
   @override
   void initState() {
     super.initState();
     _loadCacheSize();
+  }
+
+  @override
+  void dispose() {
+    _addonController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _addAddon() async {
+    final raw = _addonController.text.trim();
+    if (raw.isEmpty || _addingAddon) return;
+    setState(() {
+      _addingAddon = true;
+      _addonError = null;
+    });
+    try {
+      final addon = await LosslessAddonService.instance.addAddon(raw);
+      if (!mounted) return;
+      _addonController.clear();
+      setState(() => _addingAddon = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Added ${addon.name} (v${addon.version})'),
+          duration: const Duration(seconds: 2),
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _addingAddon = false;
+        _addonError = e.toString().replaceFirst('Exception: ', '').replaceFirst('FormatException: ', '');
+      });
+    }
   }
 
   Future<void> _loadCacheSize() async {
@@ -45,16 +83,193 @@ class _SettingsPageState extends State<SettingsPage> {
   @override
   Widget build(BuildContext context) {
     final lib = LibraryService.instance;
+    final lossless = LosslessAddonService.instance;
+    final player = PlayerService.instance;
 
     return ListenableBuilder(
-      listenable: lib,
+      listenable: Listenable.merge([lib, lossless, player]),
       builder: (context, _) {
         final accent = lib.accentColor;
+        final activeLossless = player.losslessInfo;
+        final losslessSubtitle = activeLossless != null
+            ? activeLossless.statusLabel
+            : lossless.addons.isEmpty
+                ? 'Add an addon below to enable FLAC playback'
+                : lossless.enabled
+                    ? 'Plays FLAC from installed addons when available'
+                    : 'Disabled — playing standard audio';
+
         return Scaffold(
           appBar: AppBar(title: const Text('Settings')),
           body: ListView(
             padding: const EdgeInsets.fromLTRB(16, 8, 16, 40),
             children: [
+              const Text(
+                'Lossless',
+                style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700, color: NabyColors.textSecondary),
+              ),
+              const SizedBox(height: 10),
+              Container(
+                decoration: BoxDecoration(
+                  color: NabyColors.surface,
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(color: NabyColors.stroke),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    SwitchListTile(
+                      contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 2),
+                      title: const Text(
+                        'Play lossless',
+                        style: TextStyle(fontWeight: FontWeight.w600, fontSize: 15),
+                      ),
+                      subtitle: Text(
+                        losslessSubtitle,
+                        style: const TextStyle(fontSize: 12.5, color: NabyColors.textSecondary),
+                      ),
+                      value: lossless.enabled,
+                      activeThumbColor: accent,
+                      onChanged: lossless.setEnabled,
+                    ),
+                    const Divider(color: NabyColors.stroke, height: 1),
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          const Text(
+                            'Quality',
+                            style: TextStyle(fontWeight: FontWeight.w600, fontSize: 15),
+                          ),
+                          const SizedBox(height: 2),
+                          const Text(
+                            'Hi-Res is larger: up to 24-bit/192 kHz, where the addon has it',
+                            style: TextStyle(fontSize: 12.5, color: NabyColors.textSecondary),
+                          ),
+                          const SizedBox(height: 10),
+                          _QualitySelector(
+                            selected: lossless.quality,
+                            accent: accent,
+                            onChanged: lossless.setQuality,
+                          ),
+                        ],
+                      ),
+                    ),
+                    for (final addon in lossless.addons) ...[
+                      const Divider(color: NabyColors.stroke, height: 1),
+                      ListTile(
+                        contentPadding: const EdgeInsets.fromLTRB(14, 2, 6, 2),
+                        leading: Icon(Icons.music_note_rounded, color: accent),
+                        title: Text(
+                          '${addon.name} · v${addon.version}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 14.5),
+                        ),
+                        subtitle: Text(
+                          addon.baseUrl,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(fontSize: 12.5, color: NabyColors.textSecondary),
+                        ),
+                        trailing: IconButton(
+                          icon: const Icon(Icons.close_rounded, size: 20),
+                          tooltip: 'Remove addon',
+                          onPressed: () => lossless.removeAddon(addon.baseUrl),
+                        ),
+                      ),
+                    ],
+                    const Divider(color: NabyColors.stroke, height: 1),
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(14, 12, 14, 14),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          const Text(
+                            'Add an addon',
+                            style: TextStyle(fontWeight: FontWeight.w600, fontSize: 15),
+                          ),
+                          const SizedBox(height: 2),
+                          const Text(
+                            "Paste an addon's address and press Enter. None is built in.",
+                            style: TextStyle(fontSize: 12.5, color: NabyColors.textSecondary),
+                          ),
+                          const SizedBox(height: 10),
+                          Row(
+                            children: [
+                              Expanded(
+                                child: TextField(
+                                  controller: _addonController,
+                                  enabled: !_addingAddon,
+                                  keyboardType: TextInputType.url,
+                                  textInputAction: TextInputAction.done,
+                                  onSubmitted: (_) => _addAddon(),
+                                  style: const TextStyle(fontSize: 13.5),
+                                  decoration: InputDecoration(
+                                    hintText: 'Addon address (https://...)',
+                                    hintStyle: const TextStyle(
+                                      fontSize: 13.5,
+                                      color: NabyColors.textTertiary,
+                                    ),
+                                    isDense: true,
+                                    filled: true,
+                                    fillColor: NabyColors.card,
+                                    contentPadding: const EdgeInsets.symmetric(
+                                      horizontal: 12,
+                                      vertical: 11,
+                                    ),
+                                    border: OutlineInputBorder(
+                                      borderRadius: BorderRadius.circular(10),
+                                      borderSide: const BorderSide(color: NabyColors.stroke),
+                                    ),
+                                    enabledBorder: OutlineInputBorder(
+                                      borderRadius: BorderRadius.circular(10),
+                                      borderSide: const BorderSide(color: NabyColors.stroke),
+                                    ),
+                                    focusedBorder: OutlineInputBorder(
+                                      borderRadius: BorderRadius.circular(10),
+                                      borderSide: BorderSide(color: accent),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                              FilledButton(
+                                onPressed: _addingAddon ? null : _addAddon,
+                                style: FilledButton.styleFrom(
+                                  padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 11),
+                                  shape: RoundedRectangleBorder(
+                                    borderRadius: BorderRadius.circular(10),
+                                  ),
+                                ),
+                                child: _addingAddon
+                                    ? SizedBox(
+                                        width: 16,
+                                        height: 16,
+                                        child: CircularProgressIndicator(
+                                          strokeWidth: 2,
+                                          color: onAccentColor(accent),
+                                        ),
+                                      )
+                                    : const Text('Add'),
+                              ),
+                            ],
+                          ),
+                          if (_addonError != null) ...[
+                            const SizedBox(height: 8),
+                            Text(
+                              _addonError!,
+                              style: const TextStyle(fontSize: 12, color: Colors.redAccent),
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const Divider(color: NabyColors.stroke, height: 28),
               const Text(
                 'Lyrics',
                 style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700, color: NabyColors.textSecondary),
@@ -166,6 +381,60 @@ class _SettingsPageState extends State<SettingsPage> {
           ),
         );
       },
+    );
+  }
+}
+
+class _QualitySelector extends StatelessWidget {
+  const _QualitySelector({
+    required this.selected,
+    required this.accent,
+    required this.onChanged,
+  });
+
+  final LosslessQuality selected;
+  final Color accent;
+  final ValueChanged<LosslessQuality> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.all(3),
+      decoration: BoxDecoration(
+        color: NabyColors.card,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: NabyColors.stroke),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          for (final q in LosslessQuality.values)
+            GestureDetector(
+              onTap: () => onChanged(q),
+              child: AnimatedContainer(
+                duration: const Duration(milliseconds: 160),
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+                decoration: BoxDecoration(
+                  color: selected == q
+                      ? accent.withValues(alpha: 0.22)
+                      : Colors.transparent,
+                  borderRadius: BorderRadius.circular(8),
+                  border: selected == q
+                      ? Border.all(color: accent.withValues(alpha: 0.8))
+                      : Border.all(color: Colors.transparent),
+                ),
+                child: Text(
+                  q.label,
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: selected == q ? FontWeight.w700 : FontWeight.w500,
+                    color: selected == q ? Colors.white : NabyColors.textSecondary,
+                  ),
+                ),
+              ),
+            ),
+        ],
+      ),
     );
   }
 }

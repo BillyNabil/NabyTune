@@ -409,6 +409,27 @@ class _NowPlayingSheetState extends State<NowPlayingSheet> {
                               fontWeight: FontWeight.w600,
                             ),
                           ),
+                        ] else if (player.losslessInfo != null) ...[
+                          const SizedBox(width: 8),
+                          Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                            decoration: BoxDecoration(
+                              color: accent.withValues(alpha: 0.14),
+                              borderRadius: BorderRadius.circular(6),
+                              border: Border.all(
+                                color: accent.withValues(alpha: 0.75),
+                                width: 1,
+                              ),
+                            ),
+                            child: Text(
+                              player.losslessInfo!.badgeLabel,
+                              style: TextStyle(
+                                fontSize: 11,
+                                fontWeight: FontWeight.w600,
+                                color: accent,
+                              ),
+                            ),
+                          ),
                         ],
                       ],
                     ),
